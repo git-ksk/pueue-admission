@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Explicitly admitted, bounded extra work alongside one reviewed Pueue job."""
+import argparse, fcntl, json, os, pathlib, shutil, signal, subprocess, sys, time
+import resource_runtime as rt
+
+PUEUE = "/opt/homebrew/bin/pueue"
+GUARD = pathlib.Path.home()/".local/bin/resource-guard"
+DATA = "/System/Volumes/Data"
+
+def read(*cmd):
+    return subprocess.check_output(cmd, text=True, timeout=8).strip()
+
+def running_tasks():
+    data = json.loads(read(PUEUE, "status", "--json"))
+    return [(str(k), t) for k,t in data["tasks"].items()
+            if isinstance(t["status"], dict) and any(s in t["status"] for s in ("Running","Paused")) and t.get("group") != "opportunistic"]
+
+def sample():
+    pressure = int(read("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"))
+    if pressure not in (1,2,4): raise ValueError("unknown memory pressure")
+    page, free = map(int, read("/usr/sbin/sysctl", "-n", "hw.pagesize", "vm.page_free_count").split())
+    return pressure, os.getloadavg()[0], shutil.disk_usage(DATA).free / 2**30, page*free/2**20
+
+def conflict(a,cwd,established=False):
+    try:
+        s=rt.state();rt.primary(s,a.alongside,a.created_at,cwd)
+        if rt.legacy_queued(s):return 'legacy heavy queued'
+        if any(rt.active(t) and t.get('group')=='default' and not (established and rt.managed_pending_review(t)) for t in s['tasks'].values()):return 'default already active'
+        return None
+    except rt.Deferred as e:return str(e)
+def admission(a, cwd):
+    pressure, load, disk, mem = sample()
+    reasons = []
+    c = conflict(a,cwd)
+    if c: reasons.append(c)
+    if pressure != 1: reasons.append("memory pressure not normal")
+    if load >= 6: reasons.append("1m load >= 6")
+    if disk < 15 + a.disk_mib/1024: reasons.append("disk reserve insufficient")
+    if mem < 1024 + a.memory_mib: reasons.append("free RAM reserve insufficient")
+    print(f"parallel admission: pressure={pressure} load1={load:.2f} disk={disk:.2f}GiB freeRAM={mem:.0f}MiB; estimated extra RAM={a.memory_mib}MiB disk={a.disk_mib}MiB", flush=True)
+    return reasons
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--token"); p.add_argument("--created-at"); p.add_argument("--alongside", required=True, help="exact currently running heavy task ID reviewed for compatibility")
+    p.add_argument("--memory-mib", required=True, type=int, help="estimated peak additional RAM")
+    p.add_argument("--disk-mib", required=True, type=int, help="estimated peak additional disk use")
+    p.add_argument("--reason", required=True, help="specific compatibility and peak-load rationale; no secrets")
+    p.add_argument("action", choices=["check","run"])
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    a=p.parse_args()
+    if not (1 <= a.memory_mib <= 2048 and 0 <= a.disk_mib <= 2048 and a.alongside.isdigit() and a.reason.strip()):
+        p.error("invalid estimate or rationale; larger/unknown jobs remain serial")
+    if a.command[:1]==["--"]: a.command=a.command[1:]
+    if (a.action=="run") != bool(a.command): p.error("run requires command; check takes none")
+    cwd=pathlib.Path.cwd().resolve()
+    if not a.created_at:return rt.refuse('missing approved primary creation time')
+    try:
+        if a.action=='check':
+            if subprocess.run([str(GUARD),'check'],timeout=10).returncode:return 75
+            reasons=admission(a,cwd)
+            if reasons:return rt.refuse('; '.join(reasons))
+            print('parallel admission accepted');return 0
+        with rt.lock(rt.EXTRA) as fd:
+            with rt.Gate() as gate:
+                rt.check_lease('extra')
+                s=rt.state(); k,t=rt.own(s,'opportunistic',a.token)
+                rt.primary(s,a.alongside,a.created_at,cwd)
+                if any(i!=a.alongside for i,_ in rt.other(s,k)):return rt.refuse('unexpected active job')
+                if subprocess.run([str(GUARD),'check'],timeout=10).returncode:return 75
+                reasons=admission(a,cwd)
+                if reasons:return rt.refuse('; '.join(reasons))
+                warn=[0]
+                def monitor():
+                    pressure,load,disk,mem=sample()
+                    reason=conflict(a,cwd,established=True)
+                    warn[0]=warn[0]+1 if pressure==2 or load>=10 or mem<512 else 0
+                    return reason or ('resource pressure' if pressure==4 or disk<15 or warn[0]>=2 else None)
+                return rt.supervise(a.command,'extra',fd,gate,monitor,k,rt.identity(t),final_check=lambda:conflict(a,cwd,established=True))
+    except rt.Deferred as e:return rt.refuse(e)
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError) as e:return rt.refuse(type(e).__name__)
+if __name__=="__main__": sys.exit(main())

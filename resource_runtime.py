@@ -1,0 +1,372 @@
+"""Local cooperative admission and supervised job lifetime. No project dependency."""
+import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat
+H=pathlib.Path.home(); B=H/'.local/bin'; S=H/'.local/state'; P='/opt/homebrew/bin/pueue'
+START=S/'resource-start.lock'; HEAVY=S/'resource-heavy-slot.lock'; EXTRA=S/'resource-extra-slot.lock'
+GROUPS=('heavy','default','opportunistic')
+class Deferred(Exception):pass
+class LockBusy(Deferred):pass
+@contextlib.contextmanager
+def lock(path):
+    fd=os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise LockBusy('slot or start gate busy')
+        yield fd
+    finally:os.close(fd)
+def state():
+    return json.loads(subprocess.check_output([P,'status','-j'],text=True,timeout=10))
+def active(t):return any(x in t['status'] for x in ('Running','Paused'))
+def valid(s):return all(s.get('groups',{}).get(g,{}).get('parallel_tasks')==1 for g in GROUPS)
+def words(t):
+    try:return shlex.split(t.get('command',''))
+    except ValueError:return []
+def route(t):
+    w=words(t); g=t.get('group')
+    if not w:return 'unknown'
+    exe=w[0]; name=pathlib.Path(exe).name
+    if exe==str(B/'resource-submit') and len(w)>1:
+        if w[1]=='v2-run':
+            import resource_admission as admission
+            return 'v2' if admission.task_info(t) else 'unknown'
+        return {'heavy-run':'heavy','review-run':'default'}.get(w[1],'unknown') if {'heavy-run':'heavy','review-run':'default'}.get(w[1])==g else 'unknown'
+    if exe==str(B/'resource-parallel') and g=='opportunistic':return 'opportunistic'
+    if exe==str(B/'disk-maintenance') and w[1:2]==['clean'] and g=='heavy':return 'maintenance'
+    return 'unknown'
+def own(s,group,token=None,maintenance=False):
+    if not valid(s):raise Deferred('group concurrency changed')
+    if os.environ.get('PUEUE_GROUP')!=group:raise Deferred('wrong Pueue group')
+    matches=[(str(k),t) for k,t in s['tasks'].items() if t.get('group')==group and 'Running' in t['status']]
+    if len(matches)!=1:raise Deferred('cannot identify sole running task')
+    k,t=matches[0]; w=words(t)
+    if maintenance:
+        if route(t)!='maintenance':raise Deferred('not maintenance task')
+    elif token is None or '--token' not in w or w[w.index('--token')+1:w.index('--token')+2]!=[token] or route(t)!=group:
+        raise Deferred('task identity mismatch')
+    return k,t
+def other(s,k):return [(str(i),t) for i,t in s['tasks'].items() if str(i)!=str(k) and active(t)]
+def identity(t):return str(t.get('created_at') or '')
+def legacy_queued(s):
+    return any('Queued' in t['status'] and t.get('group')=='heavy' and route(t) not in ('heavy','maintenance','v2') for t in s['tasks'].values())
+def managed_pending_review(t):
+    w=words(t)
+    return route(t)=='default' and '--token' in w and bool(w[w.index('--token')+1:w.index('--token')+2]) and 'Paused' not in t['status']
+
+def repo(path):
+    p=pathlib.Path(path).resolve(strict=True)
+    if not p.is_dir():raise Deferred('working directory unavailable')
+    # Git failure must not silently mean "independent repository".
+    r=subprocess.run(['/usr/bin/git','-C',str(p),'rev-parse','--path-format=absolute','--git-common-dir'],capture_output=True,text=True,timeout=5,env={**os.environ,'LC_ALL':'C'})
+    if r.returncode==0 and r.stdout.strip():
+        return pathlib.Path(r.stdout.strip()).resolve(strict=True)
+    if r.returncode==128 and 'not a git repository' in r.stderr.lower():return None
+    raise Deferred('Git repository identity unavailable')
+
+def compatible(a,b):
+    if not a or not b:return False
+    try:
+        x,y=pathlib.Path(a).resolve(strict=True),pathlib.Path(b).resolve(strict=True)
+        if x==y or x in y.parents or y in x.parents:return False
+        rx,ry=repo(x),repo(y)
+        return not(rx is not None and rx==ry)
+    except (OSError,ValueError,subprocess.SubprocessError,Deferred):return False
+
+def primary(s,k,created,cwd):
+    if not valid(s):raise Deferred('group configuration invalid')
+    t=s['tasks'].get(str(k))
+    if not created or not t or t.get('group')!='heavy' or 'Running' not in t['status'] or identity(t)!=created:raise Deferred('approved primary changed')
+    if route(t)!='heavy':raise Deferred('primary not using managed heavy-run; parallel not admitted')
+    try:
+        lease=json.loads(lease_path('heavy').read_text())
+        if lease.get('phase')!='running' or lease.get('task')!=str(k) or lease.get('created_at')!=created:raise Deferred('primary execution not established')
+    except (OSError,ValueError):raise Deferred('primary lease unavailable')
+    rows=proc_table()
+    supervisor=rows.get(lease.get('supervisor'))
+    leader=rows.get(lease.get('pgid'))
+    if not supervisor or supervisor[2]!=lease.get('supervisor_birth') or supervisor[3].startswith('Z'):
+        raise Deferred('primary supervisor no longer live')
+    if not leader or leader[2]!=lease.get('leader_birth') or leader[3].startswith('Z'):
+        raise Deferred('primary child no longer live')
+    if not compatible(cwd,t.get('path')):raise Deferred('same repository or overlapping working directory')
+    return t
+def refuse(msg):
+    print('RESULT DEFERRED: '+str(msg),flush=True);return 75
+def lease_path(slot):return S/('resource-'+slot+'-lease.json')
+def write_lease(path,obj):
+    tmp=path.with_suffix('.tmp')
+    fd=os.open(tmp,os.O_CREAT|os.O_TRUNC|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w') as f:json.dump(obj,f);f.flush();os.fsync(f.fileno())
+    os.replace(tmp,path)
+def transition_lease(path,obj,held_gate=None,wait=30):
+    """Serialize non-running lease transitions with admission and child launch."""
+    if held_gate is not None and held_gate.fd is not None:
+        write_lease(path,obj)
+    else:
+        with Gate(wait=wait):
+            write_lease(path,obj)
+def exists_strict(path):
+    """A missing directory entry is the only permissible negative result."""
+    try:pathlib.Path(path).lstat();return True
+    except FileNotFoundError:return False
+
+def check_lease(slot, legacy_only=False):
+    if exists_strict(lease_path(slot)):raise Deferred('unresolved '+slot+' process lease; inspect before recovery')
+    if slot in ('heavy','extra') and not legacy_only and lease_names(v2_only=True):
+        raise Deferred('v2 process lease active or unresolved; inspect before legacy work')
+def proc_table():
+    rows={}
+    for line in subprocess.check_output(['/bin/ps','-axo','pid=,ppid=,pgid=,state=,lstart='],text=True,timeout=5).splitlines():
+        p=line.strip().split(maxsplit=4)
+        if len(p)!=5 or not all(x.isdecimal() for x in p[:3]) or not p[3] or not p[4]:raise Deferred('incomplete process snapshot')
+        pid=int(p[0])
+        if pid in rows:raise Deferred('duplicate process identity')
+        rows[pid]=(int(p[1]),int(p[2]),p[4],p[3])
+    if os.getpid() not in rows:raise Deferred('own process missing from snapshot')
+    return rows
+
+def tracked(rows,pgid,known,known_groups=()):
+    # Observe zombies for ancestry only; they are not executable residual work.
+    found={p for p,(pp,g,b,st) in rows.items() if g==pgid or g in known_groups or known.get(p)==b}
+    while True:
+        more={p for p,(pp,g,b,st) in rows.items() if pp in found}
+        if more<=found:break
+        found|=more
+    return {p:rows[p][2] for p in found if not rows[p][3].startswith('Z')}
+
+def signal_owned(pgid,known,sig):
+    # Verify process birth identity again, and signal only observed members of our own group.
+    # Do not signal detached sessions or processes of other jobs.
+    rows=proc_table()
+    for pid,birth in known.items():
+        row=rows.get(pid)
+        if row and row[1]==pgid and row[2]==birth and not row[3].startswith('Z'):
+            try:os.kill(pid,sig)
+            except ProcessLookupError:pass
+
+def owned_snapshot(rows,pgid,known,known_groups,leader_birth=None):
+    # Signal authority derives only from verified identities and their descendants.
+    # Numeric group matches alone are residual evidence, not ownership.
+    roots={pid for pid,birth in known.items() if pid in rows and rows[pid][2]==birth}
+    if leader_birth and pgid in rows and rows[pgid][2]==leader_birth:roots.add(pgid)
+    while True:
+        more={pid for pid,row in rows.items() if row[0] in roots}
+        if more<=roots:break
+        roots|=more
+    for pid in roots:
+        known[pid]=rows[pid][2]
+        if rows[pid][1]>1:known_groups.add(rows[pid][1])
+    return tracked(rows,pgid,known,known_groups)
+
+def cleanup_owned(child,known,known_groups,leader_birth=None):
+    """Bounded owned-child cleanup; unknown groups remain fenced, not signalled."""
+    for sig,seconds in ((signal.SIGTERM,3),(signal.SIGKILL,3)):
+        try:
+            rows=proc_table();live=owned_snapshot(rows,child.pid,known,known_groups,leader_birth)
+            signal_owned(child.pid,{pid:birth for pid,birth in live.items() if known.get(pid)==birth},sig)
+        except (OSError,ValueError,subprocess.SubprocessError,Deferred):pass
+        if child.poll() is None:
+            try:child.send_signal(sig)
+            except OSError:pass
+        deadline=time.monotonic()+seconds
+        while time.monotonic()<deadline:
+            try:
+                live=owned_snapshot(proc_table(),child.pid,known,known_groups,leader_birth)
+                if child.poll() is not None and not live:return True
+            except (OSError,ValueError,subprocess.SubprocessError,Deferred):pass
+            time.sleep(.2)
+    try:child.wait(timeout=1)
+    except subprocess.TimeoutExpired:pass
+    try:return child.poll() is not None and not owned_snapshot(proc_table(),child.pid,known,known_groups,leader_birth)
+    except (OSError,ValueError,subprocess.SubprocessError,Deferred):return False
+
+def state_names():
+    # os.listdir propagates directory errors (unlike Path.glob).
+    return os.listdir(S)
+
+def lease_names(v2_only=False,names=None):
+    prefix='resource-v2-' if v2_only else 'resource-'
+    return {n for n in (state_names() if names is None else names) if n.startswith(prefix) and n.endswith('-lease.json')}
+
+def check_emergency():
+    if any(n.startswith('resource-') and n.endswith('-emergency.json') for n in state_names()):
+        raise Deferred('emergency supervision fence; reconcile before new starts')
+
+def health_path(slot):return S/('resource-'+slot+'-health.lock')
+
+def health_open(slot):
+    # A kernel-held lock is independent of successful emergency file writes.
+    # Never pass this fd to the child. A dead or failing supervisor releases it.
+    fd=os.open(health_path(slot),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        st=os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:raise Deferred('unsafe health lock')
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return fd
+    except BaseException:os.close(fd);raise
+
+def health_live(slot):
+    fd=os.open(health_path(slot),os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        st=os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:raise Deferred('unsafe health lock')
+        try:fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        except BlockingIOError:return True
+        return False
+    finally:os.close(fd)
+
+def final_admission(own,admitted_leases=None):
+    """Called under launch_serial, while start gate is held. Strict final fence.
+    A prior authorized spawn may finish before an emergency acquires serial;
+    no later authorization may miss a released health lock or durable fence.
+    """
+    names=state_names()
+    if any(n.startswith('resource-') and n.endswith('-emergency.json') for n in names):raise Deferred('emergency supervision fence')
+    current=lease_names(names=names)-{own.name}
+    if admitted_leases is not None and current!=set(admitted_leases):raise Deferred('admitted lease set changed before spawn')
+    rows=proc_table()
+    for name in current:
+        path=S/name
+        data=json.loads(path.read_text());slot=name[len('resource-'):-len('-lease.json')]
+        row=rows.get(data.get('supervisor'))
+        if data.get('phase')!='running' or not row or row[2]!=data.get('supervisor_birth') or row[3].startswith('Z') or data.get('health_protocol')!=1 or not health_live(slot):
+            raise Deferred('unhealthy or unresolved supervisor at spawn boundary')
+
+@contextlib.contextmanager
+def launch_serial(wait=2):
+    deadline=time.monotonic()+wait
+    while True:
+        cm=lock(S/'resource-launch-serial.lock')
+        try:fd=cm.__enter__();break
+        except LockBusy:
+            if time.monotonic()>=deadline:raise
+            time.sleep(.02)
+    try:yield fd
+    finally:cm.__exit__(None,None,None)
+
+def emergency_path(slot):return S/('resource-'+slot+'-emergency.json')
+def emergency_fence(slot,base):
+    # Independent of the global gate. Keep on uncertainty for manual reconciliation.
+    with launch_serial():
+        write_lease(emergency_path(slot),base)
+    fd=os.open(S,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None):
+    """Foreground-only workload contract. A durable lease fences abnormal exits."""
+    path=lease_path(slot);check_lease(slot)
+    interrupted=[None];old={}
+    for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
+        old[sig]=signal.signal(sig,lambda s,f:interrupted.__setitem__(0,s))
+    child=None;known={};known_groups=set();saved={};phase='running';health_fd=None
+    def unhealthy():
+        nonlocal health_fd
+        if health_fd is not None:
+            os.close(health_fd);health_fd=None
+    base={'supervisor':os.getpid(),'supervisor_birth':proc_table()[os.getpid()][2],'phase':'starting','time':time.time(),'task':task,'created_at':created,'health_protocol':1}
+    if review_profile is not None:
+        base.update(review_profile=review_profile,command_digest=command_digest)
+    def observe():
+        groups_before=len(known_groups)
+        rows=proc_table();live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'))
+        if live!=saved or len(known_groups)!=groups_before:
+            saved.clear();saved.update(live)
+            write_lease(path,{**base,'phase':phase,'pgid':child.pid,'observed':live,'known':known,'known_groups':sorted(known_groups)})
+        return live
+    try:
+        health_fd=health_open(slot)
+        write_lease(path,base)
+        if interrupted[0]:path.unlink();return refuse('interrupted before start')
+        with launch_serial():
+            final_admission(path,admitted_leases)
+            if interrupted[0]:path.unlink();return refuse('interrupted before start')
+            child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**({'stdin':subprocess.DEVNULL} if review_profile is not None else {}))
+        rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
+        live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'));saved.update(live)
+        write_lease(path,{**base,'phase':'running','pgid':child.pid,'observed':live,'known':known,'known_groups':sorted(known_groups)})
+        gate.close()
+        reason=None;code=None;last=0
+        while True:
+            live=observe()
+            code=child.poll()
+            if interrupted[0]:reason='signal '+str(interrupted[0]);break
+            if code is not None:
+                # Allow orderly CLI/helper shutdown rather than killing it immediately.
+                deadline=time.monotonic()+5
+                live=observe()
+                while live and time.monotonic()<deadline and not interrupted[0]:
+                    time.sleep(.25);live=observe()
+                if interrupted[0]:reason='signal '+str(interrupted[0])
+                elif live:reason='leader exited with persistent descendants'
+                break
+            if monitor and time.monotonic()-last>=5:
+                last=time.monotonic();reason=monitor()
+                if reason:break
+            time.sleep(.5)
+        if reason:
+            phase='stopping'
+            # Release the health lock before any potentially failing write.
+            with launch_serial():unhealthy()
+            # The existing lease already fences the workload. Failed persistence
+            # enters emergency cleanup rather than abandoning the child.
+            transition_lease(path,{**base,'phase':phase,'pgid':child.pid,'observed':saved,'known':known,'known_groups':sorted(known_groups)},gate,wait=2)
+            if not cleanup_owned(child,known,known_groups,base.get('leader_birth')):
+                transition_lease(path,{**base,'phase':'unresolved','pgid':child.pid,'remaining':known,'known_groups':sorted(known_groups)},gate,wait=2)
+                print('RESULT INTERRUPTED: cleanup uncertain; lease retained',flush=True);return 75
+        live=observe()
+        if live or child.poll() is None:
+            transition_lease(path,{**base,'pgid':child.pid,'remaining':live,'known':known,'known_groups':sorted(known_groups),'phase':'unresolved'},gate)
+            print('RESULT INTERRUPTED: managed descendants remain; lease retained',flush=True);return 75
+        with Gate(wait=30):
+            if not reason and final_check:reason=final_check()
+            if interrupted[0] and not reason:reason='signal '+str(interrupted[0])
+            path.unlink()
+        if reason:
+            print('RESULT INTERRUPTED: '+str(reason),flush=True);return 75
+        rc=child.returncode
+        print('RESULT '+('COMPLETED' if rc==0 else 'FAILED')+' child_exit='+str(rc),flush=True)
+        return rc if rc>=0 else 128-rc
+    except BaseException:
+        if child is None:
+            try:path.unlink()
+            except FileNotFoundError:pass
+        else:
+            # Existing starting/running lease stays fenced. Cleanup first: a busy
+            # gate or failed lease write must not prevent terminating our child.
+            # If serial is occupied, invalidate the pre-existing kernel health
+            # lock immediately. Any later final admission observes the release.
+            unhealthy()
+            evidence={**base,'pgid':child.pid,'known':known,'known_groups':sorted(known_groups)}
+            try:emergency_fence(slot,evidence)
+            except (OSError,ValueError,Deferred):
+                # Fall back to atomically marking the existing lease unresolved.
+                try:
+                    with launch_serial():write_lease(path,{**evidence,'phase':'unresolved'})
+                except (OSError,Deferred):pass
+            gate.close()
+            clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'))
+            try:emergency_fence(slot,{**base,'pgid':child.pid,'known':known,'known_groups':sorted(known_groups),'cleanup_observed':clean})
+            except (OSError,ValueError,Deferred):pass
+            try:
+                with Gate(wait=2):
+                    write_lease(path,{**base,'pgid':child.pid,'remaining':known,'known':known,'known_groups':sorted(known_groups),'phase':'unresolved','cleanup_observed':clean})
+            except (OSError,subprocess.SubprocessError,Deferred):pass
+            print('RESULT INTERRUPTED: supervision failed; lease retained; cleanup_observed='+str(clean),flush=True)
+            return 75
+        raise
+    finally:
+        unhealthy()
+        gate.close()
+        for sig,handler in old.items():signal.signal(sig,handler)
+class Gate:
+    def __init__(self,wait=0):
+        deadline=time.monotonic()+wait
+        while True:
+            self.cm=lock(START)
+            try:self.fd=self.cm.__enter__();break
+            except LockBusy:
+                if time.monotonic()>=deadline:raise
+                time.sleep(.05)
+    def close(self):
+        if self.fd is not None:self.cm.__exit__(None,None,None);self.fd=None
+    def __enter__(self):return self
+    def __exit__(self,*args):self.close()

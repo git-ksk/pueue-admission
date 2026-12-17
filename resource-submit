@@ -1,0 +1,224 @@
+#!/opt/homebrew/bin/python3
+"""Local admission and submission for Pueue; no project dependencies."""
+import argparse, fcntl, json, os, pathlib, subprocess, sys, time, uuid, hashlib, re, contextlib
+import resource_runtime as rt
+import resource_admission as ad
+import resource_recovery as recovery
+import resource_waiting as waiting
+import resource_park
+H=pathlib.Path.home(); BIN=H/'.local/bin'; P='/opt/homebrew/bin/pueue'
+LOCK=H/'.local/state/resource-extra-slot.lock'; AUDIT=H/'.local/state/resource-queue-audit.json'; LOG=H/'Library/Logs/resource-queue-audit.log'
+SELF=BIN/'resource-submit'; GUARD=BIN/'resource-guard'; PAR=BIN/'resource-parallel'
+RUN_KINDS={'heavy':'heavy-run','review':'review-run'}
+# Avoid persisting inherited credentials in new Pueue tasks. Load secrets inside the job from approved sources.
+ENV={k:v for k,v in os.environ.items() if k in ('HOME','USER','LOGNAME','PATH','SHELL','TMPDIR','LANG','LC_ALL','LC_CTYPE','TERM')}
+ENV.setdefault('HOME',str(H)); ENV.setdefault('PATH','/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin')
+def state():
+    return json.loads(subprocess.check_output([P,'status','-j'],env=ENV,text=True,timeout=10))
+def active(t):
+    return any(k in t['status'] for k in ('Running','Paused'))
+def block(msg):
+    print('BLOCK: '+msg,file=sys.stderr); return 75
+def group_ok(s,g):
+    return s.get('groups',{}).get(g,{}).get('parallel_tasks')==1
+def audit(s=None):
+    fd=os.open(AUDIT.with_suffix('.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return 75
+        return audit_locked(s)
+    finally:os.close(fd)
+def audit_class(t):
+    g=t.get('group');w=rt.words(t);route=rt.route(t)
+    if g not in ad.CAP:return 'verify: unknown group'
+    if route=='v2':return 'managed'
+    if route=='maintenance':return 'managed'
+    if route in ('heavy','default','opportunistic') and '--token' in w and w[w.index('--token')+1:w.index('--token')+2]:
+        return 'managed'
+    if w and w[0]==str(GUARD) and g=='heavy' and 'run' in w[1:]:
+        return 'legacy: guard route; no parallel approval'
+    if route in ('default','opportunistic'):return 'legacy: tokenless route; re-register if deferred'
+    return 'verify: wrapper not visible; check internal script or light exemption'
+
+def audit_locked(s=None):
+    s=state() if s is None else s
+    try: prev=json.loads(AUDIT.read_text())
+    except (OSError,ValueError): prev={'seen':[]}
+    seen=set(prev.get('seen',[])); now=set(); findings=[]
+    for k,t in s['tasks'].items():
+        # identity includes creation time so reset/reused IDs do not escape detection
+        ident=str(k)+':'+str(t.get('created_at',''));
+        g=t.get('group'); c=t.get('command','')
+        ident+=':'+str(g)+':'+hashlib.sha256(c.encode()).hexdigest();now.add(ident)
+        if ident in seen:continue
+        classification=audit_class(t)
+        if classification!='managed':findings.append(f'job={k} group={g} {classification}')
+    for g,n in ad.CAP.items():
+        if s.get('groups',{}).get(g,{}).get('parallel_tasks')!=n:findings.append(f'group={g} concurrency differs from policy')
+    if findings:
+        if LOG.exists() and LOG.stat().st_size>256*1024:os.replace(LOG,LOG.with_suffix('.log.1'))
+        fd=os.open(LOG,os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'a') as f:
+            for msg in findings:
+                line=time.strftime('%Y-%m-%d %H:%M:%S %z')+' '+msg
+                f.write(line+'\n');print(line)
+    tmp=AUDIT.with_suffix('.tmp'); fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w') as f:json.dump({'seen':sorted(now)},f)
+    os.replace(tmp,AUDIT)
+    return 0
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('kind',choices=[*ad.GROUP,'parallel','audit','freeze-build','v2-run',*RUN_KINDS.values()])
+    ap.add_argument('--token');ap.add_argument('--label');ap.add_argument('--class',dest='job_class');ap.add_argument('--min-free-gib',type=float)
+    ap.add_argument('--parked',choices=['v2']);ap.add_argument('--request-id');ap.add_argument('--review-profile',choices=[ad.REVIEW_PROFILE])
+    ap.add_argument('--alongside');ap.add_argument('--memory-mib',type=int);ap.add_argument('--disk-mib',type=int);ap.add_argument('--reason')
+    # Options follow kind and precede the explicit -- separator.
+    argv=sys.argv[1:]; split=argv.index('--') if '--' in argv else len(argv)
+    a=ap.parse_args(argv[:split]); cmd=argv[split+1:]
+    if a.request_id is not None and a.kind not in ('review','unit'):return block('request-id only valid for review/unit intake')
+    if a.review_profile and (a.kind not in ('review','v2-run') or (a.kind=='v2-run' and a.job_class!='review') or not ad.readonly_command(cmd)):return block('readonly review profile requires approved direct Codex argv')
+    if a.review_profile and a.request_id:return block('combined keyed/profile intake not supported in pilot')
+    if a.parked and a.kind!='v2-run':return block('parked marker only valid in v2 worker')
+    if a.kind=='audit':
+        if cmd:ap.error('audit takes no command')
+        try:
+            with rt.Gate():recovery.recover_locked()
+        except rt.Deferred:pass
+        return audit()
+    if a.kind=='freeze-build':
+        if cmd:ap.error('freeze-build takes no command')
+        with rt.Gate(wait=30):
+            p=rt.S/'resource-build-route-frozen'
+            if not rt.exists_strict(p):
+                fd=os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+                with os.fdopen(fd,'w') as f:f.write('frozen '+str(time.time())+'\n');f.flush();os.fsync(f.fileno())
+            print('Dedicated build routing frozen; existing tasks unchanged')
+        return 0
+    if not cmd:ap.error('command required after --')
+    if a.kind=='v2-run':
+        kind=a.job_class; token=a.token
+        if kind not in ad.GROUP or not token or not ad.TOKEN.fullmatch(token):return block('invalid v2 identity')
+        slot='v2-'+token
+        with rt.lock(rt.S/('resource-'+slot+'.lock')) as fd:
+            last_retry=None; last_log=-float('inf'); wait_started=time.monotonic(); receipt=None
+            while True:
+                retry=None
+                with contextlib.ExitStack() as stack:
+                    try:
+                        gate=stack.enter_context(rt.Gate(wait=10))
+                    except rt.LockBusy:
+                        retry='start gate busy before launch'
+                    if retry is None:
+                        s=rt.state();k,t=ad.own(s,kind,token)
+                        if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib):return block('v2 arguments mismatch')
+                        if pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 cwd mismatch')
+                        recovery.recover_locked()
+                        s=rt.state();k,t=ad.own(s,kind,token)
+                        if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib) or pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 identity changed after recovery')
+                        known=waiting.identity(k,t,kind,token)
+                        if receipt is None:
+                            waiting.previous(known);receipt=known
+                        elif any(receipt[x]!=known[x] for x in ('task','created_at','kind','token','generation','owner_pid')):
+                            return block('v2 identity changed while waiting')
+                        try:
+                            if t.get('group')=='build' and not ad.build_route_ready(s,k):
+                                raise ad.RetryAdmission('waiting for old generation to drain')
+                            admitted_leases=set()
+                            active=ad.active_jobs(s,k,admitted_leases=admitted_leases)
+                            if a.review_profile!=ad.review_profile(t):return block('review profile identity mismatch')
+                            if a.review_profile and rt.words(t)[1:]!=sys.argv[1:]:return block('readonly review worker argv mismatch')
+                            ad.evaluate(kind,a.disk_mib,a.min_free_gib,t['path'],active,ad.snapshot(),profile=a.review_profile)
+                        except ad.RetryAdmission as e:
+                            retry=str(e)
+                            if kind!='deploy':
+                                if receipt is None:receipt=waiting.identity(k,t,kind,token)
+                                waiting.mark(receipt,'waiting',retry)
+                        if retry is None:
+                            if a.parked or resource_park.registered(k,token,rt.identity(t)):
+                                if rt.words(t)[1:]!=sys.argv[1:]:return block('parked worker argv mismatch')
+                                resource_park.worker_authorized(k,t,cmd,kind,token)
+                            waiting.mark(receipt,'launch-boundary',None)
+                            def monitor():
+                                free,pressure,load=ad.snapshot()
+                                if kind in ('review','unit') and (pressure==4 or free<5):return 'critical resource pressure'
+                                return None
+                            # No retry around supervise: once launched, even exit 75 is final.
+                            result=rt.supervise(cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,**({'review_profile':a.review_profile,'command_digest':ad.command_digest(t)} if a.review_profile else {}))
+                            if receipt is not None:
+                                try:waiting.mark(receipt,'terminal',None,result=result)
+                                except (OSError,ValueError,rt.Deferred) as e:print('WAIT RECEIPT RECONCILIATION REQUIRED: '+type(e).__name__,file=sys.stderr,flush=True)
+                            return result
+                # Only a proven pre-launch RetryAdmission is eligible to wait.
+                # Keep the same Pueue identity; never re-submit or re-run a child.
+                if kind=='deploy':return rt.refuse(retry)
+                now=time.monotonic()
+                if retry!=last_retry or now-last_log>=60:
+                    print('WAITING ADMISSION: '+retry+' wait_seconds='+str(int(now-wait_started)),flush=True)
+                    last_retry=retry; last_log=now
+                time.sleep(30)
+    if a.kind in RUN_KINDS.values():
+        if a.min_free_gib is None:a.min_free_gib=10
+        group='heavy' if a.kind=='heavy-run' else 'default'
+        slot='heavy' if group=='heavy' else 'extra'
+        with rt.lock(rt.HEAVY if slot=='heavy' else rt.EXTRA) as fd:
+            with rt.Gate() as gate:
+                # Both slots must be clear for a new standalone job.
+                rt.check_lease("heavy"); rt.check_lease("extra")
+                s=rt.state(); k,t=rt.own(s,group,a.token)
+                if rt.other(s,k):return rt.refuse('other job active; defer later job rather than interrupt existing work')
+                if group=='default' and rt.legacy_queued(s):return rt.refuse('legacy heavy queued; defer review until migration jobs drain')
+                if subprocess.run([str(GUARD),'--min-free-gib',str(a.min_free_gib),'check']).returncode:return rt.refuse('resource guard')
+                def monitor():
+                    if group=='heavy':return None
+                    pressure=int(subprocess.check_output(['/usr/sbin/sysctl','-n','kern.memorystatus_vm_pressure_level'],text=True,timeout=5))
+                    if pressure==4 or __import__('shutil').disk_usage('/System/Volumes/Data').free/2**30<10:return 'critical pressure or capacity'
+                    return None
+                return rt.supervise(cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=set())
+    if not a.label:ap.error('--label required')
+    if not all(not re.search(r'(?i)(?:--?(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)(?:=|$)|(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)\s*[:=]|https?://[^/\s]+:[^/\s]+@|\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{12,})',x) for x in [a.label,a.reason or '',*cmd]):
+        return block('credential-like argument rejected; use secure runtime retrieval')
+    token=uuid.uuid4().hex
+    if a.kind in ad.GROUP:
+        kind=a.kind; floor=a.min_free_gib if a.min_free_gib is not None else (5 if kind=='review' else 15 if kind in ('build','heavy','simulator') else 10)
+        disk=a.disk_mib if a.disk_mib is not None else ad.DEFAULT_DISK[kind]
+        if not (5 if kind=='review' else 10)<=floor<10000 or not 0<=disk<=1024*100:ap.error('invalid disk estimate or threshold')
+        parked_id=None;direct=None
+        with rt.Gate(wait=30),resource_park.tick_budget(seconds=15):
+            submission_state=state()
+            if not ad.group_ok(submission_state):raise rt.Deferred('v2 group configuration invalid')
+            cwd=pathlib.Path.cwd().resolve()
+            if cwd==pathlib.Path('/') or cwd==H:raise rt.Deferred('use dedicated repository or evidence directory')
+            if kind in ('review','unit'):
+                parked_id=resource_park.auto_intake(kind,a.label,disk,floor,cmd,cwd,submission_state,request_id=a.request_id)
+            if parked_id is None:
+                run=[str(SELF),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--']+cmd
+                if a.review_profile:run[run.index('--'):run.index('--')]=['--review-profile',a.review_profile]
+                group=ad.submit_group(kind,submission_state) if hasattr(ad,'submit_group') else ad.GROUP[kind]
+                try:direct=subprocess.run([P,'add','-g',group,'-p','-l',a.label,'-e','--']+run,env=ENV,timeout=3,capture_output=True,text=True)
+                except (subprocess.TimeoutExpired,resource_park.TickExpired) as e:raise rt.Deferred('direct registration outcome uncertain; inspect queue before retry') from e
+        # No potentially blocking acknowledgment or diagnostic under start gate.
+        if parked_id is not None:print(parked_id,flush=True);return 0
+        if direct.stdout:sys.stdout.write(direct.stdout)
+        if direct.stderr:sys.stderr.write(direct.stderr)
+        return direct.returncode
+    if a.min_free_gib is None:a.min_free_gib=10
+    if not 10<=a.min_free_gib<10000:ap.error('minimum free disk must be >=10 GiB')
+    s=state(); g={'heavy':'heavy','review':'default','parallel':'opportunistic'}[a.kind]
+    if not rt.valid(s):return block('group concurrency not one')
+    if a.kind=='parallel':
+        if not a.alongside or a.memory_mib is None or a.disk_mib is None or not a.reason:ap.error('parallel requires alongside, memory, disk and reason')
+        primary=s['tasks'].get(a.alongside,{})
+        args=[str(PAR),'--token',token,'--created-at',rt.identity(primary),'--alongside',a.alongside,'--memory-mib',str(a.memory_mib),'--disk-mib',str(a.disk_mib),'--reason',a.reason]
+        if subprocess.run(args+['check']).returncode:return 75
+        run=args+['run','--']+cmd
+    else:
+        if a.kind=='review' and (any(active(t) for t in s['tasks'].values()) or rt.legacy_queued(s)):return block('active jobs; consider parallel admission or retry')
+        args=[str(GUARD),'--min-free-gib',str(a.min_free_gib)]
+        if subprocess.run(args+['check']).returncode:return 75
+        run=[str(SELF),RUN_KINDS[a.kind],'--token',token,'--min-free-gib',str(a.min_free_gib),'--']+cmd
+    return subprocess.run([P,'add','-g',g,'-p','-l',a.label,'-e','--']+run,env=ENV).returncode
+if __name__=='__main__':
+    try:sys.exit(main())
+    except resource_park.TickExpired:sys.exit(block('adaptive intake budget exhausted; inspect registration journal before retry'))
+    except rt.Deferred as e:sys.exit(rt.refuse(e))
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError) as e:sys.exit(block(type(e).__name__))

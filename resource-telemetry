@@ -1,0 +1,163 @@
+#!/opt/homebrew/bin/python3
+"""Read-only observation of the managed queue; never controls admission or jobs."""
+import argparse, datetime as dt, fcntl, hashlib, json, math, os, pathlib, re, shlex, shutil, sqlite3, stat, subprocess, time
+H=pathlib.Path.home(); S=H/'.local/state'; ROOT=S/'resource-telemetry'; P='/opt/homebrew/bin/pueue'
+CLASSES={'review','unit','build','heavy','emulator','simulator','deploy'}
+TOKEN=re.compile(r'^[0-9a-f]{32}$')
+def output(*args):return subprocess.check_output(args,text=True,timeout=5)
+def digest(x):return hashlib.sha256(x.encode()).hexdigest()
+def timestamp(x):
+    try:return dt.datetime.fromisoformat(x).timestamp()
+    except (TypeError,ValueError):return None
+def elapsed(a,b):return max(0,b-a) if a is not None and b is not None else None
+def swap_mib(s):
+    m=re.search(r'\bused\s*=\s*([0-9.]+)\s*([KMGTP])',s)
+    if not m:raise ValueError('unknown swap format')
+    return float(m[1])*1024**('KMGTP'.index(m[2])-1)
+def process_rows(s):
+    rows={}
+    for line in s.splitlines():
+        p=line.strip().split(maxsplit=6)
+        if len(p)!=7:raise ValueError('incomplete process snapshot')
+        pid,ppid,pgid,rss=map(int,p[:4]); cpu=float(p[4])
+        if pid in rows or not math.isfinite(cpu) or min(pid,ppid,pgid,rss,cpu)<0:raise ValueError('invalid process snapshot')
+        rows[pid]=(ppid,pgid,rss,cpu,p[5],p[6])
+    if not rows:raise ValueError('empty process snapshot')
+    return rows
+def managed(t):
+    try:
+        w=shlex.split(t['command']); i=w.index('--',2); opts=w[2:i]
+        if w[:2]!=[str(H/'.local/bin/resource-submit'),'v2-run'] or len(opts)%2:return None
+        o=dict(zip(opts[::2],opts[1::2])); k=o['--class']; token=o['--token']
+        if k not in CLASSES or not TOKEN.fullmatch(token):return None
+        expected={'review':'cloud-review','unit':'unit'}.get(k,'heavy')
+        if t.get('group') not in (('heavy','build') if k=='build' else (expected,)):return None
+        # Hash only local work identity; do not store command, environment, label, path, or stdout.
+        return k,token,digest(str(t.get('path',''))),digest(json.dumps(w[i+1:],ensure_ascii=False))
+    except (ValueError,KeyError,TypeError):return None
+def job_key(i,t):return digest(str(i)+'|'+str(t.get('created_at','')))
+def state_fields(t):
+    status=t['status']
+    if len(status)!=1:raise ValueError('unknown status')
+    name=next(iter(status)); v=status[name]
+    if name not in ('Running','Paused','Queued','Stashed','Done'):raise ValueError('unknown status')
+    if not isinstance(v,dict):v={}
+    result=v.get('result'); result_name=None;code=None
+    if isinstance(result,dict) and type(result.get('Failed')) is int:result_name='Failed';code=result['Failed']
+    elif result in ('Success','Killed','DependencyFailed'):result_name=result
+    elif result is not None:result_name='Other'
+    return name,timestamp(v.get('enqueued_at')),timestamp(v.get('start')),timestamp(v.get('end')),result_name,code
+def measure(t,i,info,rows,lease_dir):
+    p=lease_dir/('resource-v2-'+info[1]+'-lease.json')
+    try:
+        st=p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_size>1024*1024:return None
+        l=json.loads(p.read_text()); sup=rows.get(l['supervisor'])
+        if str(l['task'])!=str(i) or l['created_at']!=t['created_at'] or l['phase']!='running' or not sup or sup[5]!=l['supervisor_birth'] or sup[4].startswith('Z'):return None
+        g=l['pgid']; leader=rows.get(g)
+        # Group-only membership requires a verified live leader; otherwise use known identities.
+        verified=leader and leader[5]==l.get('leader_birth')
+        known={**l.get('known',{}),**l.get('observed',{})}
+        found={pid for pid,r in rows.items() if (verified and r[1]==g) or known.get(str(pid))==r[5]}
+        found.discard(l['supervisor'])
+        while True:
+            more={pid for pid,r in rows.items() if r[0] in found}
+            if more<=found:break
+            found|=more
+        live=[rows[pid] for pid in found if not rows[pid][4].startswith('Z')]
+        if not live:return None
+        return sum(r[2] for r in live)*1024,sum(r[3] for r in live),len(live),float(l['time'])
+    except (OSError,ValueError,KeyError,TypeError):return None
+SCHEMA="""
+CREATE TABLE IF NOT EXISTS host(ts REAL PRIMARY KEY, free_bytes INTEGER, mem_bytes INTEGER, pressure INTEGER, swap_mib REAL, load1 REAL, load5 REAL, running INTEGER, queued INTEGER);
+CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY, task_id TEXT, created REAL, class TEXT, repo_hash TEXT, command_hash TEXT, status TEXT, enqueued REAL, started REAL, ended REAL, result TEXT, exit_code INTEGER, payload_first REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS samples(ts REAL, key TEXT, rss_bytes INTEGER, cpu_pct REAL, processes INTEGER, PRIMARY KEY(ts,key));
+CREATE INDEX IF NOT EXISTS samples_key ON samples(key,ts);
+CREATE INDEX IF NOT EXISTS jobs_updated ON jobs(updated);
+"""
+def connect(root):
+    root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    st=root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077:raise ValueError('unsafe telemetry directory')
+    db=root/'metrics.sqlite3'
+    if db.exists() or db.is_symlink():
+        st=db.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:raise ValueError('unsafe database')
+    c=sqlite3.connect(db,timeout=1)
+    c.execute('PRAGMA journal_mode=DELETE')
+    page_size=c.execute('PRAGMA page_size').fetchone()[0]
+    limit=(64*1024*1024)//page_size
+    if c.execute('PRAGMA max_page_count='+str(limit)).fetchone()[0]>limit:
+        c.close();raise ValueError('database exceeds configured capacity; offline maintenance required')
+    c.executescript(SCHEMA)
+    return c
+def collect(c,s,rows,host,now,lease_dir):
+    active=[(i,t) for i,t in s['tasks'].items() if 'Running' in t['status'] or 'Paused' in t['status']]
+    queued=sum('Queued' in t['status'] for t in s['tasks'].values())
+    cutoff=now-14*86400
+    # Commit pruning before inserts; full databases can then reuse freed pages.
+    with c:
+        c.execute('DELETE FROM host WHERE ts<?',(cutoff,))
+        c.execute('DELETE FROM samples WHERE ts<?',(cutoff,))
+        c.execute('DELETE FROM jobs WHERE updated<? OR (ended IS NOT NULL AND ended<?)',(cutoff,cutoff))
+        c.execute('DELETE FROM samples WHERE rowid IN (SELECT rowid FROM samples ORDER BY ts DESC LIMIT -1 OFFSET 90000)')
+        # Proactive bounded eviction when close to the configured cap.
+        pages=c.execute('PRAGMA page_count').fetchone()[0];free=c.execute('PRAGMA freelist_count').fetchone()[0]
+        limit=c.execute('PRAGMA max_page_count').fetchone()[0]
+        if pages-free>limit*0.8:
+            c.execute('DELETE FROM samples WHERE rowid IN (SELECT rowid FROM samples ORDER BY ts LIMIT 20000)')
+            c.execute('DELETE FROM host WHERE ts IN (SELECT ts FROM host ORDER BY ts LIMIT 5000)')
+            c.execute("DELETE FROM jobs WHERE key IN (SELECT key FROM jobs WHERE status IN ('Done','Missing') ORDER BY updated LIMIT 1000)")
+            c.execute('DELETE FROM samples WHERE key NOT IN (SELECT key FROM jobs)')
+    with c:
+        # Only mark missing after a complete successful queue observation; never infer success.
+        c.execute("UPDATE jobs SET status='Missing' WHERE status IN ('Running','Paused','Queued','Stashed')")
+        c.execute('INSERT OR REPLACE INTO host VALUES(?,?,?,?,?,?,?,?,?)',(now,*host,len(active),queued))
+        for i,t in s['tasks'].items():
+            info=managed(t)
+            if not info:continue
+            status,enq,start,end,result,code=state_fields(t); created=timestamp(t.get('created_at'))
+            if created is None or (status=='Done' and (end or created)<cutoff):continue
+            key=job_key(i,t)
+            m=measure(t,i,info,rows,lease_dir) if status=='Running' else None
+            c.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET status=excluded.status,enqueued=coalesce(excluded.enqueued,jobs.enqueued),started=coalesce(excluded.started,jobs.started),ended=coalesce(excluded.ended,jobs.ended),result=excluded.result,exit_code=excluded.exit_code,payload_first=coalesce(jobs.payload_first,excluded.payload_first),updated=excluded.updated""",(key,str(i),created,info[0],info[2],info[3],status,enq,start,end,result,code,m[3] if m else None,now))
+            if m:c.execute('INSERT OR REPLACE INTO samples VALUES(?,?,?,?,?)',(now,key,*m[:3]))
+        c.execute('DELETE FROM host WHERE ts<?',(cutoff,));c.execute('DELETE FROM samples WHERE ts<?',(cutoff,));c.execute('DELETE FROM jobs WHERE updated<? OR (ended IS NOT NULL AND ended<?)',(cutoff,cutoff))
+        c.execute('DELETE FROM samples WHERE rowid IN (SELECT rowid FROM samples ORDER BY ts DESC LIMIT -1 OFFSET 100000)')
+def sample(root):
+    root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    st=root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077:raise ValueError('unsafe telemetry directory')
+    fd=os.open(root/'collect.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return
+        now=time.time()
+        s=json.loads(output(P,'status','-j'))
+        if not isinstance(s.get('tasks'),dict) or not isinstance(s.get('groups'),dict):raise ValueError('invalid queue snapshot')
+        rows=process_rows(output('/bin/ps','-axo','pid=,ppid=,pgid=,rss=,%cpu=,state=,lstart='))
+        pressure=int(output('/usr/sbin/sysctl','-n','kern.memorystatus_vm_pressure_level'))
+        if pressure not in (1,2,4):raise ValueError('unknown pressure')
+        host=(shutil.disk_usage('/System/Volumes/Data').free,int(output('/usr/sbin/sysctl','-n','hw.memsize')),pressure,swap_mib(output('/usr/sbin/sysctl','-n','vm.swapusage')),*os.getloadavg()[:2])
+        with connect(root) as c:
+            collect(c,s,rows,host,now,S)
+    finally:os.close(fd)
+def report(root):
+    db=root/'metrics.sqlite3'
+    if not db.exists() and not db.is_symlink():return {'samples':0}
+    for path,kind in ((root,stat.S_ISDIR),(db,stat.S_ISREG)):
+        st=path.lstat()
+        if not kind(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077:raise ValueError('unsafe report path')
+    with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=1) as c:
+        c.row_factory=sqlite3.Row
+        latest=c.execute('SELECT * FROM host ORDER BY ts DESC LIMIT 1').fetchone()
+        prev=c.execute('SELECT * FROM host WHERE ts<? ORDER BY ts DESC LIMIT 1',(latest['ts']-60,)).fetchone() if latest else None
+        groups=[dict(r) for r in c.execute("""SELECT class,count(*) AS jobs,sum(result='Success') AS successes,avg(CASE WHEN ended IS NOT NULL THEN ended-started END) AS mean_wrapper_seconds,avg(started-enqueued) AS mean_queue_seconds,avg(payload_first-started) AS mean_observed_admission_seconds FROM jobs GROUP BY class ORDER BY class""")]
+        running=[dict(r) for r in c.execute("""SELECT j.task_id,j.class,MAX(s.rss_bytes) AS sampled_peak_rss_bytes,MAX(s.cpu_pct) AS sampled_peak_cpu_pct,COUNT(s.ts) AS samples FROM jobs j LEFT JOIN samples s ON j.key=s.key WHERE j.status='Running' GROUP BY j.key""")]
+        return {'host':dict(latest) if latest else None,'host_samples':c.execute('SELECT count(*) FROM host').fetchone()[0],'swap_mib_per_min':(latest['swap_mib']-prev['swap_mib'])*60/(latest['ts']-prev['ts']) if prev else None,'classes':groups,'running':running,'workload_profiles':[dict(r) for r in c.execute("""WITH peaks AS (SELECT key,MAX(rss_bytes) AS rss,MAX(cpu_pct) AS cpu,COUNT(*) AS samples FROM samples GROUP BY key) SELECT j.class,substr(j.repo_hash,1,12) AS repo,substr(j.command_hash,1,12) AS workload,COUNT(*) AS completed_sampled_runs,MAX(p.rss) AS max_sampled_rss_bytes,MAX(p.cpu) AS max_sampled_cpu_pct,MIN(p.samples) AS min_samples_per_run,AVG(j.ended-j.started) AS mean_wrapper_seconds FROM jobs j JOIN peaks p ON j.key=p.key WHERE j.result='Success' GROUP BY j.class,j.repo_hash,j.command_hash ORDER BY completed_sampled_runs DESC LIMIT 30""")],'note':'RSS sums shared pages; CPU is ps sampled percent; short jobs may lack payload samples; host disk and swap are not attributed to individual jobs.'}
+def main():
+    os.umask(0o077)
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['collect','report']);p.add_argument('--root',type=pathlib.Path,default=ROOT);a=p.parse_args()
+    if a.action=='collect':sample(a.root)
+    else:print(json.dumps(report(a.root),indent=2))
+if __name__=='__main__':main()

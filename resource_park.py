@@ -1,0 +1,247 @@
+"""Explicit pilot intake and one-shot dispatcher for cooperative Pueue jobs.
+No restart command, no queue reset, no automatically adopted manual stashes.
+"""
+import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib
+import resource_runtime as rt, resource_admission as ad, resource_dispatch as dispatch
+AUTO_INTAKE=rt.S/'resource-auto-intake-enabled'; MAX_PARKED=32
+REGISTRATION=rt.S/'resource-park-registration.json'
+ROOT=rt.S/'resource-parked'; JOURNAL=rt.S/'resource-park-reconcile.json'; FREEZE=rt.S/'resource-park-dispatch-frozen'; P='/opt/homebrew/bin/pueue'
+ENV={k:v for k,v in os.environ.items() if k in ('HOME','USER','LOGNAME','PATH','SHELL','TMPDIR','LANG','LC_ALL','LC_CTYPE','TERM')}
+def root():
+ ROOT.mkdir(mode=0o700,exist_ok=True);s=ROOT.lstat()
+ if not stat.S_ISDIR(s.st_mode) or s.st_uid!=os.getuid() or s.st_mode&0o077:raise rt.Deferred('unsafe parked registry')
+def save(i,record):
+ if not str(i).isdigit():raise ValueError('invalid id')
+ root();p=ROOT/(str(i)+'.json');rt.write_lease(p,record)
+ fd=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+ try:os.fsync(fd)
+ finally:os.close(fd)
+def read():
+ root();records={}
+ for name in os.listdir(ROOT):
+  if not name.endswith('.json'):continue
+  p=ROOT/name
+  if not p.stem.isdigit():raise rt.Deferred('invalid parked registry name')
+  s=p.lstat()
+  if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_nlink!=1 or s.st_mode&0o077:raise rt.Deferred('unsafe parked registry record')
+  r=json.loads(p.read_text())
+  if r.get('id')!=p.stem or r.get('phase') not in ('parked','dispatching','dispatched','held','revoked') or not isinstance(r.get('created'),(int,float)) or not math.isfinite(r['created']):raise rt.Deferred('invalid parked record')
+  records[p.stem]=r
+ return records
+def register(kind,label,disk,floor,cmd):
+ if kind not in ('review','unit'):raise ValueError('unsupported parked job')
+ disk=ad.DEFAULT_DISK[kind] if disk is None else disk
+ if not cmd or not 0<=disk<=1024*100 or not (5 if kind=='review' else 10)<=floor<10000:raise ValueError('unsupported parked job')
+ # Match the existing submitter credential filter; keep argv out of registry.
+ if any(re.search(r'(?i)(?:--?(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)(?:=|$)|(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)\s*[:=]|https?://[^/\s]+:[^/\s]+@|\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{12,})',x) for x in [label,*cmd]):raise ValueError('credential-like argument')
+ cwd=pathlib.Path.cwd().resolve()
+ if cwd in (pathlib.Path('/'),rt.H):raise ValueError('dedicated cwd required')
+ with rt.Gate(wait=30):
+  return register_locked(kind,label,disk,floor,cmd,cwd,rt.state(),read())
+
+def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
+ # Caller already holds start gate. Never create another stash on ambiguity.
+ if not ad.group_ok(s):raise rt.Deferred('group mismatch')
+ if request_id is not None:
+  existing=request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records)
+  if existing is not None:return existing
+ if sum(r['phase']=='parked' for r in records.values())>=MAX_PARKED:raise rt.Deferred('parked capacity reached; no task registered')
+ if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; reconcile before retry')
+ token=uuid.uuid4().hex; argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2','--',*cmd]
+ # Persist intent before the non-idempotent external action. A crash, lost
+ # response or failed registry sync leaves the journal to block dispatch.
+ intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest(),'request_id':request_id}
+ fd=os.open(REGISTRATION,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+ with os.fdopen(fd,'w') as f:json.dump(intent,f);f.flush();os.fsync(f.fileno())
+ sync_state()
+ try:
+  i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
+  if not i.isdigit() or i in records:raise rt.Deferred('ambiguous parked registration')
+  t=rt.state()['tasks'][i];rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':dispatch.fingerprint(t),'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
+  if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t):raise rt.Deferred('parked identity mismatch')
+  if request_id is not None:rec.update(request_id=request_id,request_hash=request_hash(kind,label,disk,floor,cmd,cwd))
+  save(i,rec)
+  # Once the record is durable and journal removal succeeds, return the ID.
+  # Failure of the final directory sync can only resurrect the hold on reboot;
+  # it must not tell a caller to resubmit a committed registration.
+  REGISTRATION.unlink()
+ except (Exception,KeyboardInterrupt) as e:
+  raise rt.Deferred('registration uncertain; do not retry; reconcile journal') from e
+ try:sync_state()
+ except OSError:pass # durable record already exists; retry same request ID if acknowledgment lost
+ return i
+
+def intake_enabled():
+ # Deliberate freeze returns ordinary submissions to the old route. Unknown
+ # marker state is an error, never an implicit route change.
+ return rt.exists_strict(AUTO_INTAKE) and not rt.exists_strict(FREEZE)
+
+def should_park(kind,disk,floor,cwd,s,records):
+ # Preserve low latency for immediately admissible jobs. Older parked work
+ # has priority over new review/unit intake, regardless of class.
+ if any(r['phase']=='parked' for r in records.values()):return True
+ group=ad.GROUP[kind]
+ if group in pending_groups(s):return True
+ if sum(t.get('group')==group and any(x in t['status'] for x in ('Queued','Running','Paused')) for t in s['tasks'].values())>=s['groups'][group]['parallel_tasks']:return True
+ try:ad.evaluate(kind,disk,floor,str(cwd),ad.active_jobs(s,'-1'),ad.snapshot())
+ except ad.RetryAdmission:return True
+ # A non-retryable storage or identity fault is not an admission decision.
+ return False
+
+def request_hash(kind,label,disk,floor,cmd,cwd):
+ return hashlib.sha256(json.dumps([kind,label,int(disk),float(floor),list(cmd),str(cwd)],separators=(',',':')).encode()).hexdigest()
+
+def request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records):
+ if not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',request_id) or re.search(r'(?i)^(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|ASIA)',request_id):raise ValueError('invalid request id')
+ matches=[(i,rec) for i,rec in records.items() if rec.get('request_id')==request_id]
+ if not matches:return None
+ if len(matches)!=1:raise rt.Deferred('ambiguous request id; reconcile')
+ i,rec=matches[0];task=s['tasks'].get(i)
+ if rec.get('request_hash')!=request_hash(kind,label,disk,floor,cmd,cwd):raise rt.Deferred('request id reused with different arguments')
+ if not task or rec.get('fingerprint')!=dispatch.fingerprint(task):raise rt.Deferred('previous request identity unavailable; do not replay')
+ return i
+
+def auto_intake(kind,label,disk,floor,cmd,cwd,s,request_id=None):
+ # Idempotent rollout requires a caller-provided stable request ID. Legacy
+ # unkeyed submissions retain the direct route until callers are migrated.
+ if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; reconcile before retry')
+ if request_id is None:return None
+ records=read()
+ existing=request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records)
+ if existing is not None:return existing
+ if not intake_enabled():raise rt.Deferred('keyed intake disabled or frozen; no new registration')
+ if journal_exists():raise rt.Deferred('interrupted reconciliation; reconcile before intake')
+ # Keyed requests always take the durable path, including idle cases. A
+ # separate timer can dispatch promptly; never trade acknowledgement safety
+ # for a direct add without an idempotency record.
+ return register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=request_id)
+
+def worker_authorized(i,t,cmd,kind,token):
+ # The worker calls this under the global gate before child launch.
+ # Direct manual start of a registered, still-parked job is not authorized.
+ rec=read().get(str(i));words=rt.words(t)
+ opts=words[:words.index('--')] if '--' in words else []
+ if opts.count('--parked')!=1 or opts[opts.index('--parked')+1:opts.index('--parked')+2]!=['v2']:raise rt.Deferred('registered parked marker missing or changed')
+ if not rec or rec.get('version')!=2 or rec.get('phase') not in ('dispatching','dispatched') or rec.get('authorized') is not True or rec.get('token')!=token or rec.get('fingerprint')!=dispatch.fingerprint(t):
+  raise rt.Deferred('parked authorization unavailable or changed')
+ info=ad.task_info(t)
+ if not info or info[:2]!=(kind,token) or '--' not in words or words[words.index('--')+1:]!=cmd:
+  raise rt.Deferred('parked payload identity mismatch')
+ return True
+
+def registered(i,token,created_at=None):
+ # Check both numeric ID + token; a reused numeric ID with a different token
+ # is not adopted. A registered token cannot bypass authorization by editing argv.
+ try:ROOT.lstat()
+ except FileNotFoundError:return False
+ return any(r.get('token')==token or (str(i)==rid and (not r.get('task_created_at') or r.get('task_created_at')==created_at)) for rid,r in read().items())
+
+class TickExpired(Exception):pass
+
+@contextlib.contextmanager
+def tick_budget(seconds=8):
+ def expired(*_):raise TickExpired('dispatch tick budget exhausted')
+ old=signal.signal(signal.SIGALRM,expired);signal.setitimer(signal.ITIMER_REAL,seconds)
+ try:yield
+ finally:signal.setitimer(signal.ITIMER_REAL,0);signal.signal(signal.SIGALRM,old)
+
+def reconcile(s,records):
+ for i,r in records.items():
+  if r['phase']!='parked':continue
+  task=s['tasks'].get(i)
+  if not task or not dispatch.eligible_record(r,task):
+   r['phase']='held';r['reason']='identity or stash changed';save(i,r);continue
+  token=r.get('token','')
+  if not re.fullmatch('[0-9a-f]{32}',token):raise rt.Deferred('invalid parked token')
+  if rt.exists_strict(rt.S/'resource-waiting'/(token+'.json')) or rt.exists_strict(rt.lease_path('v2-'+token)):
+   r['phase']='held';r['reason']='previous execution evidence';save(i,r)
+
+def sync_state():
+ fd=os.open(rt.S,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+ try:os.fsync(fd)
+ finally:os.close(fd)
+
+def journal_exists():
+ try:JOURNAL.lstat();return True
+ except FileNotFoundError:return False
+
+def reconciled_snapshot(records):
+ # Intent is durable before observing potentially changed queue state.
+ # On any timeout, crash or write failure leave it in place. No auto-clear.
+ if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
+ fd=os.open(JOURNAL,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+ with os.fdopen(fd,'w') as f:
+  json.dump({'phase':'reconciling','ids':[i for i,r in records.items() if r['phase']=='parked'],'time':time.time()},f);f.flush();os.fsync(f.fileno())
+ sync_state()
+ s=rt.state();reconcile(s,records)
+ JOURNAL.unlink();sync_state()
+ return s
+
+def tick():
+ with rt.lock(rt.S/'resource-park-controller.lock'),tick_budget():
+  # No expensive Pueue snapshot if registry has no work.
+  if rt.exists_strict(FREEZE):return None
+  if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
+  if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
+  records=read()
+  if not any(r['phase']=='parked' for r in records.values()):return None
+  with rt.Gate(wait=1):
+   if rt.exists_strict(FREEZE):return None
+   if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
+   records=read()
+   if sum(r['phase']=='parked' for r in records.values())>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
+   s=reconciled_snapshot(records)
+   if not any(r['phase']=='parked' for r in records.values()):return None
+   blocked=pending_groups(s)
+   if all(t.get('group') in blocked for i,t in s['tasks'].items() if i in records and records[i]['phase']=='parked'):return None
+   active=ad.active_jobs(s,'-1')
+   def enqueue(i):subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
+   def refresh():
+    fresh=reconciled_snapshot(records)
+    return fresh
+   return dispatch.dispatch_once(s,records,active,ad.snapshot(),save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups)
+
+def pending_groups(s):
+ # Ordinary waiting wrappers reserve their own class, not every class.
+ # A pending exclusive workload gets drain priority; unclassified work
+ # remains a global hold. Running leased work is evaluated by admission.
+ blocked=set();all_groups=set(ad.CAP)
+ for t in s['tasks'].values():
+  status=t['status'];info=ad.task_info(t)
+  if 'Queued' not in status and 'Running' not in status and 'Paused' not in status:continue
+  if not info or 'Paused' in status:return all_groups
+  if 'Running' in status and rt.exists_strict(rt.lease_path('v2-'+info[1])):continue
+  if info[0] in ad.EXCLUSIVE:return all_groups
+  blocked.add(t['group'])
+ return blocked
+
+def pending(s):return bool(pending_groups(s))
+
+def main():
+ import argparse
+ ap=argparse.ArgumentParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float,default=10);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
+ if a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))
+ elif a.action=='tick':print('dispatch',tick())
+ elif a.action=='service-tick':
+  try:
+   i=tick()
+   if i is not None:print('DISPATCH '+i,flush=True)
+  except rt.LockBusy:pass
+  except TickExpired:print('DISPATCH HOLD tick budget exhausted',file=sys.stderr,flush=True) # next scheduled scan; do not contend for the gate
+  except (rt.Deferred,OSError,ValueError,subprocess.SubprocessError) as e:print('DISPATCH HOLD '+type(e).__name__,file=sys.stderr,flush=True)
+ elif a.action=='revoke':
+  with rt.Gate(wait=30):
+   records=read();r=records[a.id]
+   if r['phase']!='parked':raise rt.Deferred('only an undispatched registration can be revoked')
+   save(a.id,{**r,'phase':'revoked','authorized':False})
+  print('Automation authorization revoked; queue unchanged')
+ elif a.action=='freeze':
+  with rt.Gate(wait=30):
+   if not rt.exists_strict(FREEZE):
+    fd=os.open(FREEZE,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w') as f:f.write('frozen\n');f.flush();os.fsync(f.fileno())
+  print('Parked dispatch frozen; existing jobs untouched')
+ else:
+  with rt.Gate(wait=10):
+   s=rt.state();print(json.dumps([{'id':i,'phase':r['phase'],'age_seconds':round(time.time()-r['created']),'request_id':r.get('request_id'),'queue_state':list(s['tasks'].get(i,{}).get('status',{}))} for i,r in read().items()]))
+if __name__=='__main__':main()
