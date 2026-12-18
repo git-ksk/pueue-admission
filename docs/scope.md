@@ -1,4 +1,6 @@
-# Scope and roadmap
+# Scope and release constraints
+
+See the [tracked roadmap](roadmap.md) for milestone ordering and issue dependencies. The constraints below remain applicable throughout development.
 
 ## Keep the upstream boundary
 
