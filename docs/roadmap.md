@@ -1,13 +1,15 @@
 # Roadmap to v0.1.0
 
-This is a development plan, not a release schedule. Milestones are sequential acceptance gates; implementation and isolated testing may overlap. No production rollout is implied.
+This is a development plan, not a release schedule. Roadmap phases are sequential acceptance gates; implementation and isolated testing may overlap. No production rollout is implied.
 
-| Milestone | Issues | Exit criteria |
+| Phase | Issues | Exit criteria |
 | --- | --- | --- |
-| [M1 - Admission correctness](https://github.com/git-ksk/pueue-admission/milestone/1) | #4, #5, #6 | Accepted requests survive transient blockers; deferred work does not occupy execution slots; safe identity, reservations and fairness across classes. |
-| [M2 - Recovery and integration](https://github.com/git-ksk/pueue-admission/milestone/2) | #7, #8, #9 | Isolated real-daemon tests, conservative recovery, independent review and documented migration/rollback evidence. |
-| [M3 - Portable configuration](https://github.com/git-ksk/pueue-admission/milestone/3) | #10, #11, #12 | Validated configuration, platform boundary and audited compatibility cleanup; native integration capabilities or explicit limitations. |
-| [M4 - v0.1.0 release](https://github.com/git-ksk/pueue-admission/milestone/4) | #13, #14 | Reproducible installation and removal, operator documentation, release acceptance and independent review. |
+| M1 - Admission correctness | #4, #5, #6 | Accepted requests survive transient blockers; deferred work does not occupy execution slots; safe identity, reservations and fairness across classes. |
+| M2 - Recovery and integration | #7, #8, #9 | Isolated real-daemon tests, conservative recovery, independent review and documented migration/rollback evidence. |
+| M3 - Portable configuration | #10, #11, #12 | Validated configuration, platform boundary and audited compatibility cleanup; native integration capabilities or explicit limitations. |
+| M4 - v0.1.0 release | #13, #14 | Reproducible installation and removal, operator documentation, release acceptance and independent review. |
+
+All listed issues target the [v0.1.0 release milestone](https://github.com/git-ksk/pueue-admission/milestone/4). M1–M4 are roadmap phases, not separate releases. Move an issue to another release milestone only when its target changes.
 
 ## M1 architecture prerequisites
 
@@ -30,4 +32,4 @@ Account for queued and starting reservations across classes as well as active le
 
 P0: #4 and #5 define the admission contract together; #6 builds on that contract. #7 and #8 validate and harden it, with #9 gating migration. Integration tests should begin alongside M1. P1: #10 and #11 establish the portable interface; #12 evaluates optional native features and may explicitly defer unsupported features. P2: #13 and #14 gate the initial release. Priority labels describe release work order, not vulnerability severity.
 
-GitHub issues track acceptance evidence. Milestone completion requires review of the exit criteria, not just closing issues. No target date has been committed.
+GitHub issues track acceptance evidence. Phase completion requires review of the exit criteria, not just closing issues. No target date has been committed.
