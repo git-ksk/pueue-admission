@@ -9,6 +9,14 @@ This is a development plan, not a release schedule. Milestones are sequential ac
 | [M3 - Portable configuration](https://github.com/git-ksk/pueue-admission/milestone/3) | #10, #11, #12 | Validated configuration, platform boundary and audited compatibility cleanup; native integration capabilities or explicit limitations. |
 | [M4 - v0.1.0 release](https://github.com/git-ksk/pueue-admission/milestone/4) | #13, #14 | Reproducible installation and removal, operator documentation, release acceptance and independent review. |
 
+## M1 architecture prerequisites
+
+Before architecture approval, verify native queue transitions using an isolated Pueue daemon: task identity, slot release, cancellation and restart. Do not assume Running-to-Stashed is supported. If it is not, prefer deferral before worker execution; any task replacement requires proof that the payload never launched and preservation of logical request identity.
+
+Define durable outcomes for rejected intake, accepted deferral, uncertain registration, proven pre-launch failure, launched execution and unresolved cleanup. Exit code 75 alone never authorizes retry. Missing or ambiguous launch evidence remains fenced.
+
+Account for queued and starting reservations across classes as well as active leases; define ownership, expiry, reconciliation, bounded bypass and sustained-arrival tests. Deployment remains non-deferred until an explicit authorization lifecycle is approved, including expiry, cancellation, payload changes and restart.
+
 ## Design constraints
 
 - Pueue remains the authoritative task queue; admission journals are not a second scheduler.

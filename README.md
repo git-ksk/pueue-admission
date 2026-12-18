@@ -12,7 +12,7 @@ The intended initial platform is macOS on Apple Silicon with Pueue 4.0.5 and Pyt
 
 ## Project status and roadmap
 
-The snapshot contains resource admission, workload policies, cooperative supervision, experimental keyed intake and a regression suite. Durable deferred intake is not yet unified across workload classes. Cancellation can leave an unresolved lease that causes a subsequent submission to fail with exit 75; see [#4](https://github.com/git-ksk/pueue-admission/issues/4). Automatic resumption is not guaranteed for every admission path.
+The snapshot contains resource admission, workload policies, cooperative supervision, experimental keyed intake and a regression suite. Experimental durable keyed intake is limited to eligible review and unit requests. Ordinary unkeyed submissions use direct registration; pre-launch waiting can occupy a Pueue worker slot. Durable deferred intake is not yet unified across workload classes. Cancellation can leave an unresolved lease that causes a subsequent submission to fail with exit 75; see [#4](https://github.com/git-ksk/pueue-admission/issues/4). Automatic resumption is not guaranteed for every admission path.
 
 The next milestone focuses on admission correctness, followed by recovery and real-daemon integration tests, portable configuration, and an installable v0.1.0. See the [roadmap](docs/roadmap.md), [milestones](https://github.com/git-ksk/pueue-admission/milestones), and [open issues](https://github.com/git-ksk/pueue-admission/issues). There is no committed release date.
 

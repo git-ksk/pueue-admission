@@ -11,10 +11,10 @@ Current CI covers the inherited regression suite. It is not evidence that the pu
 
 ## Before an installable release
 
-1. Extract validated configuration and platform adapters (paths, thresholds, class caps, review profiles); remove private migration assumptions and obsolete compatibility branches after coverage review.
-2. Isolated Pueue integration tests and a reproducible installer/uninstaller; never touch an existing daemon implicitly.
-3. Harden marker identity, request capacity/fairness, rollback/drain, compound I/O and detached-process failure cases; test host/daemon restart separately.
-4. Document the cooperative trust model, native command boundaries and recovery procedures. No guarantee of a sandbox, starvation freedom, or exactly-once external effects.
-5. Add release checks and a stable public interface only after independent review.
+- Extract validated configuration and platform adapters (paths, thresholds, class caps, review profiles); remove private migration assumptions and obsolete compatibility branches after coverage review.
+- Isolated Pueue integration tests and a reproducible installer/uninstaller; never touch an existing daemon implicitly.
+- Harden marker identity, request capacity/fairness, rollback/drain, compound I/O and detached-process failure cases; test host/daemon restart separately.
+- Document the cooperative trust model, native command boundaries and recovery procedures. No guarantee of a sandbox, starvation freedom, or exactly-once external effects.
+- Add release checks and a stable public interface only after independent review.
 
 The experimental review profile is intentionally a placeholder pending a public configurable profile contract. The snapshot is not intended for deployment.
