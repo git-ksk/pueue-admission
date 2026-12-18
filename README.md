@@ -10,6 +10,12 @@ Pueue owns the queue, groups, worker pools, logs and task lifecycle. This extens
 
 The intended initial platform is macOS on Apple Silicon with Pueue 4.0.5 and Python 3.14. The code is an early research implementation with migration compatibility branches, hard-coded platform defaults and an experimental review profile; configuration and an isolated installer are planned. The review profile uses a placeholder model and is not enabled by default.
 
+## Project status and roadmap
+
+The snapshot contains resource admission, workload policies, cooperative supervision, experimental keyed intake and a regression suite. Durable deferred intake is not yet unified across workload classes. Cancellation can leave an unresolved lease that causes a subsequent submission to fail with exit 75; see [#4](https://github.com/git-ksk/pueue-admission/issues/4). Automatic resumption is not guaranteed for every admission path.
+
+The next milestone focuses on admission correctness, followed by recovery and real-daemon integration tests, portable configuration, and an installable v0.1.0. See the [roadmap](docs/roadmap.md), [milestones](https://github.com/git-ksk/pueue-admission/milestones), and [open issues](https://github.com/git-ksk/pueue-admission/issues). There is no committed release date.
+
 ## Development and CI
 
 Run the regression suite in an isolated temporary home. It uses mocks and small owned process fixtures; it must not operate on your real Pueue queue.
