@@ -1,6 +1,6 @@
 #!/opt/homebrew/bin/python3
 """Read-only, best-effort queue observation. Never authorizes work."""
-import argparse,datetime,json,math,os,pathlib,stat,sys,time
+import argparse,datetime,json,math,os,pathlib,stat,subprocess,sys,time
 sys.path.insert(0,str(pathlib.Path.home()/'.local/bin'))
 import resource_runtime as rt,resource_admission as ad
 REASONS={'exclusive or unclassified workload active':'EXCLUSIVE_WORKLOAD','repository/worktree or working directory conflict':'REPOSITORY_CONFLICT','critical resource pressure':'CRITICAL_RESOURCE_PRESSURE','local resource headroom insufficient':'LOCAL_HEADROOM','projected disk reserve insufficient':'DISK_RESERVE','build capacity reached':'BUILD_CAPACITY','class capacity reached':'CLASS_CAPACITY','expanded unit workload active; let units drain':'UNIT_DRAIN','two builds active; let them drain':'BUILD_DRAIN','second build requires green memory, stable swap and 20GiB projected reserve':'BUILD_HEADROOM','expanded local workload with unstable swap':'SWAP_UNSTABLE','fourth review requires stable headroom':'REVIEW_HEADROOM','extra unit requires green memory and stable headroom':'UNIT_HEADROOM','memory warning with insufficient stable headroom':'MEMORY_WARNING','waiting for old generation to drain':'GENERATION_DRAIN'}
@@ -22,8 +22,31 @@ def record(p):
   if not isinstance(obj,dict):raise ValueError('invalid record')
   return obj
 def matches(rec,i,t):return bool(rec and str(rec.get('task'))==i and rec.get('created_at')==rt.identity(t))
+def recovery_summary(running_names, queue_observed):
+ # Enumerate the same fence names admission checks. Do not read emergency or
+ # orphan records, expose their filenames, or infer absence from an I/O error.
+ queue_state='available' if queue_observed else 'unavailable'
+ try:
+  names=rt.state_names()
+  lease_names=rt.lease_names(names=names)
+  emergency_count=sum(n.startswith('resource-') and n.endswith('-emergency.json') for n in names)
+ except (OSError,ValueError,TypeError,rt.Deferred):
+  return {'state':'OBSERVATION_UNAVAILABLE','state_observation':'unavailable',
+          'queue_observation':queue_state,'lease_entries':None,
+          'unmatched_lease_entries':None,'emergency_entries':None}
+ unmatched=len(lease_names-running_names) if queue_observed else None
+ if emergency_count or unmatched:state='HOLD'
+ elif not queue_observed:state='OBSERVATION_UNAVAILABLE'
+ else:state='NO_FENCE_OBSERVED'
+ return {'state':state,'state_observation':'available','queue_observation':queue_state,
+         'lease_entries':len(lease_names),'unmatched_lease_entries':unmatched,
+         'emergency_entries':emergency_count}
 def observe(s,now,read=record):
- rows=[];warnings=[];leases={};receipts={};parked={};infos={}
+ rows=[];warnings=[];leases={};receipts={};parked={};infos={};running_names=set()
+ queue_observed=s is not None
+ if not queue_observed:
+  s={'tasks':{}}
+  warnings.append({'code':'QUEUE_OBSERVATION_UNAVAILABLE'})
  def get(p,i):
   try:return read(p)
   except (OSError,ValueError,TypeError):warnings.append({'id':i,'code':'OBSERVATION_UNAVAILABLE'});return None
@@ -32,8 +55,12 @@ def observe(s,now,read=record):
   if not any(k in t['status'] for k in ('Running','Queued','Paused','Stashed')):continue
   info=ad.task_info(t);infos[i]=info
   if info:
-   l=get(rt.lease_path('v2-'+info[1]),i);w=get(rt.S/'resource-waiting'/(info[1]+'.json'),i)
-   if matches(l,i,t):leases[i]=l
+   path=rt.lease_path('v2-'+info[1])
+   l=get(path,i);w=get(rt.S/'resource-waiting'/(info[1]+'.json'),i)
+   if matches(l,i,t):
+    leases[i]=l
+    if 'Running' in t['status'] and l.get('phase')=='running' and rt.identity(t):
+     running_names.add(path.name)
    if matches(w,i,t) and w.get('token')==info[1]:receipts[i]=w
   if 'Stashed' in t['status']:
    p=get(rt.S/'resource-parked'/(i+'.json'),i)
@@ -60,14 +87,24 @@ def observe(s,now,read=record):
   elif q=='Stashed':state='MANUAL_OR_UNVERIFIED_STASH';code='NOT_AUTO_MANAGED';elapsed=age(t.get('created_at'),now)
   else:state=q.upper();code='USER_OR_QUEUE_HOLD';elapsed=age(t.get('created_at'),now)
   rows.append({'id':i,'label':t.get('label') or '', 'group':g,'class':kind,'pueue_state':q,'state':state,'reason_code':code,'last_observed_reason':reason,'reason_observed_at':observed,'elapsed_seconds':elapsed,'blocking_job_ids':blockers,'parked_age_rank':rank,'recheck_interval_seconds':interval,'estimated_start':None})
- return {'schema_version':1,'observed_at':datetime.datetime.fromtimestamp(now,datetime.timezone.utc).isoformat(),'consistency':'non_atomic_read_only_snapshot','jobs':rows,'warnings':warnings,'notes':['Blocking IDs are observed candidates, not guaranteed dependencies.','No predicted start time; 30s is a nominal recheck interval, not an ETA.','Parked age rank is not execution order.']}
+ recovery=recovery_summary(running_names,queue_observed)
+ if recovery['state_observation']=='unavailable':warnings.append({'code':'RECOVERY_OBSERVATION_UNAVAILABLE'})
+ return {'schema_version':1,'observed_at':datetime.datetime.fromtimestamp(now,datetime.timezone.utc).isoformat(),'consistency':'non_atomic_read_only_snapshot','jobs':rows,'warnings':warnings,'recovery':recovery,'notes':['Blocking IDs are observed candidates, not guaranteed dependencies.','No predicted start time; 30s is a nominal recheck interval, not an ETA.','Parked age rank is not execution order.','Recovery observes state records and queue correlation, not supervisor health or admission permission.']}
 def main():
- ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true');a=ap.parse_args();data=observe(rt.state(),time.time())
- if a.json:print(json.dumps(data,ensure_ascii=False,indent=2));return
+ ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true');a=ap.parse_args();now=time.time()
+ try:data=observe(rt.state(),now)
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,subprocess.SubprocessError,rt.Deferred):
+  data=observe(None,now)
+ recovery=data['recovery'];exit_code=int('unavailable' in (recovery['queue_observation'],recovery['state_observation']))
+ if a.json:print(json.dumps(data,ensure_ascii=False,indent=2));return exit_code
  print('RESOURCE STATUS | '+data['observed_at']+' | read-only snapshot')
+ fields=('lease_entries','unmatched_lease_entries','emergency_entries')
+ counts=' '.join(k+'='+('?' if recovery[k] is None else str(recovery[k])) for k in fields)
+ print(f"Recovery: {recovery['state']} | {counts} | queue={recovery['queue_observation']} state={recovery['state_observation']} (not admission clearance)")
  for x in data['jobs']:
   n=x['elapsed_seconds'];elapsed='?' if n is None else f'{n//60}m{n%60:02d}s';blockers=','.join('#'+i for i in x['blocking_job_ids']) or '-'
   print(f"#{x['id']} {x['state']:<25} {elapsed:>8} {x['reason_code'] or '-'} blockers={blockers} | {x['label']}")
  if data['warnings']:print('Warnings: '+json.dumps(data['warnings']),file=sys.stderr)
  print('Recheck interval: 30s nominal; start ETA unknown. Blockers are observed candidates.')
-if __name__=='__main__':main()
+ return exit_code
+if __name__=='__main__':sys.exit(main())

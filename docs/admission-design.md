@@ -92,3 +92,21 @@ existing jobs untouched and check the state directory, the intended operator
 setting and any in-progress migration before restoring a private marker under
 the gate. This is cooperative local state, not an operating-system access
 control boundary for processes running as the same account.
+
+## Read-only recovery visibility
+
+Use resource-status (or resource-status --json) to check for recovery
+evidence even when the native queue no longer shows an active job. A HOLD is
+an observed emergency entry or a lease entry not correlated with an exact
+native Running job and a running lease. This includes terminal, missing,
+legacy or unreadable lease records. OBSERVATION_UNAVAILABLE means the queue
+or state could not be observed; unavailable counts are unknown, not zero.
+A known emergency entry still reports HOLD if the queue lookup fails. A
+lookup failure exits nonzero and retains the partial text/JSON evidence.
+
+NO_FENCE_OBSERVED is not proof of healthy supervisors or admission
+permission. The observation is non-atomic, reports aggregate counts only
+for recovery records, and does not modify files, recover leases or start
+work. For a hold, keep the existing evidence and reconcile the native
+task identity and supervisor/observed process state with the operator; do
+not delete a lease or replay a payload based on this display.
