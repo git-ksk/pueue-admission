@@ -40,6 +40,7 @@ class LedgerTest(unittest.TestCase):
 
     def test_tampered_event(self):
         with self.ledger.connection() as conn:
+            conn.execute("DROP TRIGGER events_no_update")
             conn.execute("UPDATE events SET payload='{}'")
         with self.assertRaises(Held):
             self.ledger.status(self.rid)
@@ -101,6 +102,7 @@ os._exit(92)
     def test_missing_event(self):
         with self.ledger.connection() as conn:
             conn.execute('DELETE FROM projection')
+            conn.execute('DROP TRIGGER events_no_delete')
             conn.execute('DELETE FROM events')
         with self.assertRaises(Held):
             self.ledger.status(uid())
@@ -116,3 +118,13 @@ os._exit(92)
         self.ledger.manifest.write_text(json.dumps(manifest))
         with self.assertRaises(Held):
             self.ledger.status(uid())
+
+    def test_immutable_acceptance(self):
+        with self.assertRaises(Held):
+            with self.ledger.connection() as conn:
+                conn.execute('UPDATE accepted SET fingerprint=?', (digest(['other']),))
+        self.assertEqual(self.ledger.status(self.rid),(self.fp,))
+
+    def test_accept_operation_collision(self):
+        with self.assertRaises(Held):
+            self.ledger.accept(uid(),self.fp,self.op)

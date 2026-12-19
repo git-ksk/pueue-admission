@@ -16,6 +16,10 @@ CREATE TABLE events(op TEXT PRIMARY KEY, id TEXT NOT NULL REFERENCES accepted(id
  digest TEXT NOT NULL, UNIQUE(id,generation));
 CREATE TABLE projection(id TEXT PRIMARY KEY REFERENCES accepted(id),
  generation INTEGER NOT NULL, op TEXT NOT NULL REFERENCES events(op));
+CREATE TRIGGER accepted_no_delete BEFORE DELETE ON accepted BEGIN SELECT RAISE(ABORT,'immutable acceptance'); END;
+CREATE TRIGGER accepted_no_update BEFORE UPDATE ON accepted BEGIN SELECT RAISE(ABORT,'immutable acceptance'); END;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append-only events'); END;
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append-only events'); END;
 """
 
 class Held(RuntimeError):
@@ -98,6 +102,9 @@ class Ledger:
                 raise Held('namespace/schema mismatch')
             if conn.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or conn.execute('PRAGMA foreign_key_check').fetchone():
                 raise Held('integrity failure')
+            triggers = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+            if triggers != {'accepted_no_delete','accepted_no_update','events_no_delete','events_no_update'}:
+                raise Held('schema guard mismatch')
             ids = conn.execute('SELECT id,fingerprint FROM accepted').fetchall()
             for rid, fingerprint in ids:
                 events = conn.execute('SELECT op,generation,kind,payload,digest FROM events WHERE id=? ORDER BY generation', (rid,)).fetchall()
@@ -121,6 +128,9 @@ class Ledger:
             conn.execute('BEGIN IMMEDIATE')
             self.verify(conn)
             existing = conn.execute('SELECT fingerprint FROM accepted WHERE id=?', (rid,)).fetchone()
+            operation = conn.execute('SELECT id,generation,kind FROM events WHERE op=?', (op,)).fetchone()
+            if operation is not None and operation != (rid,0,'accepted'):
+                raise Held('operation collision')
             if existing:
                 if existing != (fingerprint,):
                     raise ValueError('fingerprint conflict')
