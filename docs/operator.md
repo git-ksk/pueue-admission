@@ -32,7 +32,7 @@ empty namespace with default, heavy and opportunistic at 1 slot each,
 cloud-review and unit at 4 each and build at 2. Verify the private
 daemon, workers and dispatcher share the same HOME and [settings](configuration.md).
 Use trusted executables and PATH. Never delete the generated config:
-absence selects compatibility defaults.
+installed generations reject missing settings, a different HOME, an inactive generation or an unexpected client or bin path. Source checkouts retain compatibility defaults.
 
 ## Durable intake
 
@@ -84,6 +84,41 @@ conflicts. No time-based ownership expiry. A tick checks terminal orphans
 twice before archiving. A late pressure change after enqueue may still
 make a running wrapper wait in its native slot. Pueue cannot re-stash a
 running task. Never replace that attempt. See [native cancellation](native-cancellation-recovery.md).
+
+## Controlled drain and restart
+
+Stop every producer first. Leave ticks running under the original version
+until accepted work drains, then stop the timer, freeze, verify the marker
+and repeat the inventory. If already frozen with outstanding stashes, keep
+all producers and timers stopped. Resolve holds before authorizing any
+backlog. Never clear registration or recovery journals.
+To resume only after explicit operator authorization for all eligible work,
+use the following with no concurrent actors in the private HOME. It archives
+only a validated freeze marker under the start gate.
+
+```sh
+(cd "$HOME/.local/bin" && python3 -B - <<'PY'
+import uuid
+import resource_park as park
+import resource_runtime as rt
+with rt.Gate(wait=10):
+    rt.ensure_current_config()
+    if park.journal_exists() or rt.exists_strict(park.REGISTRATION):
+        raise SystemExit("hold for reconciliation")
+    if not park.markers.present(park.FREEZE):
+        raise SystemExit("expected a verified freeze")
+    park.FREEZE.rename(park.FREEZE.with_suffix("." + uuid.uuid4().hex))
+    park.sync_state()
+PY
+)
+```
+
+Keep automation off on any error. Check private endpoint identity and
+status again. Run one supervised tick at a time for approved drain work.
+After drain, refreeze before switching versions. After a switch, verify
+the same namespace and empty backlog, resume as above, submit one harmless
+keyed canary and verify one terminal execution. Only then restart ticks
+and restore approved producers.
 
 ## Upgrade, rollback and removal
 

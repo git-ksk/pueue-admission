@@ -4,8 +4,19 @@ import resource_config as rc
 from resource_platform import MacOSPlatform, ProbeError
 
 H=pathlib.Path.home()
+def runtime_config():
+    config=rc.load_config(H)
+    generation=pathlib.Path(__file__).resolve().parent
+    if generation.parent.name=='admission-versions':
+        expected=generation.parent.parent.parent
+        if (H!=expected or config.is_default or config.paths.pueue!=H/'private-client'
+                or config.paths.bin_dir!=H/'.local/bin'
+                or config.paths.bin_dir.resolve()!=generation):
+            raise rc.invalid()
+    return config
+
 try:
-    CONFIG=rc.load_config(H)
+    CONFIG=runtime_config()
 except rc.ConfigError:
     print('BLOCK: resource configuration invalid or unavailable',file=sys.stderr)
     raise SystemExit(75) from None
@@ -19,7 +30,7 @@ class LockBusy(Deferred):pass
 def ensure_current_config():
     # A process uses one validated generation. Never reload its policy/paths
     # in place: old pending work must be drained with the original settings.
-    try:current=rc.load_config(H)
+    try:current=runtime_config()
     except rc.ConfigError:raise Deferred('resource configuration invalid or unavailable') from None
     if current.identity_digest!=CONFIG.identity_digest:
         raise Deferred('resource configuration changed; reconcile before retry')

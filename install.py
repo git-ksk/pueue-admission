@@ -90,6 +90,7 @@ def manage(action, home, generation=None):
         elif action in ("install", "upgrade"):
             version = packages / uuid.uuid4().hex
             version.mkdir(mode=0o700)
+            (version / "__pycache__").mkdir(mode=0o700)
             for source in [*(SOURCE / name for name in COMMANDS), *SOURCE.glob("resource_*.py")]:
                 dest = version / source.name
                 dest.write_bytes(source.read_bytes())

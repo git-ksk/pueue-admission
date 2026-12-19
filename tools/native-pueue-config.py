@@ -238,6 +238,7 @@ def scenario(q):
             "restored task replayed or keyed identity changed")
 
     durable_ids = set()
+    from concurrent.futures import ThreadPoolExecutor
     for kind in ("review", "build", "heavy", "emulator", "simulator"):
         marker = q.root / (kind + ".launched")
         task = submit(kind, kind, marker, key="durable-" + kind)
@@ -245,8 +246,10 @@ def scenario(q):
         before = q.status(task, "Stashed")
         require(submit(kind, kind, marker, key="durable-" + kind) == task
                 and not marker.exists(), "duplicate or premature launch")
-        require(invoke("park", "service-tick") == "DISPATCH " + task,
-                "durable dispatch failed for " + kind)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ticks = [pool.submit(invoke, "park", "service-tick") for _ in range(2)]
+            require(sorted(tick.result() for tick in ticks) == ["", "DISPATCH " + task],
+                    "racing dispatchers did not yield exactly one enqueue for " + kind)
         require(same_native_identity(before, q.status(task, "Done", "Success"))
                 and marker.read_bytes() == b"run\n", "unexpected durable result")
 

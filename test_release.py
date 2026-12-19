@@ -1,4 +1,6 @@
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -34,6 +36,29 @@ class Release(unittest.TestCase):
             self.assertFalse(binary.is_symlink())
             self.assertEqual(state.read_bytes(), b"unchanged")
             self.assertEqual(resource_config.load_config(home), cfg)
+
+    def test_installed_runtime_requires_active_private_namespace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "private"
+            install.manage("install", home)
+            version = (home / ".local/bin").resolve()
+
+            def probe(selected):
+                return subprocess.run([sys.executable, "-c", "import resource_runtime"],
+                                      cwd=version, env={"HOME": str(selected)}, umask=0o022,
+                                      capture_output=True).returncode
+            self.assertEqual(probe(home), 0)
+            self.assertEqual(probe(root), 75)
+            install.manage("doctor", home)
+            install.manage("upgrade", home)
+            self.assertEqual(probe(home), 75)
+            install.manage("rollback", home, version.name)
+            cfg = home / ".config/pueue-admission/config.json"
+            cfg.write_text('{"version":1}')
+            self.assertEqual(probe(home), 75)
+            cfg.unlink()
+            self.assertEqual(probe(home), 75)
 
     def test_foreign_changes_block_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:
