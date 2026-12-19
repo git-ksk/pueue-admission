@@ -251,7 +251,7 @@ def emergency_fence(slot,base):
     try:os.fsync(fd)
     finally:os.close(fd)
 
-def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None):
+def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False):
     """Foreground-only workload contract. A durable lease fences abnormal exits."""
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
@@ -280,6 +280,10 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             final_admission(path,admitted_leases)
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
             child_options={'stdin':subprocess.DEVNULL} if review_profile is not None else {}
+            if quiet_child:
+                # Keep actual child streams out of the queue log from the
+                # moment of spawn, not by redacting persisted output later.
+                child_options.update(stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             if exec_env is not None:child_options['env']=exec_env
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None

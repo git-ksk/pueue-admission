@@ -168,7 +168,7 @@ def main():
                                 if kind in ('review','unit') and (pressure==4 or free<5):return 'critical resource pressure'
                                 return None
                             # No retry around supervise: once launched, even exit 75 is final.
-                            filters={'exec_env':ENV} if digest is not None else {}
+                            filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
                             result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,**filters)
                             if receipt is not None:

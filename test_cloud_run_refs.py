@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -113,7 +114,10 @@ class CloudRunReferenceTests(unittest.TestCase):
             self.assertEqual(code, 0)
             launch.assert_called_once()
             self.assertEqual(launch.call_args.args[0], COMMAND+[OPTION])
+            self.assertEqual(launch.call_args.kwargs['exec_env'], {**queue_env, **cloud.SDK_ENV})
             self.assertNotIn('FIXTURE_CREDENTIAL', launch.call_args.kwargs['exec_env'])
+            self.assertNotIn('CLOUDSDK_CORE_DISABLE_FILE_LOGGING', queue_env)
+            self.assertIs(launch.call_args.kwargs['quiet_child'], True)
             evaluate.assert_called_once()
             self.assertEqual(evaluate.call_args.args[0], 'deploy')
             self.assertEqual([c.args[1] for c in mark.call_args_list], ['launch-boundary','terminal'])
@@ -211,3 +215,49 @@ class CloudRunReferenceTests(unittest.TestCase):
         read.assert_not_called()
         self.assertNotIn('--cloud-run-ref-digest', worker)
         self.assertEqual(worker[-len(COMMAND):], COMMAND)
+
+
+    def test_actual_child_streams_discarded_but_status_and_exit_code_preserved(self):
+        # Capture the actual inherited stdout/stderr of a real supervisor;
+        # no gcloud, native queue, cloud access, or live state involved.
+        harness = """
+import pathlib, sys
+import resource_cloud_run as cloud
+import resource_runtime as rt
+state = pathlib.Path(sys.argv[1])
+state.mkdir(mode=0o700)
+rt.S = state
+rt.START = state / 'start.lock'
+private = sys.argv[2] == 'private'
+code = int(sys.argv[3])
+payload = (
+    "import os,sys;"
+    "assert all(os.environ.get(k) == v for k,v in " + repr(cloud.SDK_ENV) + ".items());"
+    "assert sys.stdin.read() == '';" if private else ""
+) + (
+    "import sys;"
+    "print('TEST_STDOUT_SENTINEL', flush=True);"
+    "print('TEST_STDERR_SENTINEL', file=sys.stderr, flush=True);"
+    "sys.exit(" + str(code) + ")"
+)
+with rt.lock(state / 'fixture.lock') as fd, rt.Gate() as gate:
+    result = rt.supervise([sys.executable, '-B', '-c', payload], 'fixture', fd, gate,
+                          admitted_leases=set(), quiet_child=private,
+                          exec_env=cloud.SDK_ENV if private else None)
+sys.exit(result)
+"""
+        for mode, code in [('private',0), ('private',19), ('ordinary',19)]:
+            with self.subTest(mode=mode, code=code):
+                result = subprocess.run(
+                    [sys.executable, '-B','-c',harness,str(self.cwd / (mode+str(code))),mode,str(code)],
+                    cwd=Path(__file__).resolve().parent, input='unexpected child input',
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(('RESULT COMPLETED' if code==0 else 'RESULT FAILED') + f' child_exit={code}', result.stdout)
+                if mode == 'private':
+                    self.assertNotIn('TEST_STDOUT_SENTINEL', result.stdout)
+                    self.assertNotIn('TEST_STDERR_SENTINEL', result.stderr)
+                else:
+                    self.assertIn('TEST_STDOUT_SENTINEL', result.stdout)
+                    self.assertIn('TEST_STDERR_SENTINEL', result.stderr)

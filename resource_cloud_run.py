@@ -14,6 +14,12 @@ KEY_SHAPED = re.compile(r'(?i)sk-[a-z0-9_-]{12,}')
 CREDENTIAL = re.compile(r'(?i)(?:--?(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)(?:=|$)|(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)\s*[:=]|https?://[^/\s]+:[^/\s]+@|\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{12,})')
 VALUE_OPTIONS = {'--project', '--region', '--source', '--image'}
 SWITCH_OPTIONS = {'--no-traffic'}
+# Per-invocation Cloud SDK properties; do not change the user's configuration.
+SDK_ENV = {
+    'CLOUDSDK_CORE_DISABLE_PROMPTS': '1',
+    'CLOUDSDK_CORE_DISABLE_FILE_LOGGING': 'true',
+    'CLOUDSDK_CORE_LOG_HTTP': 'false',
+}
 
 
 def check_command(cmd):

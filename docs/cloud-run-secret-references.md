@@ -49,12 +49,22 @@ secret values. Submission and execution retain the existing environment
 allowlist. Before launch the worker verifies the working directory and
 native command, and refuses a missing, changed, or invalid manifest.
 The worker supplies the typed references to gcloud as one argv item without
-a shell. Those references are **metadata**, visible to gcloud and possibly
-its own diagnostics; do not put credentials in reference names.
+a shell. The child gets no interactive input. Its raw stdout and stderr are
+discarded at spawn, never recorded in the queue log. For this invocation
+only, the worker also sets Cloud SDK properties to disable prompts, file
+logging, and HTTP logging; it does not change saved SDK settings or
+authentication. The queue still reports the normal admission/supervisor
+status and the child exit code, but has no SDK diagnostic transcript.
+A failed deployment may need an authorized check of the resulting service
+state or provider-side records rather than automatic replay.
 
-This does not scrub previous queue or shell history, prevent other tools
-from logging arguments, or turn Pueue into a security sandbox. Use
-synthetic fixtures for verification; deployment and real-daemon rollout
-are separate from the offline regression suite.
+References are **metadata** visible to gcloud, the provider, and potentially
+to local process observers; do not put credentials in reference names.
+This does not scrub prior queue, SDK, or shell history, modify provider
+audit logs, prevent other tools from logging arguments, or turn Pueue into
+a security sandbox. Deployment and real-daemon rollout are separate from the
+offline regression suite.
 
-Google Cloud reference: [Configure secrets for Cloud Run services](https://docs.cloud.google.com/run/docs/configuring/services/secrets).
+Google Cloud references: [Configure Cloud Run service secrets](https://docs.cloud.google.com/run/docs/configuring/services/secrets),
+[Cloud SDK properties](https://docs.cloud.google.com/sdk/docs/properties), and
+[Cloud SDK logging/prompt settings](https://docs.cloud.google.com/sdk/gcloud/reference/topic/configurations#AVAILABLE-PROPERTIES).
