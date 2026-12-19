@@ -101,13 +101,37 @@ all producers and timers stopped. Resolve holds before authorizing any
 backlog. Never clear registration or recovery journals.
 To resume only after explicit operator authorization for all eligible work,
 use the following with no concurrent actors in the private HOME. It archives
-only a validated freeze marker under the start gate.
+only a validated freeze marker under the start gate. Use a fresh shell
+with your original HOME. Set target to the canonical installation path
+and active_generation to the exact ID printed by the last successful
+install, upgrade or rollback. The subshell restores the private HOME.
+Use that private HOME again for subsequent canary and tick commands.
 
 ```sh
-(cd "$HOME/.local/bin" && python3 -B - <<'PY'
-import uuid
+(
+set -eu
+: "${target:?set the absolute private installation path}"
+: "${active_generation:?set the active generation ID}"
+test "$target" != "$HOME"
+export HOME="$target"
+cd "$target/.local/bin"
+python3 -I -B - "$target" "$active_generation" <<'PY'
+import sys, uuid
+from pathlib import Path
+target = Path(sys.argv[1])
+generation = sys.argv[2]
+expected = target / ".local/admission-versions" / generation
+if (not target.is_absolute() or target != target.resolve()
+        or len(generation) != 32 or any(c not in "0123456789abcdef" for c in generation)
+        or Path.cwd() != expected or (target / ".local/bin").resolve() != expected):
+    raise SystemExit("wrong private generation")
+sys.path.insert(0, str(expected))
 import resource_park as park
 import resource_runtime as rt
+if (not rt.INSTALLED or rt.H != target or rt.S != target / ".local/state"
+        or Path(rt.__file__).resolve().parent != expected
+        or park.FREEZE != rt.S / "resource-park-dispatch-frozen"):
+    raise SystemExit("wrong installation")
 with rt.Gate(wait=10):
     rt.ensure_current_config()
     if park.journal_exists() or rt.exists_strict(park.REGISTRATION):
