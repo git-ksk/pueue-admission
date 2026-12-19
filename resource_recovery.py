@@ -4,7 +4,7 @@ import resource_runtime as rt
 import resource_admission as ad
 from resource_platform import MacOSPlatform
 
-HOST = MacOSPlatform()
+HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
 
 NAME = re.compile(r'^resource-v2-([0-9a-f]{32})-lease\.json$')
 MAX_LEASE_BYTES = 1024 * 1024

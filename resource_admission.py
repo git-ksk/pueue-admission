@@ -4,7 +4,7 @@ import resource_runtime as rt
 import resource_markers as markers
 from resource_platform import MacOSPlatform, ProbeError
 
-HOST = MacOSPlatform()
+HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
 
 GROUP = {'review':'cloud-review','unit':'unit','build':'heavy','heavy':'heavy',
          'emulator':'heavy','simulator':'heavy','deploy':'heavy'}
@@ -14,16 +14,25 @@ BASE_CAP = {**CAP,'cloud-review':3,'unit':2}
 BUILD_GROUP = 'build'
 CUTOVER_AT = 0.0  # fresh installation baseline; migration support is not yet packaged
 
-DEFAULT_DISK = {'review':128,'unit':512,'build':3072,'heavy':3072,
-                'emulator':2048,'simulator':3072,'deploy':1024}
+POLICY = rt.CONFIG.policy
+THRESHOLDS = POLICY.thresholds
+DEFAULT_DISK = POLICY.disk_mib
+DEFAULT_FLOOR = POLICY.free_floor_gib
+
+def valid_estimates(kind,disk,floor):
+    return (kind in GROUP and type(disk) is int and POLICY.minimum_disk_mib[kind]<=disk<=1024*100
+            and type(floor) in (int,float) and POLICY.minimum_floor_gib[kind]<=floor<10000)
 EXCLUSIVE = {'heavy','emulator','simulator','deploy'}
 OVERLAP_CLASSES={'emulator','simulator'}
 OVERLAP_MARKER=rt.S/'resource-readonly-overlap-enabled'
-REVIEW_PROFILE='astra-readonly'
+REVIEW_PROFILE=POLICY.review_profile.name
 def readonly_command(cmd):
     # Deliberately narrow cooperative contract: no arbitrary shell wrappers,
     # output files, override flags, or alternate executable. Prompt is one arg.
-    prefix=[str(rt.B/'codex'),'exec','--skip-git-repo-check','-m','example-readonly-model','-c','model_reasoning_effort="medium"','-s','read-only','--json','--']
+    profile=POLICY.review_profile
+    if not profile.enabled:return False
+    prefix=[str(rt.B/'codex'),'exec','--skip-git-repo-check','-m',profile.model,'-c',
+            f'model_reasoning_effort="{profile.reasoning_effort}"','-s','read-only','--json','--']
     return len(cmd)==len(prefix)+1 and list(cmd[:-1])==prefix and bool(cmd[-1].strip()) and cmd[-1].strip()!='-'
 def command_digest(t):
     return hashlib.sha256(json.dumps([rt.identity(t),t.get('group'),t.get('path'),t.get('command')],separators=(',',':')).encode()).hexdigest()
@@ -37,14 +46,22 @@ def review_profile(t):
 class RetryAdmission(rt.Deferred):pass
 
 TOKEN = re.compile(r'^[0-9a-f]{32}$')
-def fields(words):
+def fields(words, *, current=True):
     try:
         i=words.index('--')
         opts=words[2:i]
-        if len(opts)%2: return None
+        if len(opts)%2:return None
         d=dict(zip(opts[::2],opts[1::2]))
+        if len(d)!=len(opts)//2 or any(k.startswith('--config-digest=') for k in d):return None
+        digest=d.get('--config-digest')
+        if current:
+            if digest!=rt.config_digest():return None
+        elif digest is not None and not re.fullmatch('[0-9a-f]{64}',digest):return None
         k=d['--class']; token=d['--token']; disk=int(d['--disk-mib']); floor=float(d['--min-free-gib'])
         if k not in GROUP or not TOKEN.fullmatch(token) or disk<0 or not 5<=floor<10000:return None
+        # Preserve parsing of historic default records, but require every
+        # configured job to obey the policy under which it is admitted.
+        if current and not rt.CONFIG.is_default and not valid_estimates(k,disk,floor):return None
         return (k,token,disk,floor)
     except (ValueError,KeyError,IndexError):return None
 def task_info(t):
@@ -85,12 +102,13 @@ def snapshot():
 def swap_window_ok(rows,current,now):
     """Reject stale/incomplete/red telemetry or any >=512 MiB rise in the window."""
     try:
-        if not 6<=len(rows)<32 or not math.isfinite(now):return False
+        q=THRESHOLDS
+        if not q.swap_min_samples<=len(rows)<32 or not math.isfinite(now):return False
         if not all(math.isfinite(t) and math.isfinite(v) and v>=0 and p in (1,2) and t<=now for t,p,v in rows):return False
-        if now-rows[-1][0]>60 or rows[-1][0]-rows[0][0]<180 or any(not 0<b[0]-a[0]<=45 for a,b in zip(rows,rows[1:])):return False
+        if now-rows[-1][0]>q.swap_max_age_seconds or rows[-1][0]-rows[0][0]<q.swap_min_span_seconds or any(not 0<b[0]-a[0]<=q.swap_max_gap_seconds for a,b in zip(rows,rows[1:])):return False
         vals=[r[2] for r in rows]+[current]; low=vals[0]
         for v in vals:
-            if not math.isfinite(v) or v<0 or v-low>=512:return False
+            if not math.isfinite(v) or v<0 or v-low>=q.swap_rise_limit_mib:return False
             low=min(low,v)
         return True
     except (ValueError,TypeError,IndexError,OverflowError):return False
@@ -115,16 +133,17 @@ def stable_swap(*,require_green=False):
 def evaluate(kind,disk,floor,path,active,sample,profile=None):
     free,pressure,load=sample
     if pressure not in (1,2,4):raise rt.Deferred('unknown memory pressure')
-    if pressure==4 or free<5:raise RetryAdmission('critical resource pressure')
+    q=THRESHOLDS
+    if pressure==4 or free<q.critical_free_gib:raise RetryAdmission('critical resource pressure')
     builds=sum(a[0]=='build' for a in active)
     units=sum(a[0]=='unit' for a in active)
-    if kind!='review' and (free<10 or min(load)>20):
+    if kind!='review' and (free<q.local_free_gib or min(load)>q.local_load_max):
         raise RetryAdmission('local resource headroom insufficient')
-    reserve=5 if kind=='review' and all(a[0]=='review' for a in active) else 10
+    reserve=q.review_reserve_gib if kind=='review' and all(a[0]=='review' for a in active) else q.shared_reserve_gib
     # Apply the strongest reserve to the entire proposed workload, not arrival order.
     after_builds=builds+(kind=='build'); after_units=units+(kind=='unit')
-    if after_builds>=2:reserve=max(reserve,20)
-    if after_units>=3:reserve=max(reserve,15)
+    if after_builds>=2:reserve=max(reserve,q.second_build_reserve_gib)
+    if after_units>=3:reserve=max(reserve,q.extra_unit_reserve_gib)
     projected=free-(disk+sum(a[1] for a in active))/1024
     if free<floor or projected<reserve:
         raise RetryAdmission('projected disk reserve insufficient')
@@ -133,11 +152,12 @@ def evaluate(kind,disk,floor,path,active,sample,profile=None):
         # workload. Other review/unit/build/deploy paths remain unchanged.
         pair=len(active)==1 and ((kind=='review' and profile==REVIEW_PROFILE and active[0][0] in OVERLAP_CLASSES) or (kind in OVERLAP_CLASSES and active[0][0]=='review' and len(active[0])>3 and active[0][3]==REVIEW_PROFILE))
         if not pair or not markers.present(OVERLAP_MARKER):raise RetryAdmission('exclusive or unclassified workload active')
-        if pressure!=1 or projected<20 or min(load)>10 or not stable_swap(require_green=True):raise RetryAdmission('readonly overlap requires green memory, stable swap and 20GiB projected reserve')
+        if pressure!=1 or projected<q.overlap_reserve_gib or min(load)>q.expansion_load_max or not stable_swap(require_green=True):
+            raise RetryAdmission('readonly overlap requires green memory, stable swap and 20GiB projected reserve' if q.overlap_reserve_gib==20 else 'readonly overlap requires configured headroom')
     reviews=sum(a[0]=='review' for a in active)
     if kind=='build':
-        if builds>=CAP[BUILD_GROUP]:raise RetryAdmission('build capacity reached')
-    elif sum(a[0]!='build' and GROUP[a[0]]==GROUP[kind] for a in active)>=CAP[GROUP[kind]]:
+        if builds>=POLICY.class_caps[kind]:raise RetryAdmission('build capacity reached')
+    elif sum(a[0]!='build' and GROUP[a[0]]==GROUP[kind] for a in active)>=POLICY.class_caps[kind]:
         raise RetryAdmission('class capacity reached')
     for a in active:
         if not rt.compatible(path,a[2]):raise RetryAdmission('repository/worktree or working directory conflict')
@@ -146,15 +166,15 @@ def evaluate(kind,disk,floor,path,active,sample,profile=None):
     if kind=='unit' and builds>=2:
         raise RetryAdmission('two builds active; let them drain')
     if kind=='build' and builds:
-        if pressure!=1 or units or projected<20 or not stable_swap(require_green=True):
-            raise RetryAdmission('second build requires green memory, stable swap and 20GiB projected reserve')
+        if pressure!=1 or units or projected<q.second_build_reserve_gib or not stable_swap(require_green=True):
+            raise RetryAdmission('second build requires green memory, stable swap and 20GiB projected reserve' if q.second_build_reserve_gib==20 else 'second build requires configured headroom')
     if kind=='review' and pressure==2 and (builds>=2 or units>=3) and not stable_swap():
         raise RetryAdmission('expanded local workload with unstable swap')
     if kind=='review' and reviews>=3:
-        if projected<10 or min(load)>10 or not stable_swap():
+        if projected<q.extra_review_reserve_gib or min(load)>q.expansion_load_max or not stable_swap():
             raise RetryAdmission('fourth review requires stable headroom')
     if kind=='unit' and units>=2:
-        if pressure!=1 or builds or projected<15 or min(load)>10 or not stable_swap(require_green=True):
+        if pressure!=1 or builds or projected<q.extra_unit_reserve_gib or min(load)>q.expansion_load_max or not stable_swap(require_green=True):
             raise RetryAdmission('extra unit requires green memory and stable headroom')
     if kind!='review' and pressure==2:
         if kind not in ('unit','build') or builds+units or not stable_swap():

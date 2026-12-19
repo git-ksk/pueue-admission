@@ -1,6 +1,6 @@
 #!/opt/homebrew/bin/python3
 """Local admission and submission for Pueue; no project dependencies."""
-import argparse, fcntl, json, os, pathlib, subprocess, sys, time, uuid, hashlib, contextlib
+import argparse, fcntl, json, os, pathlib, subprocess, sys, time, uuid, hashlib, contextlib, stat
 import resource_runtime as rt
 import resource_markers as markers
 import resource_admission as ad
@@ -10,9 +10,9 @@ import resource_park
 import resource_cloud_run as cloud_run
 from resource_platform import MacOSPlatform
 
-HOST = MacOSPlatform()
-H=pathlib.Path.home(); BIN=H/'.local/bin'; P='/opt/homebrew/bin/pueue'
-LOCK=H/'.local/state/resource-extra-slot.lock'; AUDIT=H/'.local/state/resource-queue-audit.json'; LOG=H/'Library/Logs/resource-queue-audit.log'
+HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
+H=rt.H; BIN=rt.B; P=rt.P
+LOCK=rt.EXTRA; AUDIT=rt.S/'resource-queue-audit.json'; LOG=rt.CONFIG.paths.audit_log
 SELF=BIN/'resource-submit'; GUARD=BIN/'resource-guard'; PAR=BIN/'resource-parallel'
 RUN_KINDS={'heavy':'heavy-run','review':'review-run'}
 # Avoid persisting inherited credentials in new Pueue tasks. Load secrets inside the job from approved sources.
@@ -26,6 +26,80 @@ def block(msg):
     print('BLOCK: '+msg,file=sys.stderr); return 75
 def group_ok(s,g):
     return s.get('groups',{}).get(g,{}).get('parallel_tasks')==1
+def log_is_configured():
+    return not rt.CONFIG.is_default
+
+@contextlib.contextmanager
+def configured_log(*,write):
+    # Resolve every component by held directory fd, not by string traversal.
+    # Only the selected owner's regular file can receive data. Never rename
+    # or truncate a configurable target; historical rotation stays default-only.
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    fd=None
+    stream_fd=None
+    try:
+        path=LOG.relative_to(H)
+        if len(path.parts)<3 or path.parts[:2]!=('Library','Logs'):
+            raise rt.Deferred('configured audit log unavailable')
+        fd=os.open(H,flags)
+        for part in ('',*path.parts[:-1]):
+            if part:
+                child=os.open(part,flags,dir_fd=fd)
+                os.close(fd);fd=child
+            info=os.fstat(fd)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid()
+                    or info.st_mode&0o022):
+                raise rt.Deferred('configured audit log unavailable')
+        name=path.name
+        def identity(st):
+            return (st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink)
+        def check_file(st):
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid()
+                    or st.st_mode&0o077 or st.st_nlink!=1):
+                raise rt.Deferred('configured audit log unavailable')
+        try:before=os.stat(name,dir_fd=fd,follow_symlinks=False)
+        except FileNotFoundError:before=None
+        if before is not None:check_file(before)
+        if write:
+            open_flags=os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW|os.O_NONBLOCK
+            if before is None:open_flags|=os.O_CREAT|os.O_EXCL
+            stream_fd=os.open(name,open_flags,0o600,dir_fd=fd)
+        elif before is not None:
+            stream_fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+        if stream_fd is not None:
+            opened=os.fstat(stream_fd);check_file(opened)
+            if ((before is not None and identity(before)!=identity(opened))
+                    or identity(os.stat(name,dir_fd=fd,follow_symlinks=False))!=identity(opened)):
+                raise rt.Deferred('configured audit log unavailable')
+            if write and opened.st_size>256*1024:
+                raise rt.Deferred('configured audit log requires operator rotation')
+    except (OSError,ValueError):
+        if stream_fd is not None:os.close(stream_fd)
+        if fd is not None:os.close(fd)
+        raise rt.Deferred('configured audit log unavailable') from None
+    except BaseException:
+        if stream_fd is not None:os.close(stream_fd)
+        if fd is not None:os.close(fd)
+        raise
+    try:
+        if not write:yield None
+        else:
+            stream=os.fdopen(stream_fd,'a')
+            stream_fd=None
+            with stream:yield stream
+    finally:
+        if stream_fd is not None:os.close(stream_fd)
+        if fd is not None:os.close(fd)
+
+@contextlib.contextmanager
+def audit_log_output():
+    if log_is_configured():
+        with configured_log(write=True) as stream:yield stream
+    else:
+        if LOG.exists() and LOG.stat().st_size>256*1024:os.replace(LOG,LOG.with_suffix('.log.1'))
+        fd=os.open(LOG,os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'a') as stream:yield stream
+
 def audit(s=None):
     fd=os.open(AUDIT.with_suffix('.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     try:
@@ -61,9 +135,7 @@ def audit_locked(s=None):
     for g,n in ad.CAP.items():
         if s.get('groups',{}).get(g,{}).get('parallel_tasks')!=n:findings.append(f'group={g} concurrency differs from policy')
     if findings:
-        if LOG.exists() and LOG.stat().st_size>256*1024:os.replace(LOG,LOG.with_suffix('.log.1'))
-        fd=os.open(LOG,os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600)
-        with os.fdopen(fd,'a') as f:
+        with audit_log_output() as f:
             for msg in findings:
                 line=time.strftime('%Y-%m-%d %H:%M:%S %z')+' '+msg
                 f.write(line+'\n');print(line)
@@ -79,12 +151,19 @@ def main():
     ap.add_argument('--cloud-run-secret-refs',action='store_true',
                     help='deploy only: use owner-only Cloud Run Secret Manager reference manifest')
     ap.add_argument('--cloud-run-ref-digest',help=argparse.SUPPRESS)
+    ap.add_argument('--config-digest',help=argparse.SUPPRESS)
     ap.add_argument('--alongside');ap.add_argument('--memory-mib',type=int);ap.add_argument('--disk-mib',type=int);ap.add_argument('--reason')
     # Options follow kind and precede the explicit -- separator.
     argv=sys.argv[1:]; split=argv.index('--') if '--' in argv else len(argv)
     if any(x.startswith('--cloud-run-secret-refs=') for x in argv[:split]):
         return block('Cloud Run reference option takes no inline value')
     a=ap.parse_args(argv[:split]); cmd=argv[split+1:]
+    worker=a.kind=='v2-run' or a.kind in RUN_KINDS.values()
+    if ((worker and (a.config_digest!=rt.config_digest()
+                     or not rt.config_options_current(argv[:split])))
+            or (not worker and a.config_digest is not None)):
+        return block('resource configuration differs from queued worker')
+    rt.ensure_current_config()
     if a.cloud_run_secret_refs and a.kind!='deploy':
         return block('Cloud Run reference option only valid for deploy')
     digest=a.cloud_run_ref_digest
@@ -96,6 +175,8 @@ def main():
     if a.parked and a.kind!='v2-run':return block('parked marker only valid in v2 worker')
     if a.kind=='audit':
         if cmd:ap.error('audit takes no command')
+        if log_is_configured():
+            with configured_log(write=False):pass
         try:
             with rt.Gate():recovery.recover_locked()
         except rt.Deferred:pass
@@ -133,14 +214,17 @@ def main():
                     except rt.LockBusy:
                         retry='start gate busy before launch'
                     if retry is None:
+                        rt.ensure_current_config()
                         s=rt.state();k,t=ad.own(s,kind,token)
+                        if rt.config_digest() is not None and rt.words(t)[1:]!=sys.argv[1:]:
+                            return block('configured worker argv mismatch')
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib):return block('v2 arguments mismatch')
                         if pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 cwd mismatch')
                         recovery.recover_locked()
                         s=rt.state();k,t=ad.own(s,kind,token)
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib) or pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 identity changed after recovery')
-                        if digest is not None and rt.words(t)[1:]!=sys.argv[1:]:
-                            return block('Cloud Run reference worker argv mismatch')
+                        if (digest is not None or rt.config_digest() is not None) and rt.words(t)[1:]!=sys.argv[1:]:
+                            return block('Cloud Run reference worker argv mismatch' if digest is not None else 'configured worker argv mismatch')
                         known=waiting.identity(k,t,kind,token)
                         if receipt is None:
                             waiting.previous(known);receipt=known
@@ -166,7 +250,7 @@ def main():
                             waiting.mark(receipt,'launch-boundary',None)
                             def monitor():
                                 free,pressure,load=ad.snapshot()
-                                if kind in ('review','unit') and (pressure==4 or free<5):return 'critical resource pressure'
+                                if kind in ('review','unit') and (pressure==4 or free<ad.THRESHOLDS.critical_free_gib):return 'critical resource pressure'
                                 return None
                             # No retry around supervise: once launched, even exit 75 is final.
                             filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
@@ -186,6 +270,7 @@ def main():
                 time.sleep(30)
     if a.kind in RUN_KINDS.values():
         if a.min_free_gib is None:a.min_free_gib=10
+        if not rt.CONFIG.is_default:a.min_free_gib=max(a.min_free_gib,ad.THRESHOLDS.local_free_gib)
         group='heavy' if a.kind=='heavy-run' else 'default'
         slot='heavy' if group=='heavy' else 'extra'
         with rt.lock(rt.HEAVY if slot=='heavy' else rt.EXTRA) as fd:
@@ -193,13 +278,15 @@ def main():
                 # Both slots must be clear for a new standalone job.
                 rt.check_lease("heavy"); rt.check_lease("extra")
                 s=rt.state(); k,t=rt.own(s,group,a.token)
+                if rt.config_digest() is not None and rt.words(t)[1:]!=sys.argv[1:]:
+                    return block('configured worker argv mismatch')
                 if rt.other(s,k):return rt.refuse('other job active; defer later job rather than interrupt existing work')
                 if group=='default' and rt.legacy_queued(s):return rt.refuse('legacy heavy queued; defer review until migration jobs drain')
                 if subprocess.run([str(GUARD),'--min-free-gib',str(a.min_free_gib),'check']).returncode:return rt.refuse('resource guard')
                 def monitor():
                     if group=='heavy':return None
                     pressure=HOST.pressure()
-                    if pressure==4 or HOST.disk_free_bytes()/2**30<10:return 'critical pressure or capacity'
+                    if pressure==4 or HOST.disk_free_bytes()/2**30<ad.THRESHOLDS.local_free_gib:return 'critical pressure or capacity'
                     return None
                 return rt.supervise(cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=set())
     if not a.label:ap.error('--label required')
@@ -213,11 +300,13 @@ def main():
             return block(str(e))
     token=uuid.uuid4().hex
     if a.kind in ad.GROUP:
-        kind=a.kind; floor=a.min_free_gib if a.min_free_gib is not None else (5 if kind=='review' else 15 if kind in ('build','heavy','simulator') else 10)
+        kind=a.kind; floor=a.min_free_gib if a.min_free_gib is not None else ad.DEFAULT_FLOOR[kind]
+        if a.min_free_gib is None and rt.CONFIG.is_default:floor=int(floor) # preserve legacy wire form
         disk=a.disk_mib if a.disk_mib is not None else ad.DEFAULT_DISK[kind]
-        if not (5 if kind=='review' else 10)<=floor<10000 or not 0<=disk<=1024*100:ap.error('invalid disk estimate or threshold')
+        if not ad.valid_estimates(kind,disk,floor):ap.error('invalid disk estimate or threshold')
         parked_id=None;direct=None
         with rt.Gate(wait=30),resource_park.tick_budget(seconds=15):
+            rt.ensure_current_config()
             submission_state=state()
             if not ad.group_ok(submission_state):raise rt.Deferred('v2 group configuration invalid')
             cwd=pathlib.Path.cwd().resolve()
@@ -225,10 +314,11 @@ def main():
             if kind in ('review','unit'):
                 parked_id=resource_park.auto_intake(kind,a.label,disk,floor,cmd,cwd,submission_state,request_id=a.request_id)
             if parked_id is None:
-                run=[str(SELF),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--']+cmd
+                run=[str(SELF),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),*rt.config_worker_args(),'--']+cmd
                 if a.review_profile:run[run.index('--'):run.index('--')]=['--review-profile',a.review_profile]
                 if digest is not None:run[run.index('--'):run.index('--')]=['--cloud-run-ref-digest',digest]
                 group=ad.submit_group(kind,submission_state) if hasattr(ad,'submit_group') else ad.GROUP[kind]
+                rt.ensure_current_config()
                 try:direct=subprocess.run([P,'add','-g',group,'-p','-l',a.label,'-e','--']+run,env=ENV,timeout=3,capture_output=True,text=True)
                 except (subprocess.TimeoutExpired,resource_park.TickExpired) as e:raise rt.Deferred('direct registration outcome uncertain; inspect queue before retry') from e
         # No potentially blocking acknowledgment or diagnostic under start gate.
@@ -243,14 +333,15 @@ def main():
     if a.kind=='parallel':
         if not a.alongside or a.memory_mib is None or a.disk_mib is None or not a.reason:ap.error('parallel requires alongside, memory, disk and reason')
         primary=s['tasks'].get(a.alongside,{})
-        args=[str(PAR),'--token',token,'--created-at',rt.identity(primary),'--alongside',a.alongside,'--memory-mib',str(a.memory_mib),'--disk-mib',str(a.disk_mib),'--reason',a.reason]
+        args=[str(PAR),'--token',token,'--created-at',rt.identity(primary),'--alongside',a.alongside,'--memory-mib',str(a.memory_mib),'--disk-mib',str(a.disk_mib),'--reason',a.reason,*rt.config_worker_args()]
         if subprocess.run(args+['check']).returncode:return 75
         run=args+['run','--']+cmd
     else:
         if a.kind=='review' and (any(active(t) for t in s['tasks'].values()) or rt.legacy_queued(s)):return block('active jobs; consider parallel admission or retry')
         args=[str(GUARD),'--min-free-gib',str(a.min_free_gib)]
         if subprocess.run(args+['check']).returncode:return 75
-        run=[str(SELF),RUN_KINDS[a.kind],'--token',token,'--min-free-gib',str(a.min_free_gib),'--']+cmd
+        run=[str(SELF),RUN_KINDS[a.kind],'--token',token,'--min-free-gib',str(a.min_free_gib),*rt.config_worker_args(),'--']+cmd
+    rt.ensure_current_config()
     return subprocess.run([P,'add','-g',g,'-p','-l',a.label,'-e','--']+run,env=ENV).returncode
 if __name__=='__main__':
     try:sys.exit(main())

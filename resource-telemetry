@@ -1,10 +1,11 @@
 #!/opt/homebrew/bin/python3
 """Read-only observation of the managed queue; never controls admission or jobs."""
 import argparse, datetime as dt, fcntl, hashlib, json, math, os, pathlib, re, shlex, sqlite3, stat, subprocess, time
+import resource_runtime as rt
 from resource_platform import MacOSPlatform, parse_process_rows, parse_swap_mib
 
-HOST = MacOSPlatform()
-H=pathlib.Path.home(); S=H/'.local/state'; ROOT=S/'resource-telemetry'; P='/opt/homebrew/bin/pueue'
+HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
+H=rt.H; S=rt.S; ROOT=S/'resource-telemetry'; P=rt.P
 CLASSES={'review','unit','build','heavy','emulator','simulator','deploy'}
 TOKEN=re.compile(r'^[0-9a-f]{32}$')
 def output(*args):return subprocess.check_output(args,text=True,timeout=5)
@@ -19,7 +20,7 @@ def process_rows(s):return parse_process_rows(s,detailed=True)
 def managed(t):
     try:
         w=shlex.split(t['command']); i=w.index('--',2); opts=w[2:i]
-        if w[:2]!=[str(H/'.local/bin/resource-submit'),'v2-run'] or len(opts)%2:return None
+        if w[:2]!=[str(rt.B/'resource-submit'),'v2-run'] or len(opts)%2:return None
         o=dict(zip(opts[::2],opts[1::2])); k=o['--class']; token=o['--token']
         if k not in CLASSES or not TOKEN.fullmatch(token):return None
         expected={'review':'cloud-review','unit':'unit'}.get(k,'heavy')
@@ -151,4 +152,7 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('action',choices=['collect','report']);p.add_argument('--root',type=pathlib.Path,default=ROOT);a=p.parse_args()
     if a.action=='collect':sample(a.root)
     else:print(json.dumps(report(a.root),indent=2))
-if __name__=='__main__':main()
+if __name__=='__main__':
+    try:main()
+    except (rt.Deferred,OSError,ValueError,subprocess.SubprocessError):
+        raise SystemExit(rt.refuse('telemetry unavailable')) from None

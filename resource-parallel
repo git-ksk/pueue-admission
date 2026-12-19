@@ -2,11 +2,12 @@
 """Explicitly admitted, bounded extra work alongside one reviewed Pueue job."""
 import argparse, fcntl, json, os, pathlib, signal, subprocess, sys, time
 import resource_runtime as rt
-from resource_platform import DEFAULT_DATA_VOLUME, MacOSPlatform
+from resource_platform import MacOSPlatform
 
-PUEUE = "/opt/homebrew/bin/pueue"
-GUARD = pathlib.Path.home()/".local/bin/resource-guard"
-DATA = DEFAULT_DATA_VOLUME
+PUEUE = rt.P
+GUARD = rt.B/'resource-guard'
+DATA = rt.CONFIG.paths.disk_volume
+THRESHOLDS=rt.CONFIG.policy.thresholds
 HOST = MacOSPlatform(disk_path=DATA)
 
 def read(*cmd):
@@ -35,15 +36,15 @@ def admission(a, cwd):
     c = conflict(a,cwd)
     if c: reasons.append(c)
     if pressure != 1: reasons.append("memory pressure not normal")
-    if load >= 6: reasons.append("1m load >= 6")
-    if disk < 15 + a.disk_mib/1024: reasons.append("disk reserve insufficient")
+    if load >= min(6,THRESHOLDS.expansion_load_max): reasons.append("1m load exceeds allowed threshold")
+    if disk < THRESHOLDS.extra_unit_reserve_gib + a.disk_mib/1024: reasons.append("disk reserve insufficient")
     if mem < 1024 + a.memory_mib: reasons.append("free RAM reserve insufficient")
     print(f"parallel admission: pressure={pressure} load1={load:.2f} disk={disk:.2f}GiB freeRAM={mem:.0f}MiB; estimated extra RAM={a.memory_mib}MiB disk={a.disk_mib}MiB", flush=True)
     return reasons
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--token"); p.add_argument("--created-at"); p.add_argument("--alongside", required=True, help="exact currently running heavy task ID reviewed for compatibility")
+    p.add_argument("--token"); p.add_argument("--config-digest",help=argparse.SUPPRESS); p.add_argument("--created-at"); p.add_argument("--alongside", required=True, help="exact currently running heavy task ID reviewed for compatibility")
     p.add_argument("--memory-mib", required=True, type=int, help="estimated peak additional RAM")
     p.add_argument("--disk-mib", required=True, type=int, help="estimated peak additional disk use")
     p.add_argument("--reason", required=True, help="specific compatibility and peak-load rationale; no secrets")
@@ -57,6 +58,9 @@ def main():
     cwd=pathlib.Path.cwd().resolve()
     if not a.created_at:return rt.refuse('missing approved primary creation time')
     try:
+        rt.ensure_current_config()
+        if (a.action=='run' or a.config_digest is not None) and a.config_digest!=rt.config_digest():
+            return rt.refuse('resource configuration differs from queued worker')
         if a.action=='check':
             if subprocess.run([str(GUARD),'check'],timeout=10).returncode:return 75
             reasons=admission(a,cwd)
@@ -66,6 +70,8 @@ def main():
             with rt.Gate() as gate:
                 rt.check_lease('extra')
                 s=rt.state(); k,t=rt.own(s,'opportunistic',a.token)
+                if rt.config_digest() is not None and rt.words(t)[1:]!=sys.argv[1:]:
+                    return rt.refuse('configured worker argv mismatch')
                 rt.primary(s,a.alongside,a.created_at,cwd)
                 if any(i!=a.alongside for i,_ in rt.other(s,k)):return rt.refuse('unexpected active job')
                 if subprocess.run([str(GUARD),'check'],timeout=10).returncode:return 75
@@ -75,8 +81,8 @@ def main():
                 def monitor():
                     pressure,load,disk,mem=sample()
                     reason=conflict(a,cwd,established=True)
-                    warn[0]=warn[0]+1 if pressure==2 or load>=10 or mem<512 else 0
-                    return reason or ('resource pressure' if pressure==4 or disk<15 or warn[0]>=2 else None)
+                    warn[0]=warn[0]+1 if pressure==2 or load>=THRESHOLDS.expansion_load_max or mem<512 else 0
+                    return reason or ('resource pressure' if pressure==4 or disk<THRESHOLDS.extra_unit_reserve_gib or warn[0]>=2 else None)
                 return rt.supervise(a.command,'extra',fd,gate,monitor,k,rt.identity(t),final_check=lambda:conflict(a,cwd,established=True))
     except rt.Deferred as e:return rt.refuse(e)
     except (OSError,ValueError,KeyError,subprocess.SubprocessError) as e:return rt.refuse(type(e).__name__)
