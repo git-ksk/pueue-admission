@@ -65,9 +65,10 @@ def fixture_worker(root, worker_args):
     owned_root(root)
     require(Path.home() == root / "home" and rt.S == root / "home/.local/state",
             "fixture worker HOME does not match the owned queue")
-    require(len(worker_args) == 10 and worker_args[:4] == ["v2-run", "--class", GROUP, "--token"]
+    require(len(worker_args) in (10, 11) and worker_args[:4] == ["v2-run", "--class", GROUP, "--token"]
             and ad.TOKEN.fullmatch(worker_args[4])
-            and worker_args[5:] == ["--disk-mib", "32", "--min-free-gib", "10", "--"],
+            and worker_args[5:10] == ["--disk-mib", "32", "--min-free-gib", "10", "--"]
+            and (len(worker_args) == 10 or worker_args[10] == str(uuid.UUID(hex=worker_args[4]))),
             "unsupported fixture worker command")
     token = worker_args[4]
     meta = json.loads((root / (token + "-native-task.json")).read_text(encoding="utf-8"))
