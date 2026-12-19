@@ -306,24 +306,28 @@ class Ledger:
     def transition(self, rid, op, prior, kind, payload):
         """Ledger-only transition primitive; callers must enforce state policy."""
         expected = event_evidence(rid, op, prior, kind, payload)
-        _, generation, _, encoded, checksum = expected
         with self.connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
             self.verify(conn)
-            existing = conn.execute('SELECT id,generation,kind,payload,digest FROM events WHERE op=?', (op,)).fetchone()
-            current = conn.execute('SELECT generation,op FROM projection WHERE id=?', (rid,)).fetchone()
-            if existing:
-                if existing == expected and current == (generation,op):
-                    return 'committed'
-                raise Held('operation or generation conflict')
-            if current is None or current[0] != prior:
-                raise Held('prior generation mismatch')
-            conn.execute('INSERT INTO events VALUES (?,?,?,?,?,?)',
-                         (op,rid,generation,kind,encoded,checksum))
-            conn.execute('UPDATE projection SET generation=?,op=? WHERE id=?',
-                         (generation,op,rid))
-            self.commit(conn)
-            return 'committed'
+            return self._append_verified(conn, op, prior, expected)
+
+    def _append_verified(self, conn, op, prior, expected):
+        """Append and commit within the caller's verified write transaction."""
+        rid, generation, kind, encoded, checksum = expected
+        existing = conn.execute('SELECT id,generation,kind,payload,digest FROM events WHERE op=?', (op,)).fetchone()
+        current = conn.execute('SELECT generation,op FROM projection WHERE id=?', (rid,)).fetchone()
+        if existing:
+            if existing == expected and current == (generation,op):
+                return 'committed'
+            raise Held('operation or generation conflict')
+        if current is None or current[0] != prior:
+            raise Held('prior generation mismatch')
+        conn.execute('INSERT INTO events VALUES (?,?,?,?,?,?)',
+                     (op,rid,generation,kind,encoded,checksum))
+        conn.execute('UPDATE projection SET generation=?,op=? WHERE id=?',
+                     (generation,op,rid))
+        self.commit(conn)
+        return 'committed'
 
     def resolve(self, rid, op, prior, kind, payload):
         """Read-only exact commit resolution; never performs a native action."""
