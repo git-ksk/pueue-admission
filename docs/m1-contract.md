@@ -44,7 +44,7 @@ Status also includes cancellation, attempt history, launch evidence, payload
 result, cleanup and reservation. Exit 0: durable accepted request, successful
 lookup, or durable cancellation intent (not proof of stopped payload).
 Exit 2: invalid input, unsupported class, conflicting fingerprint or expired ID.
-Exit 3: unknown ID on lookup/cancel only; never authorizes retry with a new ID.
+Exit 3: unknown ID on lookup/cancel only, after a verified healthy registry lookup; never authorizes retry with a new ID.
 Exit 75: uncertain durable acceptance or unavailable authoritative state; caller
 must query/retry same ID only. A known accepted request in reconciliation hold
 returns 0 with outcome held, not 75. Transport loss or malformed response is
@@ -69,6 +69,11 @@ One atomic request record contains cancellation flag, attempts and reservation
 ownership; write temp in same directory, fsync file, atomic replace, fsync
 directory before acknowledgment or external action. Uncertain writes fence
 mutations until verified; corrupt/missing known state never authorizes replay.
+A missing registry or namespace manifest after initialization is a global hold,
+not an empty registry. Persist a namespace identity and initialization marker;
+backup/restore must preserve identity history and reject rollback to stale state.
+Specify external rollback detection or require operator reconciliation before
+restored state can accept or launch work.
 Keep launch evidence monotonic. No secrets in records or diagnostic output.
 
 Request states: accepted, deferred, registration_uncertain, queued_starting,
@@ -92,7 +97,9 @@ Payload exit 75 is terminal. Terminal cleanup must reconcile ownership before
 reservation release. Missing native history holds, not replay.
 
 Cancel under shared gate: persist flag first; prevent further registration,
-dispatch and launch. If verified stashed and namespace mutation authority
+dispatch and launch. If no attempt has begun, mark cancelled without native mutation. If registration
+is uncertain, retain the cancellation flag and reconcile without another add.
+If verified stashed and namespace mutation authority
 holds, remove and reconcile; if queued/starting, prevent worker launch and
 reconcile native state; if already launched, request verified owned termination
 only, preserve launch evidence and actual payload/cleanup outcome. Never signal
@@ -118,7 +125,9 @@ stale release. Preserve existing resource thresholds and group caps.
 Fairness policy remains #6: isolated trial eight bypasses or five eligible
 minutes, one oldest drain owner per overlapping domain, deterministic age/ID
 order, bounded drain timeout/cooldown to be validated before approval. No
-production fairness defaults selected here. No automatic replacement yet.
+production fairness defaults selected here. No automatic replacement yet. Hold-only is an intermediate implementation
+stage, not completion of #4/#5 or acceptance of automatic deferred execution.
+Do not migrate existing callers to this stage.
 
 ## Acceptance gates
 
