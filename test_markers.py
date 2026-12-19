@@ -192,6 +192,34 @@ class PolicyMarkers(unittest.TestCase):
             native.assert_not_called()
             dispatch.assert_not_called()
 
+    def test_freeze_retries_sync_without_rewriting_after_file_or_directory_error(self):
+        actual_fsync = os.fsync
+        for location in ('file', 'directory'):
+            with self.subTest(location=location):
+                def fail(fd):
+                    kind = 'directory' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file'
+                    if kind == location:
+                        raise OSError(errno.EIO, 'fixture sync error')
+                    actual_fsync(fd)
+
+                with patch.object(markers.os, 'fsync', side_effect=fail) as sync:
+                    with self.assertRaisesRegex(rt.Deferred, 'policy marker unavailable'):
+                        markers.ensure_frozen(self.marker, 'first freeze\n')
+                    first_attempts = sync.call_count
+                    before = self.marker.stat()
+                    with self.assertRaisesRegex(rt.Deferred, 'policy marker unavailable'):
+                        markers.ensure_frozen(self.marker, 'must not overwrite\n')
+                    self.assertGreater(sync.call_count, first_attempts)
+                with patch.object(markers.os, 'fsync', wraps=actual_fsync) as sync:
+                    markers.ensure_frozen(self.marker, 'must not overwrite\n')
+                    self.assertEqual(sync.call_count, 2)
+                after = self.marker.stat()
+                self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+                self.assertEqual(self.marker.read_bytes(), b'first freeze\n')
+                self.marker.chmod(0o400)
+                markers.ensure_frozen(self.marker, 'read-only mode still valid\n')
+                self.marker.unlink()
+
     def test_freeze_cli_creates_private_file_and_does_not_overwrite_corruption(self):
         root = Path(__file__).resolve().parent
         for script, command, name in (

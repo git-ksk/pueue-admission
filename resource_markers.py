@@ -44,7 +44,7 @@ def _check_directory(path, before):
         raise rt.Deferred('policy marker directory changed; inspect before retry')
 
 
-def _present(path, directory, directory_info):
+def _present(path, directory, directory_info, *, sync=False):
     try:
         before = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
@@ -54,10 +54,17 @@ def _present(path, directory, directory_info):
     fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     try:
         opened = os.fstat(fd)
-        after = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
         _check_file(opened)
+        if _file_identity(before) != _file_identity(opened):
+            raise rt.Deferred('policy marker changed; inspect before retry')
+        if sync:
+            # A retry following a failed flush may see an already-created file.
+            # Make the existing file and directory durable without rewriting it.
+            os.fsync(fd)
+            os.fsync(directory)
+        after = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
         _check_file(after)
-        if _file_identity(before) != _file_identity(opened) or _file_identity(opened) != _file_identity(after):
+        if _file_identity(opened) != _file_identity(after):
             raise rt.Deferred('policy marker changed; inspect before retry')
         _check_directory(path, directory_info)
         return True
@@ -85,8 +92,5 @@ def ensure_frozen(path, contents):
                          0o600, dir_fd=directory)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 stream.write(contents)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.fsync(directory)
-        if not _present(path, directory, directory_info):
+        if not _present(path, directory, directory_info, sync=True):
             raise rt.Deferred('policy marker disappeared; inspect before retry')
