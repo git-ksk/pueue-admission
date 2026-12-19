@@ -1,7 +1,10 @@
 """v2 admission: cooperative per-job leases, explicit workload classes."""
-import pathlib, shutil, os, subprocess, re, json, sqlite3, stat, time, math, datetime, hashlib
+import pathlib, os, subprocess, re, json, sqlite3, stat, time, math, datetime, hashlib
 import resource_runtime as rt
 import resource_markers as markers
+from resource_platform import MacOSPlatform, ProbeError
+
+HOST = MacOSPlatform()
 
 GROUP = {'review':'cloud-review','unit':'unit','build':'heavy','heavy':'heavy',
          'emulator':'heavy','simulator':'heavy','deploy':'heavy'}
@@ -74,9 +77,11 @@ def own(s,kind,token):
     if len(matches)!=1 or matches[0][1].get('group')!=os.environ.get('PUEUE_GROUP'):raise rt.Deferred('cannot identify v2 task')
     return matches[0]
 def snapshot():
-    p=int(subprocess.check_output(['/usr/sbin/sysctl','-n','kern.memorystatus_vm_pressure_level'],text=True,timeout=5))
-    if p not in (1,2,4):raise rt.Deferred('unknown memory pressure')
-    return shutil.disk_usage('/System/Volumes/Data').free/2**30,p,os.getloadavg()[:2]
+    try:
+        pressure=HOST.pressure()
+        return HOST.disk_free_bytes()/2**30,pressure,HOST.load_averages()[:2]
+    except ProbeError as e:
+        raise rt.Deferred(str(e)) from e
 def swap_window_ok(rows,current,now):
     """Reject stale/incomplete/red telemetry or any >=512 MiB rise in the window."""
     try:
@@ -94,19 +99,15 @@ def stable_swap(*,require_green=False):
     """Read only a small recent host window and a fresh native swap sample; fail closed."""
     root=rt.S/'resource-telemetry'; db=root/'metrics.sqlite3'; now=time.time()
     try:
-        boot=subprocess.check_output(['/usr/sbin/sysctl','-n','kern.boottime'],text=True,timeout=3)
-        match=re.search(r'\bsec\s*=\s*(\d+)',boot)
-        if not match or not 0<int(match[1])<=now:return False
+        boot=HOST.boot_time()
+        if not 0<boot<=now:return False
         for p,kind in ((root,stat.S_ISDIR),(db,stat.S_ISREG)):
             st=p.lstat()
             if not kind(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077 or (p==db and st.st_nlink!=1):return False
         with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=0.5) as c:
-            rows=c.execute('SELECT ts,pressure,swap_mib FROM host WHERE ts>=? ORDER BY ts LIMIT 32',(max(now-330,int(match[1])),)).fetchall()
-        raw=subprocess.check_output(['/usr/sbin/sysctl','-n','vm.swapusage'],text=True,timeout=3)
-        m=re.search(r'\bused\s*=\s*([0-9.]+)\s*([KMGTP])',raw)
-        if not m:return False
-        current=float(m[1])*1024**('KMGTP'.index(m[2])-1)
-        pressure=int(subprocess.check_output(['/usr/sbin/sysctl','-n','kern.memorystatus_vm_pressure_level'],text=True,timeout=3))
+            rows=c.execute('SELECT ts,pressure,swap_mib FROM host WHERE ts>=? ORDER BY ts LIMIT 32',(max(now-330,boot),)).fetchall()
+        current=HOST.swap_mib(timeout=3)
+        pressure=HOST.pressure(timeout=3)
         if pressure not in ((1,) if require_green else (1,2)):return False
         return swap_window_ok(rows,current,now)
     except (OSError,ValueError,TypeError,sqlite3.Error,subprocess.SubprocessError):return False

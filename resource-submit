@@ -8,6 +8,9 @@ import resource_recovery as recovery
 import resource_waiting as waiting
 import resource_park
 import resource_cloud_run as cloud_run
+from resource_platform import MacOSPlatform
+
+HOST = MacOSPlatform()
 H=pathlib.Path.home(); BIN=H/'.local/bin'; P='/opt/homebrew/bin/pueue'
 LOCK=H/'.local/state/resource-extra-slot.lock'; AUDIT=H/'.local/state/resource-queue-audit.json'; LOG=H/'Library/Logs/resource-queue-audit.log'
 SELF=BIN/'resource-submit'; GUARD=BIN/'resource-guard'; PAR=BIN/'resource-parallel'
@@ -195,8 +198,8 @@ def main():
                 if subprocess.run([str(GUARD),'--min-free-gib',str(a.min_free_gib),'check']).returncode:return rt.refuse('resource guard')
                 def monitor():
                     if group=='heavy':return None
-                    pressure=int(subprocess.check_output(['/usr/sbin/sysctl','-n','kern.memorystatus_vm_pressure_level'],text=True,timeout=5))
-                    if pressure==4 or __import__('shutil').disk_usage('/System/Volumes/Data').free/2**30<10:return 'critical pressure or capacity'
+                    pressure=HOST.pressure()
+                    if pressure==4 or HOST.disk_free_bytes()/2**30<10:return 'critical pressure or capacity'
                     return None
                 return rt.supervise(cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=set())
     if not a.label:ap.error('--label required')

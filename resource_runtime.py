@@ -1,5 +1,8 @@
 """Local cooperative admission and supervised job lifetime. No project dependency."""
 import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat
+from resource_platform import MacOSPlatform, ProbeError
+
+HOST = MacOSPlatform()
 H=pathlib.Path.home(); B=H/'.local/bin'; S=H/'.local/state'; P='/opt/homebrew/bin/pueue'
 START=S/'resource-start.lock'; HEAVY=S/'resource-heavy-slot.lock'; EXTRA=S/'resource-extra-slot.lock'
 GROUPS=('heavy','default','opportunistic')
@@ -118,15 +121,8 @@ def check_lease(slot, legacy_only=False):
     if slot in ('heavy','extra') and not legacy_only and lease_names(v2_only=True):
         raise Deferred('v2 process lease active or unresolved; inspect before legacy work')
 def proc_table():
-    rows={}
-    for line in subprocess.check_output(['/bin/ps','-axo','pid=,ppid=,pgid=,state=,lstart='],text=True,timeout=5).splitlines():
-        p=line.strip().split(maxsplit=4)
-        if len(p)!=5 or not all(x.isdecimal() for x in p[:3]) or not p[3] or not p[4]:raise Deferred('incomplete process snapshot')
-        pid=int(p[0])
-        if pid in rows:raise Deferred('duplicate process identity')
-        rows[pid]=(int(p[1]),int(p[2]),p[4],p[3])
-    if os.getpid() not in rows:raise Deferred('own process missing from snapshot')
-    return rows
+    try:return HOST.process_rows()
+    except ProbeError as e:raise Deferred(str(e)) from e
 
 def tracked(rows,pgid,known,known_groups=()):
     # Observe zombies for ancestry only; they are not executable residual work.

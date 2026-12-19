@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Explicitly admitted, bounded extra work alongside one reviewed Pueue job."""
-import argparse, fcntl, json, os, pathlib, shutil, signal, subprocess, sys, time
+import argparse, fcntl, json, os, pathlib, signal, subprocess, sys, time
 import resource_runtime as rt
+from resource_platform import DEFAULT_DATA_VOLUME, MacOSPlatform
 
 PUEUE = "/opt/homebrew/bin/pueue"
 GUARD = pathlib.Path.home()/".local/bin/resource-guard"
-DATA = "/System/Volumes/Data"
+DATA = DEFAULT_DATA_VOLUME
+HOST = MacOSPlatform(disk_path=DATA)
 
 def read(*cmd):
     return subprocess.check_output(cmd, text=True, timeout=8).strip()
@@ -16,10 +18,9 @@ def running_tasks():
             if isinstance(t["status"], dict) and any(s in t["status"] for s in ("Running","Paused")) and t.get("group") != "opportunistic"]
 
 def sample():
-    pressure = int(read("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"))
-    if pressure not in (1,2,4): raise ValueError("unknown memory pressure")
-    page, free = map(int, read("/usr/sbin/sysctl", "-n", "hw.pagesize", "vm.page_free_count").split())
-    return pressure, os.getloadavg()[0], shutil.disk_usage(DATA).free / 2**30, page*free/2**20
+    pressure = HOST.pressure(timeout=8)
+    mem = HOST.free_memory_mib()
+    return pressure, HOST.load_averages()[0], HOST.disk_free_bytes() / 2**30, mem
 
 def conflict(a,cwd,established=False):
     try:
