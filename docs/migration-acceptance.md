@@ -46,8 +46,10 @@ every installed caller has migrated.
    evidence, and the identity of manual stashes/unrelated jobs. Then
    quiesce the affected producers. Apply only the documented scoped
    freeze interfaces for the rehearsal. Read the resulting state back;
-   a malformed marker, failed durable freeze, or unresolved ambiguity
-   aborts. Do not pause a whole group or daemon to simulate subset freeze.
+   an unsafe or unreadable marker, failed durable freeze, or unresolved
+   ambiguity aborts. The freeze marker checks ownership, mode and file
+   identity, not marker contents. Do not pause a whole group or daemon
+   to simulate subset freeze.
 2. **Drain original work under its original owner.** Wait for known
    accepted work to become terminal and for verified cleanup. Do not
    cancel, move between groups, delete, enqueue or restart another
