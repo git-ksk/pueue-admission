@@ -128,3 +128,65 @@ os._exit(92)
     def test_accept_operation_collision(self):
         with self.assertRaises(Held):
             self.ledger.accept(uid(),self.fp,self.op)
+
+    def test_ineffective_trigger(self):
+        with self.ledger.connection() as conn:
+            conn.execute('DROP TRIGGER events_no_update')
+            conn.execute('CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT 1; END')
+        with self.assertRaises(Held):
+            self.ledger.status(self.rid)
+
+    def test_replace_protection(self):
+        for sql in ('INSERT OR REPLACE INTO accepted SELECT * FROM accepted',
+                    'INSERT OR REPLACE INTO events SELECT * FROM events'):
+            with self.assertRaises(Held):
+                with self.ledger.connection() as conn:
+                    conn.execute(sql)
+        self.assertEqual(self.ledger.status(self.rid),(self.fp,))
+
+    def test_invalid_transition(self):
+        for kind,payload in [(123,{}),('intent',{1:'bad'}),('intent',{'x':1.5})]:
+            with self.assertRaises(ValueError):
+                self.ledger.transition(self.rid,uid(),0,kind,payload)
+        self.assertEqual(self.ledger.status(self.rid),(self.fp,))
+
+    def test_digest_corruption_with_restored_schema(self):
+        with self.ledger.connection() as conn:
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='events_no_update'").fetchone()[0]
+            conn.execute('DROP TRIGGER events_no_update')
+            conn.execute("UPDATE events SET digest='bad'")
+            conn.execute(sql)
+        with self.assertRaisesRegex(Held,'digest mismatch'):
+            self.ledger.status(self.rid)
+
+    def test_missing_middle_event(self):
+        self.ledger.transition(self.rid,uid(),0,'intent',{})
+        self.ledger.transition(self.rid,uid(),1,'observed',{})
+        with self.ledger.connection() as conn:
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='events_no_delete'").fetchone()[0]
+            conn.execute('DROP TRIGGER events_no_delete')
+            conn.execute('DELETE FROM events WHERE generation=1')
+            conn.execute(sql)
+        with self.assertRaisesRegex(Held,'sequence'):
+            self.ledger.status(self.rid)
+
+    def test_competing_transitions(self):
+        from concurrent.futures import ThreadPoolExecutor
+        def attempt(_):
+            try:
+                return self.ledger.transition(self.rid,uid(),0,'intent',{})
+            except Held:
+                return 'held'
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(attempt,range(2)),['committed','held'])
+
+    def test_conflicting_acceptance(self):
+        from concurrent.futures import ThreadPoolExecutor
+        rid = uid()
+        def attempt(i):
+            try:
+                return self.ledger.accept(rid,digest([i]),uid())
+            except ValueError:
+                return 'conflict'
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(attempt,range(2)),['accepted','conflict'])
