@@ -59,3 +59,9 @@ Proposed initial policy for isolated evaluation, not production defaults: after 
 ### Status, retention and native evidence
 
 Expose logical outcome, cancellation, current/prior native attempts, launch evidence, payload result, cleanup and blocking reason separately. Retain identity tombstones for the supported idempotency lifetime; define retention and explicit expiry semantics before release. Missing native history is not permission to recreate work. Publish reproducible isolated probes and traces for cancellation races, restart during registration/dispatch/replacement and unresolved cleanup. The initial transition probe is preliminary; these gates remain open.
+
+### Final self-review safeguards
+
+- Reconciliation never lifts an operator freeze or emergency fence. Reevaluate admission only when independently authorized dispatch is enabled; recovery during freeze is read-only with respect to dispatch authorization.
+- Drain priority belongs to at most one oldest eligible conflicting request per conflict domain; resolve overlapping domains with a deterministic global age/ID ordering. A drain owner that becomes resource-ineligible must not indefinitely block other work. Test competing exclusive requests, overlapping scopes and oscillation before selecting the final policy.
+- Expiring detailed history must not silently make a previously accepted ID reusable. Preserve a durable tombstone or reject expired ID namespaces; define the supported identity lifetime and explicit new-request mechanism before enabling garbage collection. Missing history never authorizes replay.
