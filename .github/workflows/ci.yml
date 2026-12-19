@@ -18,3 +18,36 @@ jobs:
           python-version: '3.14'
       - name: Regression suite (isolated HOME)
         run: ./run-tests.sh
+  native-pueue:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Native Pueue 4.0.5 transitions, restart and ordering (isolated daemon)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          umask 077
+          bin_dir="$(mktemp -d "$RUNNER_TEMP/pueue-native-bin.XXXXXXXX")"
+          trap 'rm -rf -- "$bin_dir"' EXIT
+          base=https://github.com/Nukesor/pueue/releases/download/v4.0.5
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
+            "$base/pueue-aarch64-apple-darwin" --output "$bin_dir/pueue"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
+            "$base/pueued-aarch64-apple-darwin" --output "$bin_dir/pueued"
+          (
+            cd "$bin_dir"
+            printf '%s\n' \
+              '7b3bedb2ea9903250a741eb41fba29c6e5a066b34ae34d43eefaeb9713585c45  pueue' \
+              '18c377cdccb7714c5545d90cf18fcc592b17ae15d5900fe8dab2f8ca9288d6f1  pueued' |
+              shasum -a 256 --check -
+          )
+          chmod 700 "$bin_dir/pueue" "$bin_dir/pueued"
+          python3 -B tools/native-pueue-restart.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
+          python3 -B tools/native-pueue-m1.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"

@@ -26,6 +26,8 @@ Run the regression suite in an isolated temporary home. It uses mocks and small 
 
 The script creates a temporary HOME and removes it when tests exit. GitHub Actions runs the same suite on hosted macOS runners. No live credentials, production state, or external AI service is required for the regression tests.
 
+The separate [native Pueue restart check](docs/native-pueue-testing.md) uses a disposable daemon and verified Pueue 4.0.5 binaries. It checks the queue transitions that the admission design relies on; it is not full release acceptance.
+
 ## Safety contract
 
 Cooperative foreground workloads only. This is not a security sandbox, cgroup, or guarantee of exactly-once external side effects. Unknown ownership or ambiguous registration must fail closed; no automatic replay after launch. Native queue operations must not bypass admission. Do not run the development snapshot against an active production queue. See [scope and roadmap](docs/scope.md).

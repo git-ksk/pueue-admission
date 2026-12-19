@@ -7,7 +7,7 @@ See the [tracked roadmap](roadmap.md) for phase ordering and issue dependencies.
 - Pueue: queue, IDs, groups, parallel ceilings, stash/enqueue, scheduling, logs and completion state.
 - Extension: host pressure and swap history, disk reserve, Git/workspace conflicts, class compatibility, launch gate, request identity and authorization journals, lease/health checks, waiting reason overlay and conservative recovery.
 
-Current CI covers the inherited regression suite. It is not evidence that the public snapshot has passed live Simulator, emulator or production recovery acceptance. Native dependency/priority pass-through and callback integration are not implemented.
+CI covers the inherited regression suite and isolated native Pueue 4.0.5 checks. It is not evidence that the public snapshot has passed live Simulator, emulator or production recovery acceptance. For v0.1.0, native dependency/priority pass-through and callback integration are intentionally unsupported; existing operator callbacks are unchanged, and periodic reconciliation is authoritative. See the [native test evidence and scope decision](native-pueue-testing.md#native-dependencies-priority-and-callbacks-12).
 
 ## Before an installable release
 
