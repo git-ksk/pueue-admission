@@ -11,10 +11,10 @@ CI covers the inherited regression suite and isolated native Pueue 4.0.5 checks.
 
 ## Before an installable release
 
-- Extract validated configuration and platform adapters (paths, thresholds, class caps, review profiles); remove private migration assumptions and obsolete compatibility branches after coverage review.
+- Use [validated configuration and the macOS observation boundary](configuration.md) for paths, thresholds, class caps and the review profile. Remove obsolete compatibility branches only after caller coverage and migration evidence.
 - Isolated Pueue integration tests and a reproducible installer/uninstaller; never touch an existing daemon implicitly.
 - Harden marker identity, request capacity/fairness, rollback/drain, compound I/O and detached-process failure cases; test host/daemon restart separately.
 - Document the cooperative trust model, native command boundaries and recovery procedures. No guarantee of a sandbox, starvation freedom, or exactly-once external effects.
 - Add release checks and a stable public interface only after independent review.
 
-The experimental review profile is intentionally a placeholder pending a public configurable profile contract. The snapshot is not intended for deployment.
+The experimental review profile has a placeholder default; selecting a model does not authorize overlap, a deployment, or use of the snapshot in production.
