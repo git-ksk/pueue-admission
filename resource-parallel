@@ -14,7 +14,7 @@ def read(*cmd):
     return subprocess.check_output(cmd, text=True, timeout=8).strip()
 
 def running_tasks():
-    data = json.loads(read(PUEUE, "status", "--json"))
+    data = rt.state(timeout=8)
     return [(str(k), t) for k,t in data["tasks"].items()
             if isinstance(t["status"], dict) and any(s in t["status"] for s in ("Running","Paused")) and t.get("group") != "opportunistic"]
 

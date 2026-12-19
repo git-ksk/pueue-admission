@@ -126,7 +126,7 @@ def sample(root):
         try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return
         now=time.time()
-        s=json.loads(output(P,'status','-j'))
+        s=rt.state(timeout=5)
         if not isinstance(s.get('tasks'),dict) or not isinstance(s.get('groups'),dict):raise ValueError('invalid queue snapshot')
         rows=HOST.process_rows(detailed=True)
         pressure=HOST.pressure()

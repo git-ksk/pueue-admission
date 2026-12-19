@@ -158,7 +158,7 @@ class PolicyMarkers(unittest.TestCase):
              patch.object(park.rt, 'exists_strict', return_value=False), \
              patch.object(park, 'register_locked', return_value='42') as register:
             intake = lambda request: park.auto_intake(
-                'review', 'fixture', 128, 5, ['/usr/bin/true'], Path('/fixture'), {}, request_id=request)
+                'review', 'fixture', 128, 5, ['/usr/bin/true'], Path('/fixture'), {'tasks': {}}, request_id=request)
             self.regular(self.marker, 0o644)
             self.assertIsNone(intake(None))
             with self.assertRaisesRegex(rt.Deferred, 'unsafe policy marker'):

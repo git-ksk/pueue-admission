@@ -50,7 +50,7 @@ def private_client(root, client, pid, args):
 def entrypoint(root, args):
     fixture_root(root)
     require(len(args) >= 2 and
-            ((args[0] == "submit" and args[1] in ("unit", "deploy", "v2-run"))
+            ((args[0] == "submit" and args[1] in ("unit", "review", "build", "heavy", "emulator", "simulator", "deploy", "v2-run"))
              or args == ["park", "service-tick"]), "unsupported fixture entrypoint")
     import resource_admission as ad
     import resource_park as park
@@ -237,6 +237,22 @@ def scenario(q):
             and parked_marker.read_bytes() == b"run\n",
             "restored task replayed or keyed identity changed")
 
+    durable_ids = set()
+    from concurrent.futures import ThreadPoolExecutor
+    for kind in ("review", "build", "heavy", "emulator", "simulator"):
+        marker = q.root / (kind + ".launched")
+        task = submit(kind, kind, marker, key="durable-" + kind)
+        durable_ids.add(task)
+        before = q.status(task, "Stashed")
+        require(submit(kind, kind, marker, key="durable-" + kind) == task
+                and not marker.exists(), "duplicate or premature launch")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ticks = [pool.submit(invoke, "park", "service-tick") for _ in range(2)]
+            require(sorted(tick.result() for tick in ticks) == ["", "DISPATCH " + task],
+                    "racing dispatchers did not yield exactly one enqueue for " + kind)
+        require(same_native_identity(before, q.status(task, "Done", "Success"))
+                and marker.read_bytes() == b"run\n", "unexpected durable result")
+
     floor_marker = q.root / "tight-floor.launched"
     floor_task = submit("deploy", "tight-floor", floor_marker)
     floor_done = q.status(floor_task, "Done", {"Failed": 75})
@@ -267,7 +283,7 @@ def scenario(q):
     lock_after = start_lock.stat()
     require((lock_before.st_dev, lock_before.st_ino) == (lock_after.st_dev, lock_after.st_ino)
             and q.status(manual, "Stashed") == manual_before and not manual_marker.exists()
-            and set(q.tasks()) == {legacy_id, parked, manual, floor_task, allowed, stale},
+            and set(q.tasks()) == durable_ids | {legacy_id, parked, manual, floor_task, allowed, stale},
             "config selection replaced authority, created extra work, or changed manual stash")
     q.stop()
 

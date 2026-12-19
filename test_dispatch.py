@@ -15,7 +15,7 @@ class Dispatch(unittest.TestCase):
   def persist(i,x):rec[i]=x
   def fail(i):calls.append(i);raise TimeoutError()
   with self.assertRaises(TimeoutError):d.dispatch_once(s,rec,[],(40,1,(1,1)),persist,fail)
-  self.assertEqual(rec['1']['phase'],'dispatching');self.assertEqual(d.choose(s,rec,[],(40,1,(1,1))),'2');self.assertEqual(calls,['1'])
+  self.assertEqual(rec['1']['phase'],'dispatching');self.assertIsNone(d.choose(s,rec,[],(40,1,(1,1))));self.assertEqual(calls,['1'])
  def test_manual_stash_not_selected(self):
   s,rec=self.fixture();self.assertIsNone(d.choose(s,{},[],(40,1,(1,1))));rec['1']['authorized']=False;rec['2']['fingerprint']='changed';self.assertIsNone(d.choose(s,rec,[],(40,1,(1,1))))
  def test_full_group(self):

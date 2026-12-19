@@ -1,0 +1,129 @@
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import install
+import resource_config
+import resource_dispatch as dispatch
+import resource_park as park
+import resource_runtime as rt
+import test_dispatch
+
+
+class Release(unittest.TestCase):
+    def test_offline_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "private"
+            run = lambda action: install.manage(action, home)
+            run("install")
+            binary = home / ".local/bin"
+            first = binary.resolve()
+            cfg = resource_config.load_config(home)
+            self.assertEqual(cfg.paths.pueue, home / "private-client")
+            state = cfg.paths.state_dir / "existing"
+            state.write_bytes(b"unchanged")
+            with self.assertRaises(FileExistsError):
+                run("install")
+            run("doctor")
+            run("upgrade")
+            self.assertNotEqual(first, binary.resolve())
+            install.manage("rollback", home, first.name)
+            self.assertEqual(first, binary.resolve())
+            run("uninstall")
+            self.assertFalse(binary.is_symlink())
+            self.assertEqual(state.read_bytes(), b"unchanged")
+            self.assertEqual(resource_config.load_config(home), cfg)
+
+    def test_installed_runtime_requires_active_private_namespace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "private"
+            install.manage("install", home)
+            version = (home / ".local/bin").resolve()
+
+            def probe(selected):
+                return subprocess.run([sys.executable, "-c", "import resource_runtime"],
+                                      cwd=version, env={"HOME": str(selected)}, umask=0o022,
+                                      capture_output=True).returncode
+            self.assertEqual(probe(home), 0)
+            self.assertEqual(probe(root), 75)
+            install.manage("doctor", home)
+            install.manage("upgrade", home)
+            self.assertEqual(probe(home), 75)
+            install.manage("rollback", home, version.name)
+            cfg = home / ".config/pueue-admission/config.json"
+            cfg.write_text('{"version":1}')
+            self.assertEqual(probe(home), 75)
+            cfg.unlink()
+            self.assertEqual(probe(home), 75)
+
+    def test_missing_module_cannot_be_activated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "private"
+            install.manage("install", home)
+            version = (home / ".local/bin").resolve()
+            (version / "resource_recovery.py").unlink()
+            with self.assertRaises(ValueError):
+                install.manage("doctor", home)
+            with patch.object(install, "SOURCE", version), self.assertRaises(FileNotFoundError):
+                install.manage("install", home.parent / "incomplete")
+            self.assertFalse((home.parent / "incomplete/.local/bin").is_symlink())
+
+    def test_foreign_changes_block_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "private"
+            install.manage("install", home)
+            script = home / ".local/bin/resource-submit"
+            script.write_bytes(b"edited")
+            with self.assertRaises(ValueError):
+                install.manage("upgrade", home)
+            self.assertEqual(script.read_bytes(), b"edited")
+
+    def test_bounded_backfill_and_release(self):
+        state, records = test_dispatch.Dispatch().fixture()
+        sample = (40, 1, (1, 1))
+        with patch.object(rt, "compatible", side_effect=lambda x, y: x != y):
+            for i in range(3, 11):
+                self.assertEqual(dispatch.choose(state, records, [("unit", 64, "/busy")], sample), "2")
+                task = dict(state["tasks"]["2"], created_at=str(i), status={"Done": {"result": "Success"}})
+                state["tasks"][str(i)] = task
+                records[str(i)] = {"created": i, "phase": "dispatched", "fingerprint": dispatch.fingerprint(task)}
+            self.assertIsNone(dispatch.choose(state, records, [("unit", 64, "/busy")], sample))
+            self.assertEqual(dispatch.choose(state, records, [], sample), "1")
+
+    def test_reservation_and_fresh_conflict(self):
+        state, records = test_dispatch.Dispatch().fixture()
+        calls = []
+        dispatch.dispatch_once(state, records, [], (40, 1, (1, 1)), self.fail,
+                               calls.append, refresh=lambda: state, recheck=lambda s: None)
+        self.assertFalse(calls)
+        state["tasks"]["1"]["status"] = {"Queued": {}}
+        self.assertEqual(park.pending_groups(state), set(park.ad.CAP))
+
+    def test_lost_registration_history_fences_installed_intake(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "private"
+            install.manage("install", home)
+            state = home / ".local/state"
+            root = state / "resource-parked"
+            index = state / "resource-registration-index.json"
+            with patch.object(rt, "INSTALLED", True), patch.object(park, "ROOT", root), patch.object(park, "INDEX", index):
+                self.assertEqual(park.read(), {})
+                record = {"id": "1", "phase": "parked", "created": 1, "request_id": "unique"}
+                park.save("1", record)
+                rt.write_lease(index, park.registration_index({"1": record}))
+                self.assertEqual(park.read()["1"], record)
+                (root / "1.json").unlink()
+                with self.assertRaises(rt.Deferred):
+                    park.read()
+                root.rmdir()
+                with self.assertRaises(FileNotFoundError):
+                    park.read()
+                self.assertFalse(root.exists())
+
+    def test_deploy_not_parkable(self):
+        with self.assertRaises(rt.Deferred):
+            park.register_locked("deploy", "deploy", 3072, 15, ["true"], Path("/work"), {}, {})

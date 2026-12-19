@@ -2,7 +2,7 @@
 
 Resource-aware admission control for local development and coding agents, built on [Pueue](https://github.com/Nukesor/pueue).
 
-**Development snapshot — not yet an installable release.** The initial repository contains a sanitized implementation and regression suite. Do not install these scripts over an existing Pueue environment. The public version is not a deployed replacement for any private installation.
+**v0.1.0 · isolated installations only.** Follow the [operator guide](docs/operator.md) for prerequisites, setup, recovery and removal. Never install over a shared queue.
 
 ## Architecture
 
@@ -12,9 +12,9 @@ The verified native CI target is macOS on Apple Silicon with Pueue 4.0.5 and Pyt
 
 ## Project status and roadmap
 
-The snapshot contains resource admission, workload policies, cooperative supervision, experimental keyed intake and a regression suite. Experimental durable keyed intake is limited to eligible review and unit requests. Ordinary unkeyed submissions use direct registration; pre-launch waiting can occupy a Pueue worker slot. Durable deferred intake is not yet unified across workload classes. Cancellation can leave an unresolved lease that causes a subsequent submission to fail with exit 75; see [#4](https://github.com/git-ksk/pueue-admission/issues/4). Automatic resumption is not guaranteed for every admission path.
+Use positional submission with `--request-id` for durable non-deploy work. A periodic dispatcher releases eligible stashes after conflict and recovery checks. Unkeyed compatibility submissions and separately authorized deploys use direct registration. Post-enqueue resource changes can still cause worker-slot waiting. Uncertain execution requires reconciliation.
 
-The next roadmap phase focuses on admission correctness, followed by recovery and real-daemon integration tests, portable configuration, and an installable v0.1.0. See the [roadmap](docs/roadmap.md), [v0.1.0 milestone](https://github.com/git-ksk/pueue-admission/milestone/4), and [open issues](https://github.com/git-ksk/pueue-admission/issues). There is no committed release date.
+See the [roadmap](docs/roadmap.md) and [milestone](https://github.com/git-ksk/pueue-admission/milestone/4).
 
 ## Development and CI
 
@@ -30,7 +30,7 @@ The separate [native Pueue restart check](docs/native-pueue-testing.md) uses a d
 
 ## Safety contract
 
-Cooperative foreground workloads only. This is not a security sandbox, cgroup, or guarantee of exactly-once external side effects. Unknown ownership or ambiguous registration must fail closed; no automatic replay after launch. Native queue operations must not bypass admission. Do not run the development snapshot against an active production queue. See [scope and roadmap](docs/scope.md) and the opt-in [Cloud Run reference-only deploy mode](docs/cloud-run-secret-references.md).
+Cooperative foreground workloads only. This is not a security sandbox, cgroup, or guarantee of exactly-once external side effects. Unknown ownership or ambiguous registration must fail closed; no automatic replay after launch. Native queue operations must not bypass admission. Do not run this release against an active production queue. See [scope and roadmap](docs/scope.md) and the opt-in [Cloud Run reference-only deploy mode](docs/cloud-run-secret-references.md).
 
 ## License
 
