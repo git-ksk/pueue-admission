@@ -59,11 +59,11 @@ class M1Dispatch(unittest.TestCase):
         self.ledger = Ledger.initialize(self.root / "ledger", self.namespace)
         self.authority = PrivateAuthority()
 
-    def stashed(self, task_id="0", *, bad_intent=False):
-        rid, token = ident(), ident()
+    def stashed(self, task_id="0", *, token=None, label=None, bad_intent=False):
+        rid, token = ident(), token or ident()
         argv = ["/usr/bin/true", token]
         doc = {"argv": argv, "cwd": str(self.root), "group": "default",
-               "label": token, "token": token, "native_id": task_id,
+               "label": label or token, "token": token, "native_id": task_id,
                "started_at": "2026-01-01T00:00:00+00:00",
                "created_at": "2026-01-01T00:00:01+00:00"}
         self.ledger.accept(rid, digest([doc["cwd"], argv, doc["group"], doc["label"]]), ident())
@@ -75,7 +75,7 @@ class M1Dispatch(unittest.TestCase):
         command = " ".join(argv)
         self.authority.tasks[task_id] = {
             "id": int(task_id), "command": command, "original_command": command,
-            "path": doc["cwd"], "label": token, "group": "default",
+            "path": doc["cwd"], "label": doc["label"], "group": "default",
             "created_at": doc["created_at"], "status": {"Stashed": {"enqueue_at": None}},
         }
         return rid
@@ -123,6 +123,30 @@ class M1Dispatch(unittest.TestCase):
         self.assertEqual(self.dispatch(rid).outcome, "hold")
         self.assertEqual(self.phase(rid)[0], "stashed")
         self.assertEqual(self.authority.calls, [])
+
+    def assert_ambiguous_ledger_ownership(self, rid):
+        self.assertEqual(self.dispatch(rid), ("hold", "dispatch_unproven"))
+        self.assertEqual(self.phase(rid)[0], "stashed")
+        self.assertEqual(self.authority.calls, [])
+        self.assertEqual(self.authority.observations, 0)
+
+    def test_distinct_ledger_requests_claiming_same_native_id_hold(self):
+        first = self.stashed()
+        second = self.stashed()  # Exact native queue now matches the later valid row.
+        self.assertNotEqual(first, second)
+        self.assert_ambiguous_ledger_ownership(second)
+
+    def test_distinct_ledger_requests_claiming_same_token_hold(self):
+        token = ident()
+        self.stashed(token=token)
+        second = self.stashed("1", token=token, label=ident())
+        self.assert_ambiguous_ledger_ownership(second)
+
+    def test_distinct_ledger_requests_claiming_same_label_hold(self):
+        label = ident()
+        self.stashed(label=label)
+        second = self.stashed("1", label=label)
+        self.assert_ambiguous_ledger_ownership(second)
 
     def test_receipt_mismatch_with_older_intent_never_enqueues(self):
         rid = self.stashed(bad_intent=True)

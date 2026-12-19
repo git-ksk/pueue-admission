@@ -88,6 +88,7 @@ class Stash:
 def _ready_projection(ledger, request_id):
     """Scan the verified projection before authorizing a private mutation."""
     selected = None
+    claimed_ids, claimed_tokens, claimed_labels = set(), set(), set()
     with ledger.connection() as conn:
         conn.execute("BEGIN")
         ledger.verify(conn)
@@ -112,6 +113,12 @@ def _ready_projection(ledger, request_id):
             # not the production M1 request/options/authorization format.
             if fingerprint != digest([stash.cwd, list(stash.argv), stash.group, stash.label]):
                 raise Held("stash and accepted request do not match")
+            if (stash.native_id in claimed_ids or stash.token in claimed_tokens or
+                    stash.label in claimed_labels):
+                raise Held("ambiguous ledger ownership")
+            claimed_ids.add(stash.native_id)
+            claimed_tokens.add(stash.token)
+            claimed_labels.add(stash.label)
             if rid == request_id:
                 selected = stash
     if selected is None:

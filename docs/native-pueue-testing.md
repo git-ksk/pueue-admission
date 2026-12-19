@@ -136,8 +136,9 @@ and an enqueue operation for that same endpoint.
 
 The module reads the actual verified SQLite request projection, its acceptance
 fingerprint and preceding registration intent. Only one exact
-ID/creation/argv/cwd/group/label/token match in the stash can proceed. An
-unresolved projection in the namespace, an occupied slot or inconclusive native
+ID/creation/argv/cwd/group/label/token match in the stash can proceed. Distinct
+ledger requests claiming the same native ID, token or label hold before the
+module contacts the native queue. An unresolved projection in the namespace, an occupied slot or inconclusive native
 identity stops before enqueue. It records and resolves the exact dispatch intent
 and the provisional fixture reservation, then rechecks ownership before
 enqueue and observes the result afterward. The SQLite transaction ends before
