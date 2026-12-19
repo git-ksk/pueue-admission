@@ -20,8 +20,10 @@ and the existing archival code. It verifies that:
 
 - A live supervised workload is not reconciled.
 - Pueue cancels just the fixture ID and the resulting orphan lease is
-  preserved. A deliberately wrong creation identity, in a temporary
-  copy of this lease, cannot authorize recovery.
+  preserved. Once the original lease is recoverable and its slot lock
+  is available, changing only its creation identity prevents recovery.
+  The positive and negative checks share the same native status and
+  process snapshot, and restoring the original allows actual recovery.
 - The original lease is archived only after two agreeing terminal and
   ownership checks, with its original bytes and evidence retained.
 - A subsequent fixture passes the same supervisor's final launch boundary;

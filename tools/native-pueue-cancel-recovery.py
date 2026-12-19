@@ -143,28 +143,44 @@ def scenario(q):
     raw = lease.read_bytes()
     require(json.loads(raw)["task"] == task, "lost the real orphan lease on cancellation")
 
-    # This fixture mutates only its private lease evidence to test a mismatched
-    # native generation, then restores it before checking real archival.
-    mismatch = {**json.loads(raw), "created_at": "mismatched fixture generation"}
-    rt.write_lease(lease, mismatch)
-    mismatch_raw = lease.read_bytes()
-    require(run_recovery() == [] and lease.read_bytes() == mismatch_raw,
-            "recovery rewrote or archived a mismatched lease")
-    lease.write_bytes(raw)
-
-    # Do not assume native terminal state means descendants are already gone.
-    # The bounded payload self-terminates if native cancellation leaves it.
-    def recovered():
-        found = run_recovery()
-        if found:
-            require(found == [task], "recovered an unrelated task")
-            return True
-        return None
-
+    # Native terminal status may arrive before the worker/descendants go away.
+    # First prove that the unmodified lease *would* be recoverable while the
+    # target slot is lockable. A negative result before that proves nothing
+    # about whether the mismatched generation is actually rejected.
+    lock_path = rt.S / ("resource-" + slot + ".lock")
     deadline = time.monotonic() + 12
-    while recovered() is None:
-        require(time.monotonic() < deadline, "orphan lease did not safely reconcile")
-        time.sleep(0.15)
+    with rt.Gate(wait=2):
+        while True:
+            eligible = None
+            try:
+                with rt.lock(lock_path):
+                    require(lease.read_bytes() == raw, "original lease changed while waiting")
+                    state, rows = rt.state(), recovery.snapshot()
+                    eligible = recovery.check(lease, raw, state, rows)
+                    if eligible is not None:
+                        require(eligible["task"] == task and eligible["result"] == "Killed"
+                                and eligible["created_at"] == original["created_at"],
+                                "unexpected recovery eligibility for the original lease")
+                        mismatch = {**json.loads(raw), "created_at": "mismatched fixture generation"}
+                        rt.write_lease(lease, mismatch)
+                        mismatch_raw = lease.read_bytes()
+                        # Compare on the very same native queue and process
+                        # sample. Only the creation identity differs.
+                        require(recovery.check(lease, mismatch_raw, state, rows) is None,
+                                "wrong generation passed on the same eligible sample")
+            except rt.LockBusy:
+                pass
+            if eligible is not None:
+                break
+            require(time.monotonic() < deadline, "authentic orphan lease never became eligible")
+            time.sleep(0.15)
+
+        require(recovery.recover_locked() == [] and lease.read_bytes() == mismatch_raw,
+                "recovery rewrote or archived a mismatched lease")
+        with rt.lock(lock_path):
+            lease.write_bytes(raw)
+        require(recovery.recover_locked() == [task],
+                "restored original did not reconcile as exactly the cancelled task")
 
     archives = list(rt.S.glob("resource-v2-lease-recovered-*.json"))
     evidence = [p for p in archives if p.name.endswith("-evidence.json")]
