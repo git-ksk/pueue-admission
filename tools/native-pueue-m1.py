@@ -19,8 +19,8 @@ import uuid
 
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[1]))
-from resource_ledger import Ledger, digest, unique_object
-from resource_m1_dispatch import dispatch_once
+from resource_ledger import Ledger, digest, sync_dir, unique_object
+from resource_m1_dispatch import dispatch_once, reconcile_terminal
 
 ROOT = Path("/tmp").resolve()
 BRIDGE = runpy.run_path(str(HERE.with_name("native-pueue-restart.py")))
@@ -130,12 +130,12 @@ def reopen_controller(q, namespace, rid, snapshot):
     return json.loads(result.stdout, object_pairs_hook=unique_object)
 
 
-def registration_intent(ledger, root, marker):
+def registration_intent(ledger, root, marker, *, payload=None):
     rid, token = uuid4(), uuid4()
     intent = {
         "token": token, "label": "fixture-m1-" + token, "cwd": str(root), "group": "default",
         "argv": [str(Path(sys.executable).resolve()), "-B", "-c",
-                 "import pathlib,sys; pathlib.Path(sys.argv[1]).open('ab').write(b'run\\n')",
+                 payload or "import pathlib,sys; pathlib.Path(sys.argv[1]).open('ab').write(b'run\\n')",
                  str(marker), token],
         "started_at": now().isoformat(),
     }
@@ -344,6 +344,174 @@ class FixtureDispatchAuthority:
         return True
 
 
+class ControllerQueue(NativeQueue):
+    """Borrow only the explicit fixture endpoint, never its lifecycle."""
+    def __init__(self, root, client, daemon_pid, starts):
+        check_fixture_root(root)
+        require(Path(os.environ["HOME"]) == root / "home", "not a private fixture HOME")
+        self.root, self.client = root, executable(client)
+        self.socket, self.pid_file = root / "p.sock", root / "p.pid"
+        self.config = root / "queue.yml"
+        self.payload = BRIDGE["config_payload"](root)
+        self.expected_pid, self.starts = int(daemon_pid), int(starts)
+        require(self.expected_pid > 1 and self.starts >= 1, "invalid fixture endpoint identity")
+        self.env = dict(os.environ)
+
+    def owns_endpoint(self):
+        return BRIDGE["endpoint_owned"](self.socket, self.pid_file, self.expected_pid)
+
+
+def read_fixture_receipt(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+                "invalid fixture receipt")
+        data = stream.read(2049)
+    require(0 < len(data) <= 2048, "invalid fixture receipt size")
+    doc = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    require(type(doc) is dict and set(doc) == {"pid", "token"} and
+            type(doc["pid"]) is int and doc["pid"] > 1,
+            "invalid fixture receipt body")
+    return doc
+
+
+class ReservationAuthority(FixtureDispatchAuthority):
+    def incarnation(self):
+        q = self.queue
+        require(self.depth == 1, "fixture native observation outside lock")
+        q.check_config()
+        require(q.owns_endpoint(), "fixture native endpoint not ready")
+        st = q.socket.lstat()
+        return q.expected_pid, q.starts, st.st_dev, st.st_ino
+
+    def terminal_cleanup(self, stash, incarnation):
+        q = self.queue
+        require(self.incarnation() == incarnation, "fixture daemon changed during cleanup check")
+        # This fixture's payload owns no children, and creates this receipt
+        # exclusively with its own PID and exact registration token.
+        live = read_fixture_receipt(q.root / ("receipt-" + stash.token))
+        archive = read_fixture_receipt(q.root / ("archive-" + stash.token))
+        require(live == archive and live["token"] == stash.token,
+                "wrong fixture cleanup or archive")
+        query = q.run(["/bin/ps", "-p", str(live["pid"]), "-o", "pid="])
+        require(query.returncode == 1 and not query.stdout.strip() and not query.stderr.strip(),
+                "fixture PID still present or process status unreadable")
+        return {"lease_digest": digest(live), "archive_digest": digest(archive)}
+
+
+def dispatch_controller(root, namespace, rid, client, daemon_pid, starts, action):
+    q = ControllerQueue(root, client, daemon_pid, starts)
+    authority = ReservationAuthority(q, lose_enqueue_reply=action == "lose_ack")
+    ledger = Ledger(root / "ledger", namespace)
+    if action == "reconcile":
+        result = reconcile_terminal(ledger, rid, authority=authority)
+    else:
+        require(action in {"dispatch", "lose_ack"}, "unknown fixture controller operation")
+        result = dispatch_once(ledger, rid, authority=authority)
+    return [*result, authority.enqueue_count]
+
+
+def run_dispatcher(q, namespace, rid, action="dispatch"):
+    child = subprocess.run(
+        [sys.executable, "-B", str(HERE), "--dispatch-controller", namespace, rid,
+         q.client, str(q.child.pid), str(q.starts), action],
+        cwd=q.root, env=q.env, capture_output=True, text=True, timeout=14, check=True)
+    return json.loads(child.stdout, object_pairs_hook=unique_object)
+
+
+def register_owned_stash(q, ledger, marker, *, payload=None):
+    rid, intent = registration_intent(ledger, q.root, marker, payload=payload)
+    jid = q.add(*intent["argv"], options=("--stashed", "--group", intent["group"],
+                                         "--label", intent["label"]))
+    row = q.status(jid, "Stashed")
+    proof = {"native_id": jid, "created_at": row["created_at"]}
+    require(ledger.transition(rid, uuid4(), 1, "stashed", {**intent, **proof}) == "committed",
+            "fixture registration receipt was not recorded")
+    return rid, row, intent["token"]
+
+
+RUN_UNTIL_KILLED = r"""
+import json
+import os
+import pathlib
+import sys
+import time
+marker, token = pathlib.Path(sys.argv[1]), sys.argv[2]
+path = marker.parent / ("receipt-" + token)
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+    json.dump({"pid": os.getpid(), "token": token}, stream)
+    stream.flush()
+    os.fsync(stream.fileno())
+with marker.open("ab") as stream:
+    stream.write(b"run\n")
+# No descendants; finite even if the isolated harness is interrupted.
+time.sleep(30)
+"""
+
+
+def exercise_durable_capacity(q):
+    q.verify_versions()
+    q.start()
+    require(q.tasks() == {}, "new isolated queue was not empty")
+    q.cli("parallel", "1")
+    ns = uuid4()
+    ledger = Ledger.initialize(q.root / "ledger", ns)
+    ran_a, ran_b = q.root / "capacity-a.txt", q.root / "capacity-b.txt"
+    rid_a, row_a, token_a = register_owned_stash(q, ledger, ran_a, payload=RUN_UNTIL_KILLED)
+    rid_b, row_b, _ = register_owned_stash(q, ledger, ran_b)
+    jid_a, jid_b = str(row_a["id"]), str(row_b["id"])
+
+    # All calls below run as independent subprocesses reopening SQLite.
+    # Discard A's acknowledgement after the synchronous CLI completed.
+    require(run_dispatcher(q, ns, rid_a, "lose_ack") == ["hold", "dispatch_uncertain", 1],
+            "uncertain A did not retain its reservation")
+    q.status(jid_a, "Running")
+    BRIDGE["wait_for"](lambda: True if ran_a.exists() else None,
+                       "fixture A did not reach its owned launch receipt")
+    require(run_dispatcher(q, ns, rid_b) == ["hold", "dispatch_unproven", 0]
+            and q.status(jid_b, "Stashed") == row_b and not ran_b.exists(),
+            "fixture B lost its stash while A owned the only slot")
+
+    # Only this exact fixture's native request may be cancelled, never
+    # signal PID(s) read from storage. Await native terminal and persist the
+    # matching archived receipt; absent or mismatched archive must hold.
+    q.cli("kill", jid_a)
+    terminal_a = q.status(jid_a, "Done", "Killed")
+    require(terminal_a["created_at"] == row_a["created_at"] and ran_a.read_bytes() == b"run\n"
+            and run_dispatcher(q, ns, rid_a, "reconcile") == ["hold", "terminal_unproven", 0]
+            and run_dispatcher(q, ns, rid_b) == ["hold", "dispatch_unproven", 0]
+            and q.status(jid_b, "Stashed") == row_b and not ran_b.exists(),
+            "bare native Killed released the exact reservation")
+    receipt = q.root / ("receipt-" + token_a)
+    archive = q.root / ("archive-" + token_a)
+    with os.fdopen(os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        stream.write(receipt.read_bytes())
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_dir(q.root)
+    require(run_dispatcher(q, ns, rid_b, "reconcile") == ["hold", "terminal_unproven", 0]
+            and run_dispatcher(q, ns, rid_a, "reconcile") == ["released", "terminal_verified", 0],
+            "only the archived matching terminal reservation should release")
+    require(run_dispatcher(q, ns, rid_b) == ["observed", "reservation_retained", 1],
+            "fresh controller did not start existing B once")
+    terminal_b = q.status(jid_b, "Done", "Success")
+    require(terminal_b["created_at"] == row_b["created_at"] and ran_b.read_bytes() == b"run\n"
+            and projection(ledger, rid_a)[:2] == (4, "terminal_observed")
+            and projection(ledger, rid_b)[:2] == (3, "dispatch_intent")
+            and set(q.tasks()) == {jid_a, jid_b}, "fixture native identity or evidence was lost")
+    q.stop()
+    q.start()
+    require(run_dispatcher(q, ns, rid_a)[0] == "hold"
+            and run_dispatcher(q, ns, rid_b)[0] == "hold"
+            and run_dispatcher(q, ns, rid_b, "reconcile") == ["hold", "terminal_unproven", 0]
+            and q.tasks() == {jid_a: terminal_a, jid_b: terminal_b}
+            and ran_a.read_bytes() == b"run\n" and ran_b.read_bytes() == b"run\n",
+            "new private daemon incarnation reopened native execution or released the old slot")
+    q.stop()
+
+
 def exercise_enqueue_uncertainty(q):
     q.verify_versions()
     q.start()
@@ -485,6 +653,9 @@ def main():
     if len(sys.argv) == 5 and sys.argv[1] == "--registrar":
         registrar(Path.cwd(), *sys.argv[2:])
         return
+    if len(sys.argv) == 8 and sys.argv[1] == "--dispatch-controller":
+        print(json.dumps(dispatch_controller(Path.cwd(), *sys.argv[2:])))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pueue", required=True)
     parser.add_argument("--pueued", required=True)
@@ -500,6 +671,9 @@ def main():
          "ran once without replay after daemon restart."),
         (exercise_enqueue_uncertainty, "durable dispatch reservation fenced a discarded "
          "enqueue acknowledgement across restart; no further native mutation."),
+        (exercise_durable_capacity, "two fixture requests, fresh controllers, lost dispatch reply, "
+         "native cancellation and archived fixture cleanup released only the original reservation; "
+         "the next stash then executed once, with no replay after daemon restart."),
     ):
         with tempfile.TemporaryDirectory(prefix="pueue-native-", dir=ROOT) as root:
             q = NativeQueue(Path(root).resolve(strict=True), client, daemon)

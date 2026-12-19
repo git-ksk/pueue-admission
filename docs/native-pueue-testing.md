@@ -142,11 +142,12 @@ module contacts the native queue. The only tolerated neighboring tasks are
 verified terminal rows or exact indefinite stashes: a timed stash could
 automatically run and therefore blocks dispatch. An unresolved projection in the namespace, an occupied slot or inconclusive native
 identity stops before enqueue. It records and resolves the exact dispatch intent
-and the provisional fixture reservation, then rechecks ownership before
+and its durable fixture reservation, then rechecks ownership before
 enqueue and observes the result afterward. The SQLite transaction ends before
 any native command. Uncertain commit, failed observation or uncertain native
 response will not cause another enqueue or registration. Intent and reservation
-are intentionally left in place after **both** success and uncertainty.
+are intentionally left in place after **both** success and uncertainty until
+separate terminal and archive corroboration can release them.
 
 A third native scenario actually enqueues the owned fixture and then discards
 the successful reply at the fixture authority boundary. It checks one execution,
@@ -155,11 +156,33 @@ restarting the private daemon. Unit tests separately exercise changed daemon
 identity, malformed identity proof, lost commit acknowledgement and unresolved
 namespace projections.
 
+### Durable fixture capacity across two requests and controllers
+
+A fourth scenario creates two independently accepted requests and two real
+indefinite stashes in the private one-slot queue. Each controller command runs
+in a fresh subprocess against the same ledger. A transactional projection scan
+and reservation append are serialized in SQLite; a separate cooperative native
+lock still protects observation and mutation. No SQLite write transaction
+spans a native command. A unit test separately presents two stale idle views
+and checks that only the first SQLite claim is accepted.
+
+The first enqueue's completed response is discarded. The second stash remains
+unstarted, including after the first owned task is cancelled in Pueue: a bare
+terminal response cannot release a reservation. In this fixture only, the
+payload has no descendants and writes an owned launch receipt containing its
+PID and registration token. Two unchanged native terminal observations and
+matching archived receipt plus confirmed PID absence allow a separate
+controller to commit a release tied to the original dispatch. Missing archive,
+wrong request, or changed daemon incarnation still holds. The next controller
+pass dispatches the second existing native ID once; after gracefully restarting
+the private daemon, no controller replays either payload.
+
 This does not implement an end-to-end production authority (H3/H4): the isolated
-test is the only writer, and its endpoint is owned for the lifetime of the test.
-Neither an isolated socket nor a complete snapshot is proof that an arbitrary
-interrupted operation has quiesced. There is no production resource admission,
-worker launch authorization, cancellation/cleanup integration or reservation
-release (H5/H6). The fixture reserves one slot, not a production class, resource
-or fairness estimate. The evidence is not an exactly-once guarantee or
-authorization to route live jobs through this module. Keep #7 open.
+harness exclusively owns the endpoint, starts every controller, and explicitly
+invokes cancellation, archive creation, and controller passes. Neither a native
+snapshot nor a terminal result proves arbitrary interrupted operations or
+detached children have quiesced. Fixture receipt and archive checks are not the
+production supervisor/lease/cleanup protocol (H5/H6), and no never-launched
+release, cross-incarnation recovery, host reboot, automatic scheduler service,
+or capacity policy for other classes is implemented. Keep the broader integration
+gates open; this is not production authorization or an exactly-once guarantee.

@@ -7,8 +7,9 @@ import tempfile
 import unittest
 import uuid
 
-from resource_ledger import CommitUncertain, Ledger, digest
-from resource_m1_dispatch import dispatch_once
+from resource_ledger import CommitUncertain, Held, Ledger, digest
+from resource_m1_dispatch import (_dispatch_proof, _read_projection, _reserve,
+                                  dispatch_once, reconcile_terminal)
 
 
 TIME = "2026-01-01T00:00:03+00:00"
@@ -229,4 +230,89 @@ class M1Dispatch(unittest.TestCase):
         self.ledger.transition(other, ident(), 0, "registration_intent", {})
         self.assertEqual(self.dispatch(rid).outcome, "hold")
         self.assertEqual(self.phase(rid)[0], "stashed")
+        self.assertEqual(self.authority.calls, [])
+
+    def cancelled(self, target="0"):
+        status = {"Done": {"enqueued_at": TIME, "start": TIME, "end": TIME, "result": "Killed"}}
+        self.authority.tasks[target]["status"] = status
+        return status
+
+    def allow_cleanup(self):
+        check = digest(["fixture cleanup"])
+        self.authority.terminal_cleanup = lambda *args: {"lease_digest": check, "archive_digest": check}
+
+    def reconcile(self, rid):
+        return reconcile_terminal(self.ledger, rid, authority=self.authority)
+
+    def test_only_exact_terminal_and_archive_release_then_next_runs_once(self):
+        first, second = self.stashed(), self.stashed("1")
+        self.assertEqual(self.dispatch(first).outcome, "observed")
+        self.assertEqual(self.reconcile(first).outcome, "hold")
+        self.cancelled()
+        self.assertEqual(self.reconcile(first).outcome, "hold")  # Done but no archive.
+        self.assertEqual(self.dispatch(second).outcome, "hold")
+        self.assertEqual(self.phase(second)[0], "stashed")
+        self.allow_cleanup()
+        self.ledger = Ledger(self.root / "ledger", self.namespace)
+        self.assertEqual(self.reconcile(second).outcome, "hold")
+        self.assertEqual(self.reconcile(first), ("released", "terminal_verified"))
+        outcome, result = self.phase(first)
+        self.assertEqual(outcome, "terminal_observed")
+        self.assertEqual(result["status"], self.authority.tasks["0"]["status"])
+        self.assertEqual(result["archive"]["archive_digest"], result["archive"]["lease_digest"])
+        self.assertEqual(self.dispatch(second).outcome, "observed")
+        self.assertEqual(self.dispatch(second).outcome, "hold")
+        self.assertEqual(self.dispatch(first).outcome, "hold")
+        self.assertEqual(self.authority.calls, ["0", "1"])
+
+    def test_identity_change_or_bad_archive_holds_the_next_request(self):
+        first, second = self.stashed(), self.stashed("1")
+        self.assertEqual(self.dispatch(first).outcome, "observed")
+        self.cancelled()
+        self.authority.terminal_cleanup = lambda *args: {
+            "lease_digest": digest(["actual"]), "archive_digest": digest(["other"])}
+        self.assertEqual(self.reconcile(first).outcome, "hold")
+        self.allow_cleanup()
+        for key, replacement in (("created_at", TIME), ("label", "another owner")):
+            row = self.authority.tasks["0"]
+            original = row[key]
+            row[key] = replacement
+            self.assertEqual(self.reconcile(first).outcome, "hold")
+            row[key] = original
+        self.authority.incarnation = (43, 8, 12)
+        self.assertEqual(self.reconcile(first).outcome, "hold")
+        self.assertEqual(self.dispatch(second).outcome, "hold")
+        self.assertEqual(self.authority.calls, ["0"])
+
+    def test_terminal_snapshot_change_leaves_reservation_untouched(self):
+        first, second = self.stashed(), self.stashed("1")
+        self.assertEqual(self.dispatch(first).outcome, "observed")
+        status = self.cancelled()
+        self.allow_cleanup()
+        two_reads = self.authority.observations + 2
+
+        def swap_outcome():
+            if self.authority.observations == two_reads:
+                status["Done"]["result"] = "Success"
+
+        self.authority.mutate_observation = swap_outcome
+        self.assertEqual(self.reconcile(first).outcome, "hold")
+        self.assertEqual(self.dispatch(second).outcome, "hold")
+        self.assertEqual(self.authority.calls, ["0"])
+
+    def test_sqlite_claim_rechecks_the_pending_slot_in_write_transaction(self):
+        first, second = self.stashed(), self.stashed("1")
+        other_ledger = Ledger(self.root / "ledger", self.namespace)
+        stashes, active = _read_projection(self.ledger)
+        stale, other_active = _read_projection(other_ledger)
+        self.assertIsNone(active)
+        self.assertIsNone(other_active)
+        self.assertEqual(stashes, stale)
+        _reserve(self.ledger, first, ident(), stashes[first], _dispatch_proof(
+            self.ledger, first, stashes[first], self.authority.incarnation))
+        with self.assertRaises(Held):
+            _reserve(other_ledger, second, ident(), stale[second], _dispatch_proof(
+                other_ledger, second, stale[second], self.authority.incarnation))
+        self.assertEqual(self.phase(first)[0], "dispatch_intent")
+        self.assertEqual(self.phase(second)[0], "stashed")
         self.assertEqual(self.authority.calls, [])
