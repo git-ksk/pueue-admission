@@ -3,6 +3,7 @@ from unittest.mock import patch
 import resource_runtime as r
 import resource_admission as a
 import resource_recovery as rec
+from resource_platform import MacOSPlatform
 TIME='2026-12-19T13:03:34.987654321Z'
 class Recovery(unittest.TestCase):
     def setUp(self):
@@ -89,6 +90,20 @@ class Recovery(unittest.TestCase):
     def test_incomplete_process_sample(self):
         with patch.object(rec.subprocess,'check_output',return_value='broken line'):
             with self.assertRaises(ValueError):rec.snapshot()
+    def test_incomplete_birth_on_unrelated_row_holds_without_archiving(self):
+        valid="999 1 999 S Fri Jan  9 07:04:05 2026\n"
+        runner=lambda *a, **kw: valid
+        host=MacOSPlatform(check_output=runner,getpid=lambda:999)
+        with patch.object(r,'S',self.root),patch.object(r,'START',self.root/'start.lock'),patch.object(r,'state',return_value=self.s),patch.object(rec,'HOST',host):
+            # Historical lease identities are not re-parsed by the new probe.
+            self.assertEqual(rec.inspect(self.token),{'status':'observed','reason':'needs_two_locked_samples','task':'42'})
+        before=self.path.read_bytes()
+        host=MacOSPlatform(check_output=lambda *a, **kw:valid+"998 1 998 S Fri Jan 9\n",getpid=lambda:999)
+        with patch.object(r,'S',self.root),patch.object(r,'START',self.root/'start.lock'),patch.object(r,'state',return_value=self.s),patch.object(rec,'HOST',host),r.Gate():
+            self.assertEqual(rec.inspect(self.token),{'status':'held','reason':'evidence_unavailable'})
+            self.assertEqual(rec.recover_locked(),[])
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(list(self.root.glob('*recovered*')),[])
     def test_missing_own_process(self):
         with patch.object(rec.subprocess,'check_output',return_value='999 1 999 S Tue Dec 15 00:00:00 2026'):
             with self.assertRaises(ValueError):rec.snapshot()

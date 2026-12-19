@@ -14,6 +14,43 @@ _SWAP_USED = re.compile(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP])(?=\s|$)
 _BOOT_SEC = re.compile(r"\bsec\s*=\s*([0-9]+)(?=[,}\s]|$)")
 
 
+# Darwin ps uses locale-dependent strftime("%c"); Linux's default
+# lstart uses the C-style layout. Validate complete observed layouts
+# without forcing a locale or rewriting the saved identity text.
+_DAY = r"(?:0?[1-9]|[12][0-9]|3[01])"
+_MONTH = r"(?:0?[1-9]|1[0-2])"
+_YEAR = r"[0-9]{4}"
+_HOUR = r"(?:[01][0-9]|2[0-3])"
+_MINUTE = r"[0-5][0-9]"
+_SECOND = r"(?:[0-5][0-9]|60)"
+_CLOCK = rf"{_HOUR}(?::{_MINUTE}[:.]|\.{_MINUTE}\.){_SECOND}"
+# Localized names may contain combining marks and punctuation.
+_WORD = r"[^\W\d_][^\d_\s:()/+\-]*"
+_WORDS = rf"{_WORD}(?: +{_WORD})*"
+_LSTART = re.compile(
+    # Month-first or day-first, including Darwin's localized month names
+    # and Japanese/Chinese numeric months (space-padded lstart days).
+    rf"(?:"
+    rf"{_WORD} +(?:{_WORDS} +{_DAY}|{_DAY} +{_WORDS}|{_MONTH}月?/ *{_DAY}) +{_CLOCK} +{_YEAR}"
+    # Year before clock: day/month or month/day, plus fixed locale markers.
+    rf"|(?:{_WORDS} +{_DAY}(?: +{_WORDS})?|{_DAY}\.? +{_WORDS}) +"
+    rf"{_YEAR}(?:\. gads| (?:г|ж|ի)\.)? +{_CLOCK}"
+    rf"|{_YEAR} - {_WORD} - +{_DAY} +{_WORD} +{_CLOCK}"
+    rf"|{_YEAR} оны {_WORDS} сарын +{_DAY}, {_WORDS} гараг, +{_CLOCK}"
+    rf"|{_YEAR}년 +{_MONTH}월 +{_DAY}일 +{_WORD} +{_HOUR}시 +{_MINUTE}분 +{_SECOND}초"
+    rf"|{_DAY} +{_WORDS} +[0-9]{{2}}، ساعت +{_CLOCK} \([\w+\-:]+\)"
+    rf")"
+)
+
+
+def _process_birth(value):
+    # Unknown locale output is unavailable evidence, never an empty sample
+    # or an invented birth time. The Darwin lstart buffer is bounded to 99.
+    if len(value) > 99 or not value.isprintable() or not _LSTART.fullmatch(value):
+        raise ProbeError("invalid process birth observation")
+    return value
+
+
 class ProbeError(ValueError):
     """The host observation is missing, incomplete or outside its contract."""
 
@@ -72,9 +109,9 @@ def parse_process_rows(text, *, detailed=False, own_pid=None):
                 raise ProbeError("invalid process snapshot") from exc
             if not math.isfinite(cpu) or cpu < 0:
                 raise ProbeError("invalid process snapshot")
-            rows[pid] = (ppid, pgid, rss, cpu, fields[5], fields[6])
+            rows[pid] = (ppid, pgid, rss, cpu, fields[5], _process_birth(fields[6]))
         else:
-            rows[pid] = (ppid, pgid, fields[4], fields[3])
+            rows[pid] = (ppid, pgid, _process_birth(fields[4]), fields[3])
     if not rows or (own_pid is not None and own_pid not in rows):
         raise ProbeError("own process missing from snapshot" if own_pid is not None else "empty process snapshot")
     return rows

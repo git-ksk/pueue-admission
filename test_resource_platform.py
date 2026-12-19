@@ -114,6 +114,42 @@ class PlatformTests(unittest.TestCase):
             with self.subTest(cpu=invalid), self.assertRaises(platform.ProbeError):
                 platform.parse_process_rows(f"41 1 41 32 {invalid} R {_BIRTH}", detailed=True)
 
+    def test_lstart_keeps_native_locale_spelling_and_space_padding(self):
+        for birth in (
+            "Fri Jan  9 07:04:05 2026",  # Darwin and default Linux C shape
+            "金 1/ 9 07:04:05 2026",
+            "五 1月/ 9 07:04:05 2026",
+            "ven.  9 janv. 07:04:05 2026",
+            "пятница,  9 января 2026 г. 07:04:05",
+            "пт  9 сту 07.04.05 2026",
+            "2026년 1월 9일 금요일 07시 04분 05초",
+            "19 دسامبر 26، ساعت 23:45:31 (JST)",
+        ):
+            with self.subTest(birth=birth):
+                observation = platform.parse_process_rows(f" 41 1 41 R {birth}   \n", own_pid=41)
+                self.assertEqual(observation, {41: (1, 41, birth, "R")})
+                observation = platform.parse_process_rows(
+                    f" 41 1 41 32 0.0 R {birth}   \n", detailed=True, own_pid=41,
+                )
+                self.assertEqual(observation, {41: (1, 41, 32, 0., "R", birth)})
+
+    def test_lstart_rejects_truncated_or_malformed_evidence_in_both_layouts(self):
+        for birth in (
+            "?", "Tue", "Tue Dec 15", "Tue Dec 15 12:00:00", "Tue Dec 15 12:00 2026",
+            "Tue Dec 32 12:00:00 2026", "Tue Dec 15 25:00:00 2026",
+            "Tue Dec 15 12:60:00 2026", "Tue Dec 15 12:00:61 2026",
+            "Tue Dec 15 12:00:00 2026 trailing", "火 12/15 12:00:00",
+            "2026년 12월 15일 화요일 12시 00분",
+        ):
+            for detailed, prefix in ((False, ""), (True, "32 0.0 ")):
+                with self.subTest(birth=birth, detailed=detailed), self.assertRaisesRegex(
+                    platform.ProbeError, "invalid process birth observation",
+                ):
+                    platform.parse_process_rows(
+                        f"41 1 41 {prefix}R {_BIRTH}\n42 1 42 {prefix}R {birth}\n",
+                        detailed=detailed, own_pid=41,
+                    )
+
     def test_admission_uses_adapter_without_changing_policy_units_and_defers_invalid_probe(self):
         with patch.object(ad, "HOST") as host:
             host.pressure.return_value=1
