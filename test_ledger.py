@@ -76,12 +76,12 @@ class LedgerTest(unittest.TestCase):
         code = """
 import os,sys
 from resource_ledger import Ledger
-with Ledger(sys.argv[1]).connection() as conn:
+with Ledger(sys.argv[1],sys.argv[2]).connection() as conn:
     conn.execute('BEGIN IMMEDIATE')
     conn.execute('DELETE FROM projection')
     os._exit(91)
 """
-        result = subprocess.run([sys.executable,'-B','-c',code,str(self.ledger.root)], timeout=10)
+        result = subprocess.run([sys.executable,'-B','-c',code,str(self.ledger.root),self.ledger.namespace], timeout=10)
         self.assertEqual(result.returncode,91)
         self.assertEqual(self.ledger.status(self.rid),(self.fp,))
 
@@ -92,10 +92,10 @@ with Ledger(sys.argv[1]).connection() as conn:
         code = """
 import os,sys
 from resource_ledger import Ledger
-Ledger(sys.argv[1]).transition(sys.argv[2],sys.argv[3],0,'intent',{})
+Ledger(sys.argv[1],sys.argv[4]).transition(sys.argv[2],sys.argv[3],0,'intent',{})
 os._exit(92)
 """
-        result = subprocess.run([sys.executable,'-B','-c',code,str(self.ledger.root),self.rid,op], timeout=10)
+        result = subprocess.run([sys.executable,'-B','-c',code,str(self.ledger.root),self.rid,op,self.ledger.namespace], timeout=10)
         self.assertEqual(result.returncode,92)
         self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}),'committed')
 
@@ -190,3 +190,30 @@ os._exit(92)
                 return 'conflict'
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertCountEqual(pool.map(attempt,range(2)),['accepted','conflict'])
+
+    def test_wrong_namespace(self):
+        with self.assertRaises(Held):
+            Ledger(self.ledger.root,uid()).status(self.rid)
+
+    def test_offline_fence(self):
+        self.ledger.fence_offline()
+        with self.assertRaises(Held):
+            self.ledger.status(self.rid)
+
+    def test_duplicate_manifest_keys(self):
+        self.ledger.manifest.write_text('{"namespace":"'+self.ledger.namespace+'","fenced":true,"fenced":false}')
+        with self.assertRaises(Held):
+            self.ledger.status(self.rid)
+
+    def test_commit_ack_loss(self):
+        from resource_ledger import CommitUncertain
+        from unittest.mock import patch
+        op = uid()
+        original = self.ledger.commit
+        def lost(conn):
+            original(conn)
+            raise CommitUncertain('injected acknowledgement loss')
+        with patch.object(self.ledger,'commit',lost):
+            with self.assertRaises(CommitUncertain):
+                self.ledger.transition(self.rid,op,0,'intent',{})
+        self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}),'committed')

@@ -6,6 +6,8 @@ from pathlib import Path
 import sqlite3
 import sys
 import uuid
+import time
+import fcntl
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -24,6 +26,20 @@ CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT
 
 class Held(RuntimeError):
     """Authority unavailable; do not perform external actions."""
+
+class Busy(Held):
+    """Ordinary contention or exhausted operation budget."""
+
+class CommitUncertain(Held):
+    """Resolve the original operation before any external action."""
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
 
 def validate_json(value):
     if value is None or type(value) in (str, bool, int):
@@ -52,9 +68,12 @@ def schema_signature(conn):
     return conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
 
 def expected_schema():
-    with sqlite3.connect(':memory:') as conn:
+    conn = sqlite3.connect(':memory:')
+    try:
         conn.executescript(SCHEMA)
         return schema_signature(conn)
+    finally:
+        conn.close()
 
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY)
@@ -70,7 +89,9 @@ def valid_uuid(value):
     return value
 
 class Ledger:
-    def __init__(self, root):
+    def __init__(self, root, namespace, *, budget=10):
+        self.namespace = valid_uuid(namespace)
+        self.budget = budget
         self.root = Path(root)
         self.db = self.root / 'ledger.sqlite'
         self.manifest = self.root / 'manifest.json'
@@ -79,9 +100,10 @@ class Ledger:
     def initialize(cls, root, namespace):
         """Explicit offline initialization of a NEW directory only."""
         valid_uuid(namespace)
-        ledger = cls(root)
+        ledger = cls(root, namespace)
         ledger.root.mkdir(mode=0o700)
         sync_dir(ledger.root.parent)
+        (ledger.root / 'authority.lock').touch(mode=0o600, exist_ok=False)
         with ledger.connection(create=True) as conn:
             conn.executescript(SCHEMA)
             conn.execute('INSERT INTO meta VALUES (?,1)', (namespace,))
@@ -95,9 +117,17 @@ class Ledger:
     @contextmanager
     def connection(self, create=False):
         conn = None
+        lock = None
+        deadline = time.monotonic() + self.budget
         try:
+            lock = os.open(self.root / 'authority.lock', os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise Busy('authority maintenance') from exc
             uri = self.db.absolute().as_uri() + ('?mode=rwc' if create else '?mode=rw')
-            conn = sqlite3.connect(uri, uri=True, timeout=0.5, isolation_level=None)
+            conn = sqlite3.connect(uri, uri=True, timeout=max(0,min(0.5,deadline-time.monotonic())), isolation_level=None)
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             conn.execute('PRAGMA foreign_keys=ON')
             conn.execute('PRAGMA recursive_triggers=ON')
             conn.execute('PRAGMA synchronous=EXTRA')
@@ -112,16 +142,49 @@ class Ledger:
                 if conn.execute('PRAGMA ' + key).fetchone()[0] != value:
                     raise Held('unsafe SQLite settings')
             yield conn
-        except (sqlite3.Error, OSError) as exc:
-            raise Held('ledger unavailable or commit uncertain') from exc
+        except sqlite3.Error as exc:
+            if getattr(exc,'sqlite_errorcode',0) & 255 in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED,sqlite3.SQLITE_INTERRUPT):
+                raise Busy('ledger busy or deadline') from exc
+            raise Held('ledger unavailable') from exc
+        except OSError as exc:
+            raise Held('authority unavailable') from exc
         finally:
-            if conn is not None:
-                conn.close()
+            try:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error as exc:
+                        raise Held('connection close failed; resolve original operation') from exc
+            finally:
+                if lock is not None:
+                    os.close(lock)
+
+    def commit(self, conn):
+        try:
+            conn.execute('COMMIT')
+        except sqlite3.Error as exc:
+            raise CommitUncertain('resolve original operation') from exc
+
+    def fence_offline(self):
+        """Permanent fence; caller must first stop and drain external owners."""
+        fd = os.open(self.root / 'authority.lock', os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            temp = self.root / ('manifest-' + str(uuid.uuid4()))
+            with temp.open('x', encoding='utf-8') as stream:
+                stream.write(canonical({'namespace': self.namespace, 'fenced': True}))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp,self.manifest)
+            sync_dir(self.root)
+        finally:
+            os.close(fd)
 
     def verify(self, conn):
         try:
-            manifest = json.loads(self.manifest.read_text(encoding='utf-8'))
-            valid_uuid(manifest['namespace'])
+            manifest = json.loads(self.manifest.read_text(encoding='utf-8'), object_pairs_hook=unique_object)
+            if set(manifest) != {'namespace','fenced'} or valid_uuid(manifest['namespace']) != self.namespace:
+                raise Held('manifest namespace mismatch')
             if manifest['fenced'] is not False:
                 raise Held('namespace fenced')
             if conn.execute('SELECT namespace,version FROM meta').fetchall() != [(manifest['namespace'], 1)]:
@@ -171,7 +234,7 @@ class Ledger:
             conn.execute('INSERT INTO events VALUES (?,?,?,?,?,?)',
                          (op,rid,0,'accepted',canonical(payload),digest([op,rid,0,'accepted',payload])))
             conn.execute('INSERT INTO projection VALUES (?,0,?)', (rid,op))
-            conn.execute('COMMIT')
+            self.commit(conn)
             return 'accepted'
 
     def status(self, rid):
@@ -204,15 +267,16 @@ class Ledger:
                          (op,rid,prior+1,kind,encoded,checksum))
             conn.execute('UPDATE projection SET generation=?,op=? WHERE id=?',
                          (prior+1,op,rid))
-            conn.execute('COMMIT')
+            self.commit(conn)
             return 'committed'
 
     def resolve(self, rid, op, prior, kind, payload):
         """Read-only exact commit resolution; never performs a native action."""
         valid_uuid(rid)
         valid_uuid(op)
-        expected = (rid,prior+1,kind,canonical(payload),
-                    digest([op,rid,prior+1,kind,payload]))
+        encoded = canonical(payload)
+        expected = (rid,prior+1,kind,encoded,
+                    digest([op,rid,prior+1,kind,json.loads(encoded)]))
         with self.connection() as conn:
             conn.execute('BEGIN')
             self.verify(conn)
