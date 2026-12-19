@@ -203,8 +203,8 @@ after confirming they belong to that worker, and the original orphan recovery
 archives those exact bytes. Another controller checks the original archive and
 the recovery audit under the real gate and slot lock, completes file and
 directory fsync, and compares the current native status and actual process
-absence against the archived checks. Missing audit or a wrong archived
-generation holds the second job in its original Stashed state. Only the exact
+absence against the archived checks. Missing audit or a mismatched
+archived lease holds the second job in its original Stashed state. Only the exact
 archive allows a release; the next controller then starts the second supervised
 task once. A private daemon restart does not replay either task or affect an
 unrelated manual stash.
