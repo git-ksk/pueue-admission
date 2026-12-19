@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Test-only connection between the M1 ledger and an isolated native queue."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 from datetime import datetime, timezone
 import json
 import os
@@ -18,6 +20,7 @@ import uuid
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[1]))
 from resource_ledger import Ledger, digest, unique_object
+from resource_m1_dispatch import dispatch_once
 
 ROOT = Path("/tmp").resolve()
 BRIDGE = runpy.run_path(str(HERE.with_name("native-pueue-restart.py")))
@@ -292,6 +295,96 @@ def registrar(root, namespace, client, daemon_pid):
             "registrar did not persist the native receipt")
 
 
+class FixtureDispatchAuthority:
+    """Explicit authority for one harmless, exclusively owned fixture queue."""
+    def __init__(self, q, *, lose_enqueue_reply=False):
+        check_fixture_root(q.root)
+        self.queue = q
+        self.lose_enqueue_reply = lose_enqueue_reply
+        self.enqueue_count = 0
+        self.depth = 0
+
+    @contextmanager
+    def locked(self):
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(self.queue.root / "fixture-dispatch.lock", flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+                    and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1,
+                    "invalid fixture dispatch lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.depth = 1
+            yield
+        finally:
+            self.depth = 0
+            os.close(fd)
+
+    def incarnation(self):
+        q = self.queue
+        require(self.depth == 1, "fixture native observation outside lock")
+        q.check_config()
+        require(q.owns_endpoint(), "fixture native endpoint not ready")
+        st = q.socket.lstat()
+        return q.child.pid, q.starts, st.st_dev, st.st_ino
+
+    def observe(self):
+        inc = self.incarnation()
+        snapshot = json.loads(self.queue.cli("status", "--json"), object_pairs_hook=unique_object)
+        require(inc == self.incarnation(), "fixture daemon changed during observation")
+        return inc, snapshot
+
+    def enqueue(self, task_id, incarnation):
+        require(self.incarnation() == incarnation, "fixture daemon changed before enqueue")
+        self.enqueue_count += 1
+        self.queue.cli("enqueue", task_id)
+        if self.lose_enqueue_reply:
+            raise subprocess.TimeoutExpired("discarded fixture enqueue acknowledgement", 1)
+        require(self.incarnation() == incarnation, "fixture daemon changed during enqueue")
+        return True
+
+
+def exercise_enqueue_uncertainty(q):
+    q.verify_versions()
+    q.start()
+    require(q.tasks() == {}, "new isolated queue was not empty")
+    q.cli("parallel", "1")
+    namespace = uuid4()
+    ledger = Ledger.initialize(q.root / "ledger", namespace)
+    marker = q.root / "uncertain-enqueue-count.txt"
+    rid, intent = registration_intent(ledger, q.root, marker)
+    jid = q.add(*intent["argv"], options=("--stashed", "--group", intent["group"],
+                                        "--label", intent["label"]))
+    created = q.status(jid, "Stashed")["created_at"]
+    native = {"native_id": jid, "created_at": created}
+    require(ledger.transition(rid, uuid4(), 1, "stashed", {**intent, **native}) == "committed",
+            "fixture registration receipt was not recorded")
+    cwd = Path.cwd()
+    try:
+        os.chdir(q.root)
+        authority = FixtureDispatchAuthority(q, lose_enqueue_reply=True)
+        result = dispatch_once(ledger, rid, authority=authority)
+        require(result == ("hold", "dispatch_uncertain") and authority.enqueue_count == 1,
+                "unacknowledged fixture dispatch was not held")
+        terminal = q.status(jid, "Done", "Success")
+        require(terminal["created_at"] == created and marker.read_bytes() == b"run\n",
+                "fixture enqueue did not execute its original ID once")
+        q.stop()
+        q.start()
+        fresh = Ledger(q.root / "ledger", namespace)
+        fresh_authority = FixtureDispatchAuthority(q)
+        generation, kind, evidence = projection(fresh, rid)
+        require((generation, kind) == (3, "dispatch_intent") and
+                evidence["native_id"] == jid and evidence["reservation"]["request"] == rid and
+                dispatch_once(fresh, rid, authority=fresh_authority).outcome == "hold" and
+                fresh_authority.enqueue_count == 0 and q.tasks() == {jid: terminal} and
+                marker.read_bytes() == b"run\n",
+                "uncertain fixture dispatch retried or its reservation was lost")
+    finally:
+        os.chdir(cwd)
+    q.stop()
+
+
 def exercise_controller_death(q):
     q.verify_versions()
     q.start()
@@ -352,12 +445,22 @@ def exercise_controller_death(q):
             and set(q.tasks()) == {jid, witness},
             "restart did not recover the same stash, or added a duplicate")
 
-    # Explicit test dispatch only; the reconciler never enqueues.
-    require(native_match(json.loads(q.cli("status", "--json"), object_pairs_hook=unique_object),
-                         intent) == native, "stash identity changed before fixture dispatch")
-    require(ledger.transition(rid, uuid4(), 2, "dispatch_intent", native) == "committed",
-            "fixture dispatch intent was not durably recorded")
-    q.cli("enqueue", jid)
+    # The checked-in adapter (not the reconciliation subprocess) makes
+    # the one dispatch mutation after recording/verifying durable intent.
+    cwd = Path.cwd()
+    try:
+        os.chdir(q.root)
+        authority = FixtureDispatchAuthority(q)
+        require(dispatch_once(ledger, rid, authority=authority) ==
+                ("observed", "reservation_retained") and authority.enqueue_count == 1,
+                "fixture dispatch was not durably verified and exclusively acknowledged")
+    finally:
+        os.chdir(cwd)
+    intent_after = projection(ledger, rid)
+    require(intent_after[:2] == (3, "dispatch_intent") and
+            intent_after[2]["native_id"] == jid and
+            intent_after[2]["reservation"]["request"] == rid,
+            "fixture dispatch reservation was not retained")
     terminal = q.status(jid, "Done", "Success")
     require(terminal["created_at"] == native["created_at"] and marker.read_bytes() == b"run\n",
             "same-ID fixture did not execute once after controller death")
@@ -368,7 +471,7 @@ def exercise_controller_death(q):
     later = q.add("/usr/bin/true")
     q.status(later, "Done", "Success")
     require(held == {"outcome": "hold", "reason": "not_registration_intent"}
-            and projection(ledger, rid) == (3, "dispatch_intent", native)
+            and projection(ledger, rid) == intent_after
             and q.status(jid, "Done", "Success") == terminal
             and set(q.tasks()) == {jid, witness, later} and marker.read_bytes() == b"run\n",
             "terminal fixture replayed or was re-registered after daemon restart")
@@ -395,6 +498,8 @@ def main():
         (exercise_controller_death, "owned registrar SIGKILL after completed add and before "
          "receipt; fresh reconciliation recovered the same ID, and explicit dispatch "
          "ran once without replay after daemon restart."),
+        (exercise_enqueue_uncertainty, "durable dispatch reservation fenced a discarded "
+         "enqueue acknowledgement across restart; no further native mutation."),
     ):
         with tempfile.TemporaryDirectory(prefix="pueue-native-", dir=ROOT) as root:
             q = NativeQueue(Path(root).resolve(strict=True), client, daemon)

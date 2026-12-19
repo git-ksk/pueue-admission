@@ -124,3 +124,39 @@ covers a still-outstanding transport mutation, a mid-commit process kill,
 sudden host failure, cancellation races, uncertain enqueue with unresolved
 reservation, the production launch boundary, process-ownership
 reconciliation, or lease cleanup. Keep #7 and the rollout gates open.
+
+### Isolated one-shot dispatcher boundary (partial #7)
+
+The controller-death case now calls the checked-in
+`resource_m1_dispatch.dispatch_once` instead of dispatching directly from the
+test. This development module has no CLI or default backend. In the private
+single-slot fixture, its caller explicitly provides exclusive cooperative
+authority, a fresh complete snapshot of the owned daemon with its incarnation,
+and an enqueue operation for that same endpoint.
+
+The module reads the actual verified SQLite request projection, its acceptance
+fingerprint and preceding registration intent. Only one exact
+ID/creation/argv/cwd/group/label/token match in the stash can proceed. An
+unresolved projection in the namespace, an occupied slot or inconclusive native
+identity stops before enqueue. It records and resolves the exact dispatch intent
+and the provisional fixture reservation, then rechecks ownership before
+enqueue and observes the result afterward. The SQLite transaction ends before
+any native command. Uncertain commit, failed observation or uncertain native
+response will not cause another enqueue or registration. Intent and reservation
+are intentionally left in place after **both** success and uncertainty.
+
+A third native scenario actually enqueues the owned fixture and then discards
+the successful reply at the fixture authority boundary. It checks one execution,
+the retained reservation, and no native retry after reopening the ledger and
+restarting the private daemon. Unit tests separately exercise changed daemon
+identity, malformed identity proof, lost commit acknowledgement and unresolved
+namespace projections.
+
+This does not implement an end-to-end production authority (H3/H4): the isolated
+test is the only writer, and its endpoint is owned for the lifetime of the test.
+Neither an isolated socket nor a complete snapshot is proof that an arbitrary
+interrupted operation has quiesced. There is no production resource admission,
+worker launch authorization, cancellation/cleanup integration or reservation
+release (H5/H6). The fixture reserves one slot, not a production class, resource
+or fairness estimate. The evidence is not an exactly-once guarantee or
+authorization to route live jobs through this module. Keep #7 open.
