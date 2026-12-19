@@ -70,3 +70,43 @@ in the [M1 contract](m1-contract.md) remains authoritative, including
 during dispatch freeze. This evaluates the native behaviors and release
 scope for [#12](https://github.com/git-ksk/pueue-admission/issues/12);
 it does not establish managed/native integration or callback acceptance.
+
+## M1 ledger and an unacknowledged native registration (#7, partial)
+
+This stacked prototype adds a separate scenario to the same pinned 4.0.5
+CI job. With those client/daemon binaries available, the local entry point is:
+
+```sh
+python3 -B tools/native-pueue-m1.py \
+  --pueue /opt/homebrew/bin/pueue --pueued /opt/homebrew/bin/pueued
+```
+
+The test commits request identity and registration intent to the actual SQLite
+ledger before a real `add --stashed` in a fresh, single-slot private queue. It
+discards CLI output before the coordinator can record a task ID. A new
+read/reconciliation subprocess is given an authenticated `status --json`
+snapshot, reopens the ledger, verifies the outstanding intent and records the
+unique stashed task's numeric ID and creation timestamp only when the token,
+label, effective command, working directory and group agree. Creation must be
+within the intent/observation interval; subsequent observation of the same
+ID and creation timestamp must agree. A witness can run while the stash waits.
+
+The fixture checks zero matches, a missing creation field, inconsistent
+command/cwd/group, and two identical correlated stashes. All hold the
+original intent with no additional native registration or execution. It
+then writes a dispatch intent and **explicitly** enqueues only the proven ID
+on the positive case. Exactly one payload marker is observed. A graceful
+private daemon restart and a fresh controller do not replay the terminal
+task, even with the ledger left at dispatch intent.
+
+This adds evidence across the ledger/native boundary to the separate
+wire-loss probe in the [M1 contract](m1-contract.md). It simulates a lost
+acknowledgement **at the controller boundary**, not transport loss, a
+mid-commit process kill, or sudden host failure. The subprocess only
+implements fixture reconciliation, with an in-process test orchestrator
+and no alternate submit path; this does not wire M1 into the production
+dispatcher, reuse the active daemon, implement timed polling, or prove
+snapshot/mutation atomicity against other writers. It does not yet cover
+cancellation races, uncertain enqueue with unresolved reservation, launch
+boundaries, process ownership, or lease cleanup. Keep #7 and the rollout
+gates open.

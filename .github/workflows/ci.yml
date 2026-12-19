@@ -50,3 +50,4 @@ jobs:
           )
           chmod 700 "$bin_dir/pueue" "$bin_dir/pueued"
           python3 -B tools/native-pueue-restart.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
+          python3 -B tools/native-pueue-m1.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
