@@ -9,8 +9,14 @@ AUTO_INTAKE=rt.S/'resource-auto-intake-enabled'; MAX_PARKED=32
 REGISTRATION=rt.S/'resource-park-registration.json'
 ROOT=rt.S/'resource-parked'; JOURNAL=rt.S/'resource-park-reconcile.json'; FREEZE=rt.S/'resource-park-dispatch-frozen'; P=rt.P
 ENV={k:v for k,v in os.environ.items() if k in ('HOME','USER','LOGNAME','PATH','SHELL','TMPDIR','LANG','LC_ALL','LC_CTYPE','TERM')}
+INDEX=rt.S/'resource-registration-index.json'
+def registration_index(records):
+ # Phase changes must not erase an accepted identity.
+ return {i:[r.get(k) for k in ('token','fingerprint','request_id','request_hash','created')] for i,r in records.items()}
+
 def root():
- ROOT.mkdir(mode=0o700,exist_ok=True);s=ROOT.lstat()
+ if not rt.INSTALLED:ROOT.mkdir(mode=0o700,exist_ok=True)
+ s=ROOT.lstat()
  if not stat.S_ISDIR(s.st_mode) or s.st_uid!=os.getuid() or s.st_mode&0o077:raise rt.Deferred('unsafe parked registry')
 def save(i,record):
  if not str(i).isdigit():raise ValueError('invalid id')
@@ -29,6 +35,12 @@ def read():
   r=json.loads(p.read_text())
   if r.get('id')!=p.stem or r.get('phase') not in ('parked','dispatching','dispatched','held','revoked') or not isinstance(r.get('created'),(int,float)) or not math.isfinite(r['created']):raise rt.Deferred('invalid parked record')
   records[p.stem]=r
+ if rt.INSTALLED:
+  st=INDEX.lstat()
+  if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
+   raise rt.Deferred('unsafe registration index')
+  if json.loads(INDEX.read_text())!=registration_index(records):
+   raise rt.Deferred('registration history changed; reconcile offline')
  return records
 def register(kind,label,disk,floor,cmd):
  if kind not in ('review','unit'):raise ValueError('unsupported parked job')
@@ -94,6 +106,9 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
   if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t):raise rt.Deferred('parked identity mismatch')
   if request_id is not None:rec.update(request_id=request_id,request_hash=request_hash(kind,label,disk,floor,cmd,cwd))
   save(i,rec)
+  if rt.INSTALLED:
+   rt.write_lease(INDEX,registration_index({**records,i:rec}))
+   sync_state()
   # Once the record is durable and journal removal succeeds, return the ID.
   # Failure of the final directory sync can only resurrect the hold on reboot;
   # it must not tell a caller to resubmit a committed registration.
@@ -140,6 +155,11 @@ def auto_intake(kind,label,disk,floor,cmd,cwd,s,request_id=None):
  if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; reconcile before retry')
  if request_id is None:return None
  records=read()
+ for native_id,task in s['tasks'].items():
+  words=rt.words(task)
+  if (words[:2]==[str(rt.B/'resource-submit'),'v2-run'] and '--' in words
+      and '--parked' in words[:words.index('--')] and str(native_id) not in records):
+   raise rt.Deferred('missing registration history; reconcile offline')
  existing=request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records)
  if existing is not None:return existing
  if not intake_enabled():raise rt.Deferred('keyed intake disabled or frozen; no new registration')

@@ -89,6 +89,27 @@ class Release(unittest.TestCase):
         state["tasks"]["1"]["status"] = {"Queued": {}}
         self.assertEqual(park.pending_groups(state), set(park.ad.CAP))
 
+    def test_lost_registration_history_fences_installed_intake(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "private"
+            install.manage("install", home)
+            state = home / ".local/state"
+            root = state / "resource-parked"
+            index = state / "resource-registration-index.json"
+            with patch.object(rt, "INSTALLED", True), patch.object(park, "ROOT", root), patch.object(park, "INDEX", index):
+                self.assertEqual(park.read(), {})
+                record = {"id": "1", "phase": "parked", "created": 1, "request_id": "unique"}
+                park.save("1", record)
+                rt.write_lease(index, park.registration_index({"1": record}))
+                self.assertEqual(park.read()["1"], record)
+                (root / "1.json").unlink()
+                with self.assertRaises(rt.Deferred):
+                    park.read()
+                root.rmdir()
+                with self.assertRaises(FileNotFoundError):
+                    park.read()
+                self.assertFalse(root.exists())
+
     def test_deploy_not_parkable(self):
         with self.assertRaises(rt.Deferred):
             park.register_locked("deploy", "deploy", 3072, 15, ["true"], Path("/work"), {}, {})

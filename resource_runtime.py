@@ -4,10 +4,11 @@ import resource_config as rc
 from resource_platform import MacOSPlatform, ProbeError
 
 H=pathlib.Path.home()
+INSTALLED=pathlib.Path(__file__).resolve().parent.parent.name=="admission-versions"
 def runtime_config():
     config=rc.load_config(H)
     generation=pathlib.Path(__file__).resolve().parent
-    if generation.parent.name=='admission-versions':
+    if INSTALLED:
         expected=generation.parent.parent.parent
         if (H!=expected or config.is_default or config.paths.pueue!=H/'private-client'
                 or config.paths.bin_dir!=H/'.local/bin'

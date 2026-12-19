@@ -58,6 +58,11 @@ def manage(action, home, generation=None):
         for directory in (local, packages, local / "state", home / "Library", home / "Library/Logs",
                           home / ".config", home / ".config/pueue-admission"):
             directory.mkdir(mode=0o700)
+        (local / "state/resource-parked").mkdir(mode=0o700)
+        index = local / "state/resource-registration-index.json"
+        with index.open("x") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump({}, stream)
         # No fallback to the user's ordinary client before private endpoint setup.
         cfg = home / ".config/pueue-admission/config.json"
         with cfg.open("x") as stream:

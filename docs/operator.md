@@ -50,6 +50,13 @@ python3 -B "$bin/resource_park.py" status
 "$bin/resource-status" --json
 ```
 
+The optional Codex review profile is unsupported in installed generations.
+Do not add executables to the managed directory. Ordinary keyed review
+remains supported. The installer provisions an empty registration index
+and registry exactly once. Missing or mismatched history blocks intake.
+Preserve both with the entire private namespace. Never restore stale
+snapshots over a newer daemon or reuse IDs after losing state.
+
 Use a new non-secret stable ID per logical operation. Save it before
 calling. A numeric response identifies the accepted native task. Retry
 only an identical keyed call after timeout or lost acknowledgement.
@@ -62,7 +69,7 @@ worker receipts and [supervision evidence](supervision-recovery.md).
 | Path | Behavior |
 | --- | --- |
 | Keyed review, unit, build, heavy, emulator, simulator | Maximum 32 parked. Build uses the conservative heavy group. No keyed profile combination. |
-| Direct unkeyed, profile review and historical wrappers | Compatibility only. No durable acknowledgement. A worker can wait in a slot. Never retry an uncertain direct add. |
+| Direct unkeyed and historical wrappers | Compatibility only. No durable acknowledgement. A worker can wait in a slot. Never retry an uncertain direct add. |
 | Deploy | Explicitly supervised and approved direct submission only. Keyed deploy rejected. Recheck authority and [reference bindings](cloud-run-secret-references.md) for each operation. No scheduled retry. |
 | Manual stash, unmanaged and legacy tasks | Never adopt, enqueue or remove. Pause producers separately for migration. |
 

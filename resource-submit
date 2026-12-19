@@ -311,7 +311,7 @@ def main():
             if not ad.group_ok(submission_state):raise rt.Deferred('v2 group configuration invalid')
             cwd=pathlib.Path.cwd().resolve()
             if cwd==pathlib.Path('/') or cwd==H:raise rt.Deferred('use dedicated repository or evidence directory')
-            if kind in ad.DURABLE:
+            if kind in ('review','unit') or a.request_id is not None:
                 parked_id=resource_park.auto_intake(kind,a.label,disk,floor,cmd,cwd,submission_state,request_id=a.request_id)
             if parked_id is None:
                 run=[str(SELF),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),*rt.config_worker_args(),'--']+cmd
