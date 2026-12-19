@@ -184,6 +184,76 @@ else:
             self.assertEqual(queue.call_args.args[0], [str(native), "enqueue", "9"])
             self.assertEqual(json.loads(record_path.read_text())["phase"], "dispatched")
 
+    def test_config_drift_during_dispatch_intent_restores_unattempted_record(self):
+        original = rc.load_config(self.home)
+        old_config = self.settings.read_bytes()
+        token = "a" * 32
+        task = {"status": {"Stashed": {"enqueue_at": None}}, "path": str(self.work),
+                "group": "unit", "created_at": "fixture", "command": shlex.join([
+                    str(original.paths.bin_dir / "resource-submit"), "v2-run", "--class", "unit",
+                    "--token", token, "--disk-mib", "768", "--min-free-gib", "12",
+                    "--parked", "v2", "--config-digest", original.identity_digest, "--", "/usr/bin/true"])}
+        state = {"groups": {g: {"parallel_tasks": n} for g,n in ad.CAP.items()},
+                 "tasks": {"9": task}}
+        rec = {"id": "9", "version": 2, "phase": "parked", "authorized": True,
+               "fingerprint": dispatch.fingerprint(task), "token": token, "created": 1}
+        records = {"9": rec}
+        calls = []
+        replace_once = True
+        def persist(i, row):
+            nonlocal replace_once
+            records[i] = row
+            if row["phase"] == "dispatching" and replace_once:
+                replace_once = False
+                self.data["policy"]["free_floor_gib"]["unit"] += 1
+                self.write_config()
+        with patch.multiple(rt, H=self.home, B=original.paths.bin_dir, CONFIG=original), \
+                patch.object(ad, "POLICY", original.policy):
+            with self.assertRaisesRegex(rt.Deferred, "configuration changed"):
+                dispatch.dispatch_once(state, records, [], (30,1,(1,1)), persist, calls.append,
+                                       fence=rt.ensure_current_config)
+            self.assertEqual(records["9"], rec)
+            self.assertEqual(calls, [])
+            self.settings.write_bytes(old_config)
+            self.assertEqual(dispatch.dispatch_once(state, records, [], (30,1,(1,1)), persist, calls.append,
+                                                    fence=rt.ensure_current_config), "9")
+            self.assertEqual(calls, ["9"])
+
+    def test_config_drift_during_registration_intent_clears_unattempted_record(self):
+        original = rc.load_config(self.home)
+        old_config = self.settings.read_bytes()
+        intent = self.state / "registration.json"
+        state = {"groups": {g: {"parallel_tasks": n} for g,n in ad.CAP.items()}, "tasks": {}}
+        sync_state = park.sync_state
+        replace_once = True
+        def sync_then_replace():
+            nonlocal replace_once
+            sync_state()
+            if replace_once:
+                replace_once = False
+                self.data["policy"]["free_floor_gib"]["unit"] += 1
+                self.write_config()
+        def stash(argv, **_):
+            state["tasks"]["9"] = {"status": {"Stashed": {"enqueue_at": None}}, "path": str(self.work),
+                                     "created_at": "fixture", "group": "unit",
+                                     "command": shlex.join(argv[argv.index("--")+1:])}
+            return "9"
+        with patch.multiple(rt, H=self.home, S=self.state, CONFIG=original, B=original.paths.bin_dir,
+                            state=lambda: state), \
+                patch.multiple(park, REGISTRATION=intent, ROOT=self.state/"resource-parked",
+                               P=str(self.client), sync_state=sync_then_replace), \
+                patch.object(ad, "POLICY", original.policy), \
+                patch.object(park.subprocess, "check_output", side_effect=stash) as queue:
+            with self.assertRaisesRegex(rt.Deferred, "configuration changed"):
+                park.register_locked("unit","fixture",768,12,["/usr/bin/true"],self.work,state,{})
+            self.assertFalse(intent.exists())
+            queue.assert_not_called()
+            self.settings.write_bytes(old_config)
+            self.assertEqual(park.register_locked("unit","fixture",768,12,["/usr/bin/true"],
+                                                  self.work,state,{}), "9")
+            self.assertFalse(intent.exists())
+            self.assertEqual(queue.call_count, 1)
+
     def test_configuration_drift_within_final_admission_does_not_spawn_or_leave_lease(self):
         original = rc.load_config(self.home)
         slot = "v2-fixture"

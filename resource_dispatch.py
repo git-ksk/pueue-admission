@@ -65,8 +65,21 @@ def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_g
         if refresh_blocked is not None and g in refresh_blocked(fresh):return None
         if sum(x.get('group')==g and any(k in x['status'] for k in ('Queued','Running','Paused')) for x in fresh['tasks'].values())>=fresh['groups'][g]['parallel_tasks']:return None
     if fence is not None:fence()
-    rec={**records[i],'phase':'dispatching'}
+    original={**records[i]}
+    rec={**original,'phase':'dispatching'}
     persist(i,rec) # durable BEFORE the external action
+    if fence is not None:
+        try:fence()
+        except rt.Deferred:
+            # No native enqueue has been attempted; only this branch can undo
+            # the unattempted intent. Any failed rollback re-establishes a hold
+            # when storage permits. An attempted enqueue is never replayed.
+            try:persist(i,original)
+            except OSError:
+                try:persist(i,rec)
+                except OSError:pass
+                raise rt.Deferred('dispatch intent rollback unavailable; reconcile') from None
+            raise
     # If response is lost, dispatching remains and is never selected again.
     enqueue(i)
     persist(i,{**rec,'phase':'dispatched'})

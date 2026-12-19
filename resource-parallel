@@ -36,7 +36,8 @@ def admission(a, cwd):
     c = conflict(a,cwd)
     if c: reasons.append(c)
     if pressure != 1: reasons.append("memory pressure not normal")
-    if load >= min(6,THRESHOLDS.expansion_load_max): reasons.append("1m load exceeds allowed threshold")
+    if load >= min(6,THRESHOLDS.expansion_load_max):
+        reasons.append("1m load >= 6" if THRESHOLDS.expansion_load_max>=6 else "1m load exceeds allowed threshold")
     if disk < THRESHOLDS.extra_unit_reserve_gib + a.disk_mib/1024: reasons.append("disk reserve insufficient")
     if mem < 1024 + a.memory_mib: reasons.append("free RAM reserve insufficient")
     print(f"parallel admission: pressure={pressure} load1={load:.2f} disk={disk:.2f}GiB freeRAM={mem:.0f}MiB; estimated extra RAM={a.memory_mib}MiB disk={a.disk_mib}MiB", flush=True)

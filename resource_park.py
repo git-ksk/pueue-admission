@@ -41,6 +41,29 @@ def register(kind,label,disk,floor,cmd):
  with rt.Gate(wait=30):
   return register_locked(kind,label,disk,floor,cmd,cwd,rt.state(),read())
 
+def write_registration_intent(intent):
+ fd=os.open(REGISTRATION,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+ with os.fdopen(fd,'w') as f:
+  json.dump(intent,f);f.flush();os.fsync(f.fileno())
+  return registration_identity(os.fstat(f.fileno()))
+
+def registration_identity(st):
+ return (st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink)
+
+def rollback_unattempted_registration(intent,owned):
+ # This is under the shared start gate and before any native call, never a
+ # generic lost-reply recovery. Do not remove a replaced/different intent.
+ if registration_identity(REGISTRATION.lstat())!=owned:
+  raise rt.Deferred('registration intent changed; reconcile')
+ REGISTRATION.unlink()
+ try:sync_state()
+ except OSError:
+  # An unsynced unlink could be reversed by a reboot. Restore the conservative
+  # fence now when possible and never touch another file planted at this path.
+  try:write_registration_intent(intent)
+  except OSError:pass
+  raise
+
 def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  # Caller already holds start gate. Never create another stash on ambiguity.
  rt.ensure_current_config()
@@ -55,11 +78,14 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  # Persist intent before the non-idempotent external action. A crash, lost
  # response or failed registry sync leaves the journal to block dispatch.
  intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest(),'request_id':request_id}
- fd=os.open(REGISTRATION,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
- with os.fdopen(fd,'w') as f:json.dump(intent,f);f.flush();os.fsync(f.fileno())
+ owned=write_registration_intent(intent)
  sync_state()
+ try:rt.ensure_current_config()
+ except rt.Deferred:
+  try:rollback_unattempted_registration(intent,owned)
+  except (OSError,rt.Deferred):raise rt.Deferred('registration intent rollback unavailable; reconcile') from None
+  raise
  try:
-  rt.ensure_current_config()
   i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
   if not i.isdigit() or i in records:raise rt.Deferred('ambiguous parked registration')
   t=rt.state()['tasks'][i];rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':dispatch.fingerprint(t),'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
@@ -204,7 +230,6 @@ def tick():
    if all(s['tasks'][i].get('group') in blocked for i in eligible):return None
    active=ad.active_jobs(s,'-1')
    def enqueue(i):
-    rt.ensure_current_config()
     subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
    def refresh():
     fresh=reconciled_snapshot(records)
