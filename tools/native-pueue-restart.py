@@ -40,6 +40,45 @@ def wait_for(check, message):
     raise RuntimeError(message)
 
 
+def config_payload(root):
+    # JSON is valid YAML; paths are explicit, private, and not inherited.
+    return json.dumps({"shared": {
+        "pueue_directory": str(root / "data"),
+        "runtime_directory": str(root / "run"),
+        "unix_socket_path": str(root / "p.sock"),
+        "unix_socket_permissions": 0o700,
+        "pid_path": str(root / "p.pid"),
+        "alias_file": str(root / "aliases.yml"),
+        "use_unix_socket": True,
+    }})
+
+
+def check_private_config(path, payload):
+    entry = path.lstat()
+    require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.getuid()
+            and stat.S_IMODE(entry.st_mode) == 0o600
+            and path.read_text(encoding="utf-8") == payload,
+            "isolated config changed; refusing to issue Pueue commands")
+
+
+def endpoint_owned(socket, pid_file, expected_pid):
+    try:
+        socket_info = socket.lstat()
+        pid_info = pid_file.lstat()
+    except FileNotFoundError:
+        return False
+    require(stat.S_ISSOCK(socket_info.st_mode) and socket_info.st_uid == os.getuid()
+            and stat.S_IMODE(socket_info.st_mode) == 0o700
+            and stat.S_ISREG(pid_info.st_mode) and pid_info.st_uid == os.getuid(),
+            "isolated native socket or PID file has unexpected ownership/type")
+    # PID can still be empty while pueued writes it during startup.
+    pid = pid_file.read_text(encoding="utf-8").strip()
+    if not pid:
+        return False
+    require(pid == str(expected_pid), "isolated endpoint is not owned by this daemon")
+    return True
+
+
 class NativeQueue:
     def __init__(self, root, client, daemon):
         self.root, self.client, self.daemon = root, client, daemon
@@ -57,26 +96,13 @@ class NativeQueue:
             "XDG_CACHE_HOME": str(root / "cache"), "XDG_RUNTIME_DIR": str(root / "run"),
             "TMPDIR": str(root / "tmp"),
         }
-        # JSON is valid YAML; paths are explicit, private, and not inherited.
-        self.payload = json.dumps({"shared": {
-            "pueue_directory": str(root / "data"),
-            "runtime_directory": str(root / "run"),
-            "unix_socket_path": str(self.socket),
-            "unix_socket_permissions": 0o700,
-            "pid_path": str(self.pid_file),
-            "alias_file": str(root / "aliases.yml"),
-            "use_unix_socket": True,
-        }})
+        self.payload = config_payload(root)
         with self.config.open("x", encoding="utf-8") as stream:
             stream.write(self.payload)
         self.config.chmod(0o600)
 
     def check_config(self):
-        entry = self.config.lstat()
-        require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.getuid()
-                and stat.S_IMODE(entry.st_mode) == 0o600
-                and self.config.read_text(encoding="utf-8") == self.payload,
-                "isolated config changed; refusing to issue Pueue commands")
+        check_private_config(self.config, self.payload)
 
     def run(self, argv):
         return subprocess.run(argv, cwd=self.root, env=self.env, text=True,
@@ -93,21 +119,7 @@ class NativeQueue:
     def owns_endpoint(self):
         require(self.child is not None and self.child.poll() is None,
                 "owned native daemon is not running")
-        try:
-            socket_info = self.socket.lstat()
-            pid_info = self.pid_file.lstat()
-        except FileNotFoundError:
-            return False
-        require(stat.S_ISSOCK(socket_info.st_mode) and socket_info.st_uid == os.getuid()
-                and stat.S_IMODE(socket_info.st_mode) == 0o700
-                and stat.S_ISREG(pid_info.st_mode) and pid_info.st_uid == os.getuid(),
-                "isolated native socket or PID file has unexpected ownership/type")
-        # PID can still be empty while pueued writes it during startup.
-        pid = self.pid_file.read_text(encoding="utf-8").strip()
-        if not pid:
-            return False
-        require(pid == str(self.child.pid), "isolated endpoint is not owned by this daemon")
-        return True
+        return endpoint_owned(self.socket, self.pid_file, self.child.pid)
 
     def start(self):
         require(self.child is None, "prior isolated daemon was not reaped")

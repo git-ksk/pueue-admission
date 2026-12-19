@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -90,13 +92,17 @@ def native_match(snapshot, intent):
     return None
 
 
-def controller(root, namespace, rid):
-    """Reconciliation subprocess: no native client, mutation or fallback."""
+def check_fixture_root(root):
     entry = root.lstat()
     require(root.parent == ROOT and root.name.startswith("pueue-native-")
             and stat.S_ISDIR(entry.st_mode) and entry.st_uid == os.getuid()
             and stat.S_IMODE(entry.st_mode) == 0o700 and Path.cwd() == root,
             "not an owned private fixture root")
+
+
+def controller(root, namespace, rid):
+    """Reconciliation subprocess: no native client, mutation or fallback."""
+    check_fixture_root(root)
     ledger = Ledger(root / "ledger", namespace)
     generation, kind, intent = projection(ledger, rid)
     if (generation, kind) != (1, "registration_intent"):
@@ -121,10 +127,10 @@ def reopen_controller(q, namespace, rid, snapshot):
     return json.loads(result.stdout, object_pairs_hook=unique_object)
 
 
-def registration_intent(ledger, q, marker):
+def registration_intent(ledger, root, marker):
     rid, token = uuid4(), uuid4()
     intent = {
-        "token": token, "label": "fixture-m1-" + token, "cwd": str(q.root), "group": "default",
+        "token": token, "label": "fixture-m1-" + token, "cwd": str(root), "group": "default",
         "argv": [str(Path(sys.executable).resolve()), "-B", "-c",
                  "import pathlib,sys; pathlib.Path(sys.argv[1]).open('ab').write(b'run\\n')",
                  str(marker), token],
@@ -163,13 +169,13 @@ def exercise(q):
     ledger = Ledger.initialize(q.root / "ledger", namespace)
     hold = {"outcome": "hold", "reason": "registration_uncertain"}
 
-    missing, missing_intent = registration_intent(ledger, q, q.root / "missing.txt")
+    missing, missing_intent = registration_intent(ledger, q.root, q.root / "missing.txt")
     require(reopen_controller(q, namespace, missing, q.cli("status", "--json")) == hold
             and projection(ledger, missing) == (1, "registration_intent", missing_intent)
             and q.tasks() == {}, "missing native outcome was not held without a mutation")
 
     marker = q.root / "execution-count.txt"
-    rid, intent = registration_intent(ledger, q, marker)
+    rid, intent = registration_intent(ledger, q.root, marker)
     add_with_lost_ack(q, intent)
     before = q.tasks()
     require(len(before) == 1 and not marker.exists()
@@ -228,7 +234,7 @@ def exercise(q):
 
     # Construct two correlated stashes deliberately in this private queue.
     # Neither becomes authoritative; the controller only reads and holds.
-    duplicate, dup_intent = registration_intent(ledger, q, q.root / "duplicates.txt")
+    duplicate, dup_intent = registration_intent(ledger, q.root, q.root / "duplicates.txt")
     for _ in range(2):
         q.add(*dup_intent["argv"], options=("--stashed", "--group", dup_intent["group"],
                                            "--label", dup_intent["label"]))
@@ -241,9 +247,140 @@ def exercise(q):
     q.stop()
 
 
+def registrar(root, namespace, client, daemon_pid):
+    """Owned controller child used only by the process-death fixture."""
+    check_fixture_root(root)
+    require(Path(os.environ["HOME"]) == root / "home", "not a private fixture HOME")
+    client = executable(client)
+    expected_pid = int(daemon_pid)
+    config = root / "queue.yml"
+
+    def cli(*args):
+        BRIDGE["check_private_config"](config, BRIDGE["config_payload"](root))
+        require(BRIDGE["endpoint_owned"](root / "p.sock", root / "p.pid", expected_pid),
+                "registrar lost its isolated endpoint")
+        return subprocess.run(
+            [client, "--config", str(config), "--color", "never", *args],
+            cwd=root, env=os.environ, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=BRIDGE["CLI_TIMEOUT"], check=True).stdout
+
+    ledger = Ledger(root / "ledger", namespace)
+    rid, intent = registration_intent(ledger, root, root / "crash-execution-count.txt")
+    jid = cli("add", "--stashed", "--print-task-id", "--escape", "--group", intent["group"],
+              "--label", intent["label"], "--", *intent["argv"]).strip()
+    require(jid.isascii() and jid.isdecimal(), "registrar did not receive a valid native ID")
+
+    # There is no outstanding native mutation at this boundary: add
+    # returned a valid ID, which stays in this child's memory. The
+    # rendezvous exposes only the logical ID, never the native receipt.
+    ready = root / "registration-ready"
+    staged = root / "registration-ready.tmp"
+    with staged.open("x", encoding="ascii") as stream:
+        stream.write(rid + "\n")
+    staged.rename(ready)
+
+    # This pipe is owned by the harness. If it dies or the rendezvous
+    # times out, do not write a receipt or launch anything.
+    readable, _, _ = select.select([sys.stdin], [], [], 12)
+    if not readable or sys.stdin.buffer.read(1) != b"C":
+        return
+    observed = native_match(json.loads(cli("status", "--json"), object_pairs_hook=unique_object),
+                            intent)
+    require(observed is not None and observed["native_id"] == jid,
+            "registrar's receipt does not match the isolated native stash")
+    require(ledger.transition(rid, uuid4(), 1, "stashed", {**intent, **observed}) == "committed",
+            "registrar did not persist the native receipt")
+
+
+def exercise_controller_death(q):
+    q.verify_versions()
+    q.start()
+    require(q.tasks() == {}, "new isolated queue was not empty")
+    q.cli("parallel", "1")
+    namespace = uuid4()
+    ledger = Ledger.initialize(q.root / "ledger", namespace)
+    marker = q.root / "crash-execution-count.txt"
+    ready = q.root / "registration-ready"
+    log_path = q.root / "registrar.log"
+
+    q.check_config()
+    require(q.owns_endpoint(), "isolated native endpoint is not ready")
+    with log_path.open("xb") as log:
+        child = subprocess.Popen(
+            [sys.executable, "-B", str(HERE), "--registrar", namespace, q.client,
+             str(q.child.pid)], cwd=q.root, env=q.env, stdin=subprocess.PIPE,
+            stdout=log, stderr=subprocess.STDOUT)
+    try:
+        def boundary():
+            if child.poll() is not None:
+                raise RuntimeError("owned registrar exited before the handshake: "
+                                   + log_path.read_text(encoding="utf-8", errors="replace")[-600:])
+            return ready.read_text(encoding="ascii").strip() if ready.exists() else None
+
+        rid = BRIDGE["wait_for"](boundary, "owned registrar did not reach the receipt boundary")
+        require(child.poll() is None, "owned registrar was no longer waiting before receipt")
+        generation, kind, intent = projection(ledger, rid)
+        require((generation, kind) == (1, "registration_intent") and not marker.exists(),
+                "receipt was already written or payload ran before crash")
+        # Only signal the actual Popen child. Do not signal the daemon,
+        # native job, process group, or any PID read from fixture storage.
+        child.kill()
+        require(child.wait(timeout=BRIDGE["CLEANUP_TIMEOUT"]) == -signal.SIGKILL,
+                "owned registrar did not die from the fixture's SIGKILL")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=BRIDGE["CLEANUP_TIMEOUT"])
+        if child.stdin is not None:
+            child.stdin.close()
+
+    require(projection(ledger, rid) == (1, "registration_intent", intent),
+            "killed registrar left an unexpected SQLite receipt")
+    snapshot = q.cli("status", "--json")
+    before = json.loads(snapshot, object_pairs_hook=unique_object)["tasks"]
+    require(len(before) == 1 and not marker.exists(),
+            "process death should leave one unstarted native stash")
+    witness = q.add("/usr/bin/true")
+    q.status(witness, "Done", "Success")
+    require(not marker.exists(), "the unacknowledged stash was dispatched")
+    recovered = reopen_controller(q, namespace, rid, q.cli("status", "--json"))
+    jid = next(iter(before))
+    native = {"native_id": jid, "created_at": before[jid]["created_at"]}
+    require(recovered == {"outcome": "recovered", **native}
+            and projection(ledger, rid) == (2, "stashed", {**intent, **native})
+            and q.status(jid, "Stashed") == before[jid]
+            and set(q.tasks()) == {jid, witness},
+            "restart did not recover the same stash, or added a duplicate")
+
+    # Explicit test dispatch only; the reconciler never enqueues.
+    require(native_match(json.loads(q.cli("status", "--json"), object_pairs_hook=unique_object),
+                         intent) == native, "stash identity changed before fixture dispatch")
+    require(ledger.transition(rid, uuid4(), 2, "dispatch_intent", native) == "committed",
+            "fixture dispatch intent was not durably recorded")
+    q.cli("enqueue", jid)
+    terminal = q.status(jid, "Done", "Success")
+    require(terminal["created_at"] == native["created_at"] and marker.read_bytes() == b"run\n",
+            "same-ID fixture did not execute once after controller death")
+    q.stop()
+    q.start()
+    held = reopen_controller(q, namespace, rid, q.cli("status", "--json"))
+    q.cli("enqueue", jid, want=1)
+    later = q.add("/usr/bin/true")
+    q.status(later, "Done", "Success")
+    require(held == {"outcome": "hold", "reason": "not_registration_intent"}
+            and projection(ledger, rid) == (3, "dispatch_intent", native)
+            and q.status(jid, "Done", "Success") == terminal
+            and set(q.tasks()) == {jid, witness, later} and marker.read_bytes() == b"run\n",
+            "terminal fixture replayed or was re-registered after daemon restart")
+    q.stop()
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--controller":
         print(json.dumps(controller(Path.cwd(), *sys.argv[2:])))
+        return
+    if len(sys.argv) == 5 and sys.argv[1] == "--registrar":
+        registrar(Path.cwd(), *sys.argv[2:])
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pueue", required=True)
@@ -251,15 +388,21 @@ def main():
     args = parser.parse_args()
     require(os.name == "posix", "this test requires Unix domain sockets")
     client, daemon = executable(args.pueue), executable(args.pueued)
-    with tempfile.TemporaryDirectory(prefix="pueue-native-", dir=ROOT) as root:
-        q = NativeQueue(Path(root).resolve(strict=True), client, daemon)
-        try:
-            exercise(q)
-        finally:
-            q.cleanup()
-    print("M1 native PASS: lost acknowledgement recovered exactly one durable stash; "
-          "same-ID explicit dispatch ran once; missing, incomplete, ambiguous and post-dispatch "
-          "evidence held without replay.", flush=True)
+    for scenario, summary in (
+        (exercise, "lost acknowledgement recovered exactly one durable stash; "
+         "same-ID explicit dispatch ran once; missing, incomplete, ambiguous and "
+         "post-dispatch evidence held without replay."),
+        (exercise_controller_death, "owned registrar SIGKILL after completed add and before "
+         "receipt; fresh reconciliation recovered the same ID, and explicit dispatch "
+         "ran once without replay after daemon restart."),
+    ):
+        with tempfile.TemporaryDirectory(prefix="pueue-native-", dir=ROOT) as root:
+            q = NativeQueue(Path(root).resolve(strict=True), client, daemon)
+            try:
+                scenario(q)
+            finally:
+                q.cleanup()
+        print(f"M1 native PASS: {summary}", flush=True)
 
 
 if __name__ == "__main__":

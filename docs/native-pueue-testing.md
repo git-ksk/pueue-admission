@@ -99,14 +99,28 @@ on the positive case. Exactly one payload marker is observed. A graceful
 private daemon restart and a fresh controller do not replay the terminal
 task, even with the ledger left at dispatch intent.
 
-This adds evidence across the ledger/native boundary to the separate
-wire-loss probe in the [M1 contract](m1-contract.md). It simulates a lost
-acknowledgement **at the controller boundary**, not transport loss, a
-mid-commit process kill, or sudden host failure. The subprocess only
-implements fixture reconciliation, with an in-process test orchestrator
-and no alternate submit path; this does not wire M1 into the production
-dispatcher, reuse the active daemon, implement timed polling, or prove
-snapshot/mutation atomicity against other writers. It does not yet cover
-cancellation races, uncertain enqueue with unresolved reservation, launch
-boundaries, process ownership, or lease cleanup. Keep #7 and the rollout
-gates open.
+A second fresh queue tests **actual process death at a known registration
+boundary**. An owned registrar subprocess commits the intent, invokes a real
+native stash registration once, and receives a successful native response
+in memory. An ID-free native-receipt rendezvous exposes only the logical
+request ID. The child then waits before entering its receipt write path.
+The harness sends SIGKILL only to the subprocess it owns and verifies its
+signal exit before allowing reconciliation. The ledger must still contain
+only the registration intent. A new reconciliation process recovers the same
+native ID from the isolated queue without another registration. A witness
+uses the free slot, one explicit enqueue writes exactly one payload marker,
+and a graceful private-daemon restart retains terminal state. A later
+witness and a refused enqueue of the terminal ID check that it does not
+replay. The snapshot is taken after the prior client completed; this test
+does not infer mutation quiescence from a unique snapshot alone.
+
+Together these add ledger/native evidence alongside the wire-loss probe in
+the [M1 contract](m1-contract.md). Neither test wires M1 into the production
+dispatcher, uses the active daemon, implements timed polling, or proves
+snapshot/mutation atomicity against other writers. The first fixture discards
+the acknowledgement at the controller boundary; the second kills a registrar
+after a completed native add but before a receipt transaction. Neither
+covers a still-outstanding transport mutation, a mid-commit process kill,
+sudden host failure, cancellation races, uncertain enqueue with unresolved
+reservation, the production launch boundary, process-ownership
+reconciliation, or lease cleanup. Keep #7 and the rollout gates open.
