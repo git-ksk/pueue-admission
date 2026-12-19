@@ -1,6 +1,7 @@
 """v2 admission: cooperative per-job leases, explicit workload classes."""
 import pathlib, shutil, os, subprocess, re, json, sqlite3, stat, time, math, datetime, hashlib
 import resource_runtime as rt
+import resource_markers as markers
 
 GROUP = {'review':'cloud-review','unit':'unit','build':'heavy','heavy':'heavy',
          'emulator':'heavy','simulator':'heavy','deploy':'heavy'}
@@ -63,7 +64,7 @@ def build_route_ready(s,own_id=None):
     return True
 def submit_group(kind,s):
     if kind!='build':return GROUP[kind]
-    return BUILD_GROUP if build_route_ready(s) and not rt.exists_strict(rt.S/'resource-build-route-frozen') else 'heavy'
+    return BUILD_GROUP if not markers.present(rt.S/'resource-build-route-frozen') and build_route_ready(s) else 'heavy'
 def group_ok(s):
     return all(s.get('groups',{}).get(g,{}).get('parallel_tasks') in (BASE_CAP[g],n) for g,n in CAP.items())
 def own(s,kind,token):
@@ -130,7 +131,7 @@ def evaluate(kind,disk,floor,path,active,sample,profile=None):
         # Symmetric, opt-in, at most one qualified review plus one exclusive
         # workload. Other review/unit/build/deploy paths remain unchanged.
         pair=len(active)==1 and ((kind=='review' and profile==REVIEW_PROFILE and active[0][0] in OVERLAP_CLASSES) or (kind in OVERLAP_CLASSES and active[0][0]=='review' and len(active[0])>3 and active[0][3]==REVIEW_PROFILE))
-        if not pair or not rt.exists_strict(OVERLAP_MARKER):raise RetryAdmission('exclusive or unclassified workload active')
+        if not pair or not markers.present(OVERLAP_MARKER):raise RetryAdmission('exclusive or unclassified workload active')
         if pressure!=1 or projected<20 or min(load)>10 or not stable_swap(require_green=True):raise RetryAdmission('readonly overlap requires green memory, stable swap and 20GiB projected reserve')
     reviews=sum(a[0]=='review' for a in active)
     if kind=='build':

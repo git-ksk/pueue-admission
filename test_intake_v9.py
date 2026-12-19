@@ -26,6 +26,6 @@ class V9(unittest.TestCase):
    with self.assertRaisesRegex(r.Deferred,'do not retry'):p.register_locked('unit','test',64,10,['true'],pathlib.Path('/x'),self.state(),{})
    self.assertTrue(p.REGISTRATION.exists())
  def test_uncertain_registration_stops_tick(self):
-  with patch.object(r,'lock'),patch.object(p,'tick_budget'),patch.object(r,'exists_strict',side_effect=[False,True]),patch.object(r,'state') as state:
+  with patch.object(r,'lock'),patch.object(p,'tick_budget'),patch.object(p.markers,'present',return_value=False),patch.object(r,'exists_strict',return_value=True),patch.object(r,'state') as state:
    with self.assertRaises(r.Deferred):p.tick()
    state.assert_not_called()

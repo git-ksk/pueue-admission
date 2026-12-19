@@ -17,9 +17,9 @@ class Intake(unittest.TestCase):
   with patch.object(p,'pending_groups',return_value=set()):self.assertTrue(self.decide())
  def test_freeze_and_disabled(self):
   for side in ([False],[True,True]):
-   with patch.object(r,'exists_strict',side_effect=side):self.assertFalse(p.intake_enabled())
+   with patch.object(p.markers,'present',side_effect=side):self.assertFalse(p.intake_enabled())
  def test_unknown_storage_not_fallback(self):
-  with patch.object(r,'exists_strict',side_effect=OSError('I/O')):
+  with patch.object(p.markers,'present',side_effect=OSError('I/O')):
    with self.assertRaises(OSError):p.intake_enabled()
  def test_full_registry_never_adds(self):
   records={str(i):{'phase':'parked'} for i in range(p.MAX_PARKED)}

@@ -1,9 +1,34 @@
 """Fail-closed, cooperative orphan recovery. Never signals or replays a process."""
-import datetime, json, os, re, stat, time, subprocess
+import argparse, datetime, json, os, re, stat, time, subprocess
 import resource_runtime as rt
 import resource_admission as ad
 
 NAME = re.compile(r'^resource-v2-([0-9a-f]{32})-lease\.json$')
+MAX_LEASE_BYTES = 1024 * 1024
+NATIVE_TIMESTAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+                              r'(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+
+def _timestamp(value):
+    if type(value) is not str or not NATIVE_TIMESTAMP.fullmatch(value):return False
+    try:datetime.datetime.fromisoformat(value)
+    except ValueError:return False
+    return True
+
+def _terminal(status):
+    # Pueue 4.0.5 TaskStatus/TaskResult. FailedToSpawn and DependencyFailed
+    # do not corroborate an already-started supervisor's lease.
+    if type(status) is not dict or set(status)!={"Done"}:return None
+    done=status["Done"]
+    if type(done) is not dict or set(done)!={"enqueued_at","start","end","result"}:
+        return None
+    if not all(_timestamp(done[k]) for k in ("enqueued_at","start","end")):return None
+    result=done["result"]
+    if type(result) is str and result in {"Success","Killed","Errored"}:return done
+    if type(result) is dict and set(result)=={"Failed"}:
+        code=result["Failed"]
+        if type(code) is int and -(2**31)<=code<2**31 and code!=0:return done
+    return None
+
 def snapshot():
     """Reject incomplete/malformed process listings; never infer absence from a failed sample."""
     rows={}
@@ -17,37 +42,124 @@ def snapshot():
     if os.getpid() not in rows:raise ValueError('own process missing from listing')
     return rows
 
-def check(path, raw, s, rows):
+def _hold(reason, **details):
+    return {'status':'held','reason':reason,**details}
+
+def _assessment(path, raw, s, rows):
     m=NAME.fullmatch(path.name)
-    if not m:return None
+    if not m:return _hold('unrecognized_lease')
     d=json.loads(raw)
-    if d.get('phase') not in ('running','stopping','unresolved'):return None
-    i=d.get('task'); t=s['tasks'].get(str(i)); info=ad.task_info(t) if t else None
-    if not info or info[1]!=m[1] or not d.get('created_at') or rt.identity(t)!=d['created_at']:return None
-    done=t.get('status',{}).get('Done')
-    if not isinstance(done,dict) or not done.get('end') or 'result' not in done:return None
-    # Never recover in the presence of an untracked/legacy running job.
-    if any(rt.active(x) and not ad.task_info(x) for x in s['tasks'].values()):return None
-    if any('Queued' in x['status'] and not ad.task_info(x) for x in s['tasks'].values()):return None
-    supervisor=d.get('supervisor'); pgid=d.get('pgid')
-    if type(supervisor) is not int or type(pgid) is not int or min(supervisor,pgid)<=1:return None
-    if not isinstance(d.get('supervisor_birth'),str) or not d['supervisor_birth'] or not isinstance(d.get('leader_birth'),str) or not d['leader_birth']:return None
-    ids={supervisor,pgid}
+    if d.get('phase') not in ('running','stopping','unresolved'):return _hold('launch_identity_uncertain')
+    i=str(d.get('task'))
+    if re.fullmatch(r'(?:0|[1-9][0-9]{0,19})',i) is None:
+        return _hold('native_identity_unconfirmed')
+    tasks=s['tasks']
+    t=tasks.get(i)
+    if (not t or type(t.get('id')) is not int or str(t['id'])!=i
+            or not _timestamp(d.get('created_at')) or rt.identity(t)!=d['created_at']):
+        return _hold('native_identity_unconfirmed')
+    token=m[1]; matches=[]; unmanaged=False
+    for key,task in tasks.items():
+        info=ad.task_info(task)
+        if info and info[1]==token:matches.append(key)
+        if not info and (rt.active(task) or 'Queued' in task['status']):unmanaged=True
+    if matches!=[i]:return _hold('native_identity_unconfirmed')
+    done=_terminal(t.get('status'))
+    if not done:return _hold('native_task_not_confirmed_terminal')
+    if unmanaged:return _hold('unmanaged_work_present')
+    supervisor=d.get('supervisor');pgid=d.get('pgid')
+    if type(supervisor) is not int or type(pgid) is not int or min(supervisor,pgid)<=1 or supervisor==pgid:
+        return _hold('invalid_process_evidence')
+    if not isinstance(d.get('supervisor_birth'),str) or not d['supervisor_birth'] or not isinstance(d.get('leader_birth'),str) or not d['leader_birth']:
+        return _hold('invalid_process_evidence')
+    births={supervisor:d['supervisor_birth'],pgid:d['leader_birth']}
     for key in ('observed','remaining','known'):
         observed=d.get(key,{})
-        if not isinstance(observed,dict):return None
+        if not isinstance(observed,dict):return _hold('invalid_process_evidence')
         for k,v in observed.items():
-            if not isinstance(k,str) or not k.isdecimal() or int(k)<=1 or not isinstance(v,str) or not v:return None
-            ids.add(int(k))
-    # Check original and observed process-group identities, including a former
-    # descendant that became a group leader and exited before recovery.
+            if not isinstance(k,str) or not k.isascii() or not k.isdecimal() or int(k)<=1 or not isinstance(v,str) or not v:
+                return _hold('invalid_process_evidence')
+            pid=int(k)
+            if pid in births and births[pid]!=v:return _hold('conflicting_process_evidence')
+            births[pid]=v
+    # Recorded or transitively observed group membership is sufficient to
+    # HOLD, never to prove ownership or authorize a signal.
+    ids=set(births)
     groups=set(ids)
     recorded=d.get('known_groups',[])
-    if not isinstance(recorded,list) or any(type(g) is not int or g<=1 for g in recorded):return None
+    if not isinstance(recorded,list) or any(type(g) is not int or g<=1 for g in recorded):
+        return _hold('invalid_process_evidence')
     groups.update(recorded)
-    if any(pid in ids or row[0] in ids or row[1] in groups for pid,row in rows.items()):return None
-    if not rows:return None
-    return {'task':str(i),'token':m[1],'created_at':d['created_at'],'result':done['result'],'end':done['end'],'ids_checked':sorted(ids),'pgid':pgid,'groups_checked':sorted(groups)}
+    if not rows:return _hold('process_snapshot_unavailable')
+    reused=sorted(pid for pid in births if pid in rows and rows[pid][2]!=births[pid])
+    detached=sorted(pid for pid in births if pid not in (supervisor,pgid) and pid in rows
+                    and rows[pid][1]!=pgid and rows[pid][2]==births[pid]
+                    and not rows[pid][3].startswith('Z'))
+    residual=sorted(pid for pid,row in rows.items() if pid in ids or row[0] in ids or row[1] in groups)
+    if residual:
+        return _hold('residual_process_evidence',task=str(i),reused_pids=reused,
+                     observed_detached_pids=detached,residual_pids=residual)
+    evidence={'task':str(i),'token':m[1],'created_at':d['created_at'],'result':done['result'],'end':done['end'],
+              'ids_checked':sorted(ids),'pgid':pgid,'groups_checked':sorted(groups)}
+    return {'status':'candidate','reason':'needs_two_locked_samples','evidence':evidence}
+
+def check(path, raw, s, rows):
+    return _assessment(path, raw, s, rows).get('evidence')
+
+def _read_lease(path):
+    # Sample one owner-only regular file, not an unchecked symlink or FIFO.
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
+            raise ValueError('unsafe lease record')
+        raw=f.read(MAX_LEASE_BYTES+1)
+        if len(raw)>MAX_LEASE_BYTES:raise ValueError('lease record too large')
+        return st,raw
+
+def _recovery_journal(token):
+    # The normal and final launch checks already fence any such filename.
+    return rt.emergency_path('v2-'+token+'-recovery')
+
+def _journal_exists(token):
+    return rt.exists_strict(_recovery_journal(token)) or rt.exists_strict(rt.emergency_path('v2-'+token))
+
+def inspect(token):
+    """One bounded read-only observation; never authorization or proof of absence."""
+    if re.fullmatch(r'[0-9a-f]{32}',token) is None:raise ValueError('invalid lease token')
+    path=rt.lease_path('v2-'+token)
+    try:
+        if _journal_exists(token):return _hold('emergency_or_recovery_journal_present')
+        _,raw=_read_lease(path)
+        result=_assessment(path,raw,rt.state(),snapshot())
+        # A journal appearing after the sample is still a hold.
+        if _journal_exists(token):return _hold('emergency_or_recovery_journal_present')
+        if result['status']=='candidate':
+            return {'status':'observed','reason':result['reason'],'task':result['evidence']['task']}
+        return result
+    except (rt.Deferred,OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+        return _hold('evidence_unavailable')
+
+def _archive_locked(path, token, archive, evidence, checks):
+    """Fence first, then publish durable audit and archive; no fault authorizes a launch."""
+    pending=_recovery_journal(token)
+    fd=os.open(pending,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w') as stream:
+        json.dump({'phase':'archiving','source':path.name,'archive':archive.name,'evidence':evidence.name},stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    rt.sync_directory(rt.S)
+    rt.write_lease(evidence,{'checks':checks,'archive':str(archive),
+                   'checked_at':datetime.datetime.now().astimezone().isoformat(),
+                   'contract':'cooperative foreground; no processes signalled; no replay'})
+    rt.sync_directory(rt.S)
+    os.rename(path,archive)
+    rt.sync_directory(rt.S)
+    # The proven archive and audit are already durable. An interruption or
+    # failure to sync removal can only restore a conservative hold on reboot.
+    pending.unlink()
+    try:rt.sync_directory(rt.S)
+    except OSError:pass
 
 def recover_locked():
     """Caller holds the global gate. Per-job lock acquired nonblocking; no lock inversion wait."""
@@ -56,26 +168,35 @@ def recover_locked():
         path=rt.S/name
         m=NAME.fullmatch(path.name)
         if not m:continue
+        token=m[1]
         try:
-            with rt.lock(rt.S/('resource-v2-'+m[1]+'.lock')):
-                st=path.lstat()
-                if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1:continue
-                raw=path.read_bytes()
+            with rt.lock(rt.S/('resource-v2-'+token+'.lock')):
+                if _journal_exists(token):continue
+                st,raw=_read_lease(path)
                 first=check(path,raw,rt.state(),snapshot())
                 if not first:continue
                 time.sleep(.25)
                 second=check(path,raw,rt.state(),snapshot())
-                if first!=second or path.read_bytes()!=raw or path.lstat().st_ino!=st.st_ino:continue
-                # Archive original first, with unique name; audit evidence precedes rename.
+                current,check_bytes=_read_lease(path)
+                if first!=second or check_bytes!=raw or (current.st_dev,current.st_ino)!=(st.st_dev,st.st_ino) or _journal_exists(token):continue
                 stamp=datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-                archive=rt.S/('resource-v2-lease-recovered-'+first['task']+'-'+m[1]+'-'+stamp+'.json')
+                archive=rt.S/('resource-v2-lease-recovered-'+first['task']+'-'+token+'-'+stamp+'.json')
                 evidence=archive.with_name(archive.stem+'-evidence.json')
                 if rt.exists_strict(archive) or rt.exists_strict(evidence):continue
-                rt.write_lease(evidence,{'checks':[first,second],'archive':str(archive),'checked_at':datetime.datetime.now().astimezone().isoformat(),'contract':'cooperative foreground; no processes signalled; no replay'})
-                os.rename(path,archive)
+                _archive_locked(path,token,archive,evidence,[first,second])
                 recovered.append(first['task'])
                 print('RECOVERED orphan lease task='+first['task'],flush=True)
         except (rt.Deferred,OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
-            # Unknown/unreadable records stay fenced. The ordinary admission still rejects them.
+            # The lease or durable recovery journal remains. No retry, cleanup,
+            # signal, mutation of unrelated tasks, or replay permission follows.
             continue
     return recovered
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--inspect',required=True,metavar='TOKEN',help='read-only observation of one v2 orphan')
+    args=parser.parse_args()
+    try:print(json.dumps(inspect(args.inspect),sort_keys=True))
+    except ValueError:parser.error('expected a 32-character lowercase hex token')
+
+if __name__=='__main__':main()

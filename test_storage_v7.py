@@ -11,13 +11,13 @@ class StrictStorage(unittest.TestCase):
      with self.assertRaises(OSError):r.exists_strict(path)
  def test_freeze_first_and_second_lookup_fail_closed(self):
   for error in self.errors():
-   for side in ([error],[False,False,error]):
-    with patch.object(r,'lock'),patch.object(r,'Gate'),patch.object(p,'tick_budget'),patch.object(p,'journal_exists',return_value=False),patch.object(p,'read',return_value={'1':{'phase':'parked'}}),patch.object(r,'exists_strict',side_effect=side),patch.object(p.dispatch,'dispatch_once') as dispatch,patch.object(p.subprocess,'run') as enqueue:
+   for side in ([error],[False,error]):
+    with patch.object(r,'lock'),patch.object(r,'Gate'),patch.object(p,'tick_budget'),patch.object(p,'journal_exists',return_value=False),patch.object(p,'read',return_value={'1':{'phase':'parked'}}),patch.object(r,'exists_strict',return_value=False),patch.object(p.markers,'present',side_effect=side),patch.object(p.dispatch,'dispatch_once') as dispatch,patch.object(p.subprocess,'run') as enqueue:
      with self.assertRaises(OSError):p.tick()
      dispatch.assert_not_called();enqueue.assert_not_called()
  def test_build_freeze_lookup_errors(self):
   for error in self.errors():
-   with patch.object(a,'build_route_ready',return_value=True),patch.object(r,'exists_strict',side_effect=error):
+   with patch.object(a,'build_route_ready',return_value=True),patch.object(a.markers,'present',side_effect=error):
     with self.assertRaises(OSError):a.submit_group('build',{})
  def test_receipts_not_overwritten_on_lookup_failure(self):
   for phase in ('terminal','launch-boundary'):

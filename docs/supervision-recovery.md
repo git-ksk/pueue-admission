@@ -1,0 +1,91 @@
+# Supervisor failure and orphan evidence
+
+The runtime is cooperative. It does not isolate every possible descendant at
+the OS level and never promises exactly-once side effects. A terminal Pueue
+state, exit 75, an absent PID, or an absent receipt alone never permits replay.
+This guide covers the repository code, not permission to modify or roll out an
+installed daemon.
+
+## Read-only inspection
+
+In the configured environment you own, identify the exact managed request
+from the admission/lease record. To observe an orphan without changing its
+queue, processes or state files:
+
+    python3 -B resource_recovery.py --inspect <lease-token>
+
+The token is the 32-character lowercase hex suffix of a v2 lease. The report
+contains reason codes and observed process IDs, not argv, credentials or a
+command to run. It is a single non-atomic observation with bounded file, process and queue reads. In particular
+`needs_two_locked_samples` does not authorize a launch or recovery; state may
+change between observations.
+
+- `residual_process_evidence`: use the affected workload's regular shutdown
+  or wait for it to exit. An observed detached PID with matching birth still
+  does not authorize a signal to a numeric PID or PGID, even within the
+  original group. The current process sampling and POSIX signal APIs cannot
+  atomically tie observed birth to delivery. Only the supervisor's own
+  direct Popen child is automatically signalled; all other observed survivors
+  stay fenced. The owner's workload-specific control channel, if available,
+  can stop its own helper. Never signal a process solely from this report.
+- `native_identity_unconfirmed`, `native_task_not_confirmed_terminal`,
+  `launch_identity_uncertain`, or `evidence_unavailable`: keep the fence.
+  Match the native task ID, exact creation time, launch receipt and lease to
+  authoritative records. Status must be one known terminal variant for that
+  already-launched task, with valid native timestamps and exactly one native
+  row carrying its launch token. A stalled or missing sample is not proof of
+  absence.
+  Do not re-enqueue a terminal attempt or change an unrelated or manual task.
+- `emergency_or_recovery_journal_present`: keep the journal, source lease
+  if present, original-byte archive if present, and audit together. The
+  source name can already be absent after rename. Check whether the archive
+  and both agreeing native/process observations exist and match the same
+  attempt. Do not remove the fence to make a warning disappear. If exact
+  identity, persistence, or ownership cannot be established, keep the hold
+  and escalate for maintenance before enabling new starts.
+
+After a normal helper shutdown, the existing audit/start recovery path can
+archive only the exact terminal lease after matching it twice under the
+global gate and nonblocking slot lock. Each sample has its own bounded reads;
+the recovery pass can inspect multiple leases. Recovery itself does not signal or
+enqueue. A failure after the recovery journal is created leaves the journal
+for manual reconciliation; it is never implicitly cleared by another scan.
+If archive and audit have been made durable and final journal removal has
+uncertain persistence, a later reboot may restore the hold conservatively.
+
+## Locking and failure boundaries
+
+The supervisor acquires health under the slot/start context, durably records
+the starting lease before launch serialization and `Popen`, then releases
+the start gate for the workload lifetime. Shutdown/failure releases health
+before a potentially failing persistence path; its bounded direct-child
+cleanup does not need the start gate. Emergency fences remain distinct from
+lease cleanup. No new cancellation polling takes the start gate, and this is
+not a live-wiring or acceptance claim for the experimental M1 scheduler.
+
+Recovery records an owner-only recovery journal and fsyncs its directory
+before moving the original lease. The audit and then the archive must be
+durable before normal removal of that journal. Both the usual admission
+check and final launch check honor its emergency filename even if the
+original lease path is no longer present. Recovery does not create a new
+journal when a matching emergency/recovery journal already exists.
+
+## Isolated evidence
+
+The regression suite kills its own supervisor subprocess after a real child
+spawn but before the running lease is written. Health releases and the durable
+starting fence blocks another launch even after cooperative payload exit.
+The suite also covers normal gate contention, PID/birth reuse, mixed process
+evidence, a launch barrier fsync failure, and real owned direct-child cleanup
+when process observation and emergency writes both fail. The
+private Pueue scenario demonstrates a detached fixture stays live and its
+terminal lease stays fenced until it exits through its own cooperative
+shutdown. No signal is sent to that detached PID. A later matching recovery
+archives only the original job; other manual stashes are unchanged.
+
+Tests inject failed audit, rename and file/directory persistence around
+archive publication. Those tests emulate I/O failures; they neither prove
+survival of a host power-off nor certify dishonest storage or a daemon
+restart after incomplete storage writes. No automatic force-cleanup of
+unobserved or detached processes, no live default daemon interruption, and
+no production migration are part of this verification.

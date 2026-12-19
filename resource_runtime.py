@@ -96,6 +96,11 @@ def write_lease(path,obj):
     fd=os.open(tmp,os.O_CREAT|os.O_TRUNC|os.O_WRONLY|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,'w') as f:json.dump(obj,f);f.flush();os.fsync(f.fileno())
     os.replace(tmp,path)
+def sync_directory(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
 def transition_lease(path,obj,held_gate=None,wait=30):
     """Serialize non-running lease transitions with admission and child launch."""
     if held_gate is not None and held_gate.fd is not None:
@@ -132,19 +137,9 @@ def tracked(rows,pgid,known,known_groups=()):
         found|=more
     return {p:rows[p][2] for p in found if not rows[p][3].startswith('Z')}
 
-def signal_owned(pgid,known,sig):
-    # Verify process birth identity again, and signal only observed members of our own group.
-    # Do not signal detached sessions or processes of other jobs.
-    rows=proc_table()
-    for pid,birth in known.items():
-        row=rows.get(pid)
-        if row and row[1]==pgid and row[2]==birth and not row[3].startswith('Z'):
-            try:os.kill(pid,sig)
-            except ProcessLookupError:pass
-
 def owned_snapshot(rows,pgid,known,known_groups,leader_birth=None):
-    # Signal authority derives only from verified identities and their descendants.
-    # Numeric group matches alone are residual evidence, not ownership.
+    # Verified identities and ancestry inform the lease and recovery checks.
+    # A process snapshot is never authorization to signal a numeric PID/PGID.
     roots={pid for pid,birth in known.items() if pid in rows and rows[pid][2]==birth}
     if leader_birth and pgid in rows and rows[pgid][2]==leader_birth:roots.add(pgid)
     while True:
@@ -157,12 +152,12 @@ def owned_snapshot(rows,pgid,known,known_groups,leader_birth=None):
     return tracked(rows,pgid,known,known_groups)
 
 def cleanup_owned(child,known,known_groups,leader_birth=None):
-    """Bounded owned-child cleanup; unknown groups remain fenced, not signalled."""
+    """Bounded cleanup of the unreaped direct child; all other survivors fence."""
     for sig,seconds in ((signal.SIGTERM,3),(signal.SIGKILL,3)):
-        try:
-            rows=proc_table();live=owned_snapshot(rows,child.pid,known,known_groups,leader_birth)
-            signal_owned(child.pid,{pid:birth for pid,birth in live.items() if known.get(pid)==birth},sig)
+        try:owned_snapshot(proc_table(),child.pid,known,known_groups,leader_birth)
         except (OSError,ValueError,subprocess.SubprocessError,Deferred):pass
+        # No numeric PID/PGID from a process snapshot carries atomic signal
+        # authority. Only this supervisor reaps its actual Popen child.
         if child.poll() is None:
             try:child.send_signal(sig)
             except OSError:pass
@@ -247,9 +242,7 @@ def emergency_fence(slot,base):
     # Independent of the global gate. Keep on uncertainty for manual reconciliation.
     with launch_serial():
         write_lease(emergency_path(slot),base)
-    fd=os.open(S,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-    try:os.fsync(fd)
-    finally:os.close(fd)
+    sync_directory(S)
 
 def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False):
     """Foreground-only workload contract. A durable lease fences abnormal exits."""
@@ -275,6 +268,9 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
     try:
         health_fd=health_open(slot)
         write_lease(path,base)
+        # A file fsync does not make its new directory entry durable. Do not
+        # authorize Popen while a power loss could lose the only launch fence.
+        sync_directory(path.parent)
         if interrupted[0]:path.unlink();return refuse('interrupted before start')
         with launch_serial():
             final_admission(path,admitted_leases)

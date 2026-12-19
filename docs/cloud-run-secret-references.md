@@ -62,8 +62,14 @@ References are **metadata** visible to gcloud, the provider, and potentially
 to local process observers; do not put credentials in reference names.
 This does not scrub prior queue, SDK, or shell history, modify provider
 audit logs, prevent other tools from logging arguments, or turn Pueue into
-a security sandbox. Deployment and real-daemon rollout are separate from the
-offline regression suite.
+a security sandbox. Deployment and real-daemon rollout are separate from repository tests.
+
+CI also exercises the real submit, worker and audit entry points with an
+isolated Pueue 4.0.5 daemon and a fake local SDK. It checks the serialized
+native state before and after execution, native task log files, and the
+audit record. Fixture-only references and child output stay out of those
+files; exact native exit results are preserved. No Cloud Run service, live
+SDK, credentials, or default daemon is used.
 
 Google Cloud references: [Configure Cloud Run service secrets](https://docs.cloud.google.com/run/docs/configuring/services/secrets),
 [Cloud SDK properties](https://docs.cloud.google.com/sdk/docs/properties), and

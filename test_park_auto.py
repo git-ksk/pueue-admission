@@ -6,7 +6,7 @@ class Auto(unittest.TestCase):
   with patch.object(p,'read',return_value={}),patch.object(r,'lock'),patch.object(p,'tick_budget'),patch.object(p,'journal_exists',return_value=False),patch.object(p,'reconciled_snapshot',side_effect=lambda records: (lambda state:(p.reconcile(state,records),state)[1])(r.state())),patch.object(r,'Gate') as g,patch.object(r,'state') as s,patch.object(r,'exists_strict',return_value=False):
    self.assertIsNone(p.tick());s.assert_not_called()
  def test_frozen_no_snapshot(self):
-  with patch.object(r,'lock'),patch.object(p,'tick_budget'),patch.object(p,'journal_exists',return_value=False),patch.object(p,'reconciled_snapshot',side_effect=lambda records: (lambda state:(p.reconcile(state,records),state)[1])(r.state())),patch.object(r,'Gate'),patch.object(r,'exists_strict',return_value=True),patch.object(r,'state') as s:
+  with patch.object(r,'lock'),patch.object(p,'tick_budget'),patch.object(p,'journal_exists',return_value=False),patch.object(p,'reconciled_snapshot',side_effect=lambda records: (lambda state:(p.reconcile(state,records),state)[1])(r.state())),patch.object(r,'Gate'),patch.object(p.markers,'present',return_value=True),patch.object(r,'state') as s:
    self.assertIsNone(p.tick());s.assert_not_called()
  def test_started_token_held(self):
   tok='a'*32;rec={'phase':'parked','token':tok};s={'tasks':{'1':{'status':{'Stashed':{'enqueue_at':None}}}}}
