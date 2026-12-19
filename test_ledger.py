@@ -217,3 +217,62 @@ os._exit(92)
             with self.assertRaises(CommitUncertain):
                 self.ledger.transition(self.rid,op,0,'intent',{})
         self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}),'committed')
+
+    def test_sqlite_full(self):
+        import sqlite3
+        from unittest.mock import patch
+        from contextlib import contextmanager
+        original = self.ledger.connection
+        @contextmanager
+        def limited(*args, **kwargs):
+            with original(*args, **kwargs) as conn:
+                pages = conn.execute('PRAGMA page_count').fetchone()[0]
+                conn.execute('PRAGMA max_page_count='+str(pages))
+                yield conn
+        op = uid()
+        payload = {'data':'x'*1048576}
+        with patch.object(self.ledger,'connection',limited):
+            with self.assertRaises(Held) as caught:
+                self.ledger.transition(self.rid,op,0,'intent',payload)
+        self.assertEqual(caught.exception.__cause__.sqlite_errorcode & 255,sqlite3.SQLITE_FULL)
+        self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',payload),'absent')
+
+    def test_injected_io_commit_failure(self):
+        import sqlite3
+        from unittest.mock import patch
+        from resource_ledger import CommitUncertain
+        class FailedCommit:
+            def execute(self, sql):
+                raise sqlite3.OperationalError('injected disk I/O error')
+        op = uid()
+        original = self.ledger.commit
+        with patch.object(self.ledger,'commit',lambda conn: original(FailedCommit())):
+            with self.assertRaises(CommitUncertain):
+                self.ledger.transition(self.rid,op,0,'intent',{})
+        self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}),'absent')
+
+    def test_restore_fenced(self):
+        import shutil
+        backup = Path(self.tmp.name)/'backup.sqlite'
+        shutil.copyfile(self.ledger.db,backup)
+        self.ledger.transition(self.rid,uid(),0,'intent',{})
+        self.ledger.fence_offline()
+        shutil.copyfile(backup,self.ledger.db)
+        with self.assertRaises(Held):
+            self.ledger.status(self.rid)
+
+    def test_all_evidence_missing(self):
+        self.ledger.db.unlink()
+        self.ledger.manifest.unlink()
+        with self.assertRaises(Held):
+            self.ledger.status(self.rid)
+        with self.assertRaises(Held):
+            self.ledger.accept(self.rid,self.fp,uid())
+
+    def test_busy_writer(self):
+        from resource_ledger import Busy
+        with self.ledger.connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            with self.assertRaises(Busy):
+                self.ledger.transition(self.rid,uid(),0,'intent',{})
+        self.assertEqual(self.ledger.status(self.rid),(self.fp,))
