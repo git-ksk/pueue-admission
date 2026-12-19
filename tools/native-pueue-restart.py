@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded native Pueue 4.0.5 restart acceptance; never use the default daemon."""
+"""Bounded native Pueue 4.0.5 checks; never use the default daemon."""
 import argparse
 import json
 import os
@@ -136,8 +136,8 @@ class NativeQueue:
     def tasks(self):
         return json.loads(self.cli("status", "--json"))["tasks"]
 
-    def add(self, *argv):
-        task_id = self.cli("add", "--print-task-id", "--escape", "--", *argv).strip()
+    def add(self, *argv, options=()):
+        task_id = self.cli("add", "--print-task-id", "--escape", *options, "--", *argv).strip()
         require(task_id.isascii() and task_id.isdecimal(), "invalid native task ID")
         return task_id
 
@@ -226,21 +226,94 @@ def acceptance(q):
     q.stop()
 
 
+
+def record(q, marker, entry, *, options=()):
+    return q.add(str(Path(sys.executable).resolve()), "-B", "-c",
+                 "import pathlib,sys; "
+                 "pathlib.Path(sys.argv[1]).open('ab').write(sys.argv[2].encode()+bytes([10]))",
+                 str(marker), entry, options=options)
+
+
+def dependency_and_priority(q):
+    q.verify_versions()
+    q.start()
+    require(q.tasks() == {}, "new isolated queue was not empty")
+    q.cli("parallel", "1")
+
+    order = q.root / "dependency-order.txt"
+    prerequisite = record(q, order, "prerequisite", options=("--stashed",))
+    stash = q.status(prerequisite, "Stashed")
+    dependent = record(q, order, "dependent", options=("--after", prerequisite))
+    q.status(dependent, "Queued")
+    # A witness proves the group is runnable even while this pair waits.
+    witness = q.add("/usr/bin/true")
+    q.status(witness, "Done", "Success")
+    require(q.status(prerequisite, "Stashed") == stash and not order.exists(),
+            "stashed prerequisite or its dependent ran without explicit enqueue")
+    q.status(dependent, "Queued")
+    q.cli("enqueue", prerequisite)
+    finished = q.status(prerequisite, "Done", "Success")
+    q.status(dependent, "Done", "Success")
+    require(finished["created_at"] == stash["created_at"]
+            and order.read_bytes() == b"prerequisite\ndependent\n",
+            "explicit enqueue did not yield one ordered launch each")
+
+    failing = q.add("/usr/bin/false", options=("--stashed",))
+    q.status(failing, "Stashed")
+    forbidden = q.root / "failed-dependent.txt"
+    skipped = record(q, forbidden, "must not start", options=("--after", failing))
+    q.status(skipped, "Queued")
+    q.cli("enqueue", failing)
+    failed = q.status(failing, "Done")["status"]["Done"]["result"]
+    require(failed == {"Failed": 1}, f"unexpected prerequisite result: {failed!r}")
+    skipped_result = q.status(skipped, "Done")["status"]["Done"]["result"]
+    require(skipped_result == "DependencyFailed" and not forbidden.exists(),
+            f"failed dependency did not prevent launch: {skipped_result!r}")
+
+    # Pause first so both runnable tasks compete for the same free slot.
+    # The manually stashed job has the highest priority but is not runnable.
+    q.cli("pause", "--wait")
+    priority = q.root / "priority-order.txt"
+    manual_marker = q.root / "manual-stash.txt"
+    manual = record(q, manual_marker, "manually stashed",
+                    options=("--stashed", "--priority", "100"))
+    manual_stash = q.status(manual, "Stashed")
+    lower = record(q, priority, "lower", options=("--priority", "10"))
+    higher = record(q, priority, "higher", options=("--priority", "90"))
+    q.status(lower, "Queued")
+    q.status(higher, "Queued")
+    require(not priority.exists() and not manual_marker.exists(),
+            "a fixture ran while its group was paused")
+    q.cli("start")  # Group resume, not force-start by task ID.
+    q.status(higher, "Done", "Success")
+    q.status(lower, "Done", "Success")
+    require(priority.read_bytes() == b"higher\nlower\n", "native priority order changed")
+    require(q.status(manual, "Stashed") == manual_stash and not manual_marker.exists(),
+            "resuming a group launched or rewrote a manual stash")
+    q.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pueue", required=True)
     parser.add_argument("--pueued", required=True)
     args = parser.parse_args()
     require(os.name == "posix", "this test requires Unix domain sockets")
-    with tempfile.TemporaryDirectory(prefix="pueue-native-", dir="/tmp") as root:
-        # Keep the absolute socket name short on macOS (sockaddr_un).
-        q = NativeQueue(Path(root).resolve(strict=True), executable(args.pueue), executable(args.pueued))
-        try:
-            acceptance(q)
-        finally:
-            q.cleanup()
-    print("Pueue 4.0.5 native PASS: stash frees slot; running stash rejected; owned blocker killed; "
-          "restart preserves stashed ID and terminal status; one observed launch, no replay.")
+    client, daemon = executable(args.pueue), executable(args.pueued)
+    for scenario, summary in (
+        (acceptance, "stash frees slot; running stash rejected; owned blocker killed; "
+         "restart preserves stashed ID and terminal status; one observed launch, no replay."),
+        (dependency_and_priority, "stashed prerequisite blocks its dependent until release; "
+         "failed dependency stays unexecuted; runnable priority wins without waking a manual stash."),
+    ):
+        with tempfile.TemporaryDirectory(prefix="pueue-native-", dir="/tmp") as root:
+            # Keep the absolute socket name short on macOS (sockaddr_un).
+            q = NativeQueue(Path(root).resolve(strict=True), client, daemon)
+            try:
+                scenario(q)
+            finally:
+                q.cleanup()
+        print(f"Pueue {VERSION} native PASS: {summary}", flush=True)
 
 
 if __name__ == "__main__":
