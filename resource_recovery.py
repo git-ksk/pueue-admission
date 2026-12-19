@@ -2,6 +2,9 @@
 import argparse, datetime, json, os, re, stat, time, subprocess
 import resource_runtime as rt
 import resource_admission as ad
+from resource_platform import MacOSPlatform
+
+HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
 
 NAME = re.compile(r'^resource-v2-([0-9a-f]{32})-lease\.json$')
 MAX_LEASE_BYTES = 1024 * 1024
@@ -31,16 +34,7 @@ def _terminal(status):
 
 def snapshot():
     """Reject incomplete/malformed process listings; never infer absence from a failed sample."""
-    rows={}
-    for line in subprocess.check_output(['/bin/ps','-axo','pid=,ppid=,pgid=,state=,lstart='],text=True,timeout=5).splitlines():
-        parts=line.strip().split(maxsplit=4)
-        if len(parts)!=5 or not all(x.isdecimal() for x in parts[:3]) or not parts[3] or not parts[4]:
-            raise ValueError('incomplete process listing')
-        pid,ppid,pgid=map(int,parts[:3])
-        if pid in rows:raise ValueError('duplicate process identity')
-        rows[pid]=(ppid,pgid,parts[4],parts[3])
-    if os.getpid() not in rows:raise ValueError('own process missing from listing')
-    return rows
+    return HOST.process_rows()
 
 def _hold(reason, **details):
     return {'status':'held','reason':reason,**details}

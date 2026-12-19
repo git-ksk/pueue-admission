@@ -1,4 +1,4 @@
-import errno,pathlib,tempfile,unittest,os,contextlib,json
+import errno,pathlib,tempfile,unittest,os,contextlib,json,shlex
 from unittest.mock import patch
 import resource_runtime as r,resource_waiting as w,resource_admission as a,resource_park as p
 class StrictStorage(unittest.TestCase):
@@ -34,11 +34,19 @@ class StrictStorage(unittest.TestCase):
       write.assert_not_called();popen.assert_not_called()
      self.assertEqual(path.read_bytes(),original)
  def test_reconcile_prior_execution_error(self):
+  token='a'*32
   for error in self.errors():
-   rec={'phase':'parked','token':'a'*32};s={'tasks':{'1':{'status':{'Stashed':{}}}}}
-   with patch.object(p.dispatch,'eligible_record',return_value=True),patch.object(r,'exists_strict',side_effect=error),patch.object(p,'save') as save:
-    with self.assertRaises(OSError):p.reconcile(s,{'1':rec})
-    save.assert_not_called()
+   for config_args,wanted in (([],'eligible'),(['--config-digest','b'*64],'stale')):
+    argv=[str(r.B/'resource-submit'),'v2-run','--class','unit','--token',token,
+          '--disk-mib','64','--min-free-gib','10','--parked','v2',*config_args,'--','true']
+    task={'status':{'Stashed':{}},'command':shlex.join(argv),'group':'unit',
+          'created_at':'original','path':'/fixture'}
+    rec={'phase':'parked','version':2,'token':token,'authorized':True,
+         'fingerprint':p.dispatch.fingerprint(task)}
+    self.assertEqual(p.dispatch.record_state(rec,task),wanted)
+    with patch.object(r,'exists_strict',side_effect=error),patch.object(p,'save') as save:
+     with self.assertRaises(OSError):p.reconcile({'tasks':{'1':task}},{'1':rec})
+     save.assert_not_called()
  def test_legacy_lease_lookup_errors(self):
   for error in self.errors():
    with patch.object(r,'exists_strict',side_effect=error):

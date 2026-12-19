@@ -1,10 +1,45 @@
 """Local cooperative admission and supervised job lifetime. No project dependency."""
-import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat
-H=pathlib.Path.home(); B=H/'.local/bin'; S=H/'.local/state'; P='/opt/homebrew/bin/pueue'
+import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat,sys
+import resource_config as rc
+from resource_platform import MacOSPlatform, ProbeError
+
+H=pathlib.Path.home()
+try:
+    CONFIG=rc.load_config(H)
+except rc.ConfigError:
+    print('BLOCK: resource configuration invalid or unavailable',file=sys.stderr)
+    raise SystemExit(75) from None
+B=CONFIG.paths.bin_dir; S=CONFIG.paths.state_dir; P=str(CONFIG.paths.pueue)
+HOST = MacOSPlatform(disk_path=CONFIG.paths.disk_volume)
 START=S/'resource-start.lock'; HEAVY=S/'resource-heavy-slot.lock'; EXTRA=S/'resource-extra-slot.lock'
 GROUPS=('heavy','default','opportunistic')
 class Deferred(Exception):pass
 class LockBusy(Deferred):pass
+
+def ensure_current_config():
+    # A process uses one validated generation. Never reload its policy/paths
+    # in place: old pending work must be drained with the original settings.
+    try:current=rc.load_config(H)
+    except rc.ConfigError:raise Deferred('resource configuration invalid or unavailable') from None
+    if current.identity_digest!=CONFIG.identity_digest:
+        raise Deferred('resource configuration changed; reconcile before retry')
+
+def config_digest():
+    return None if CONFIG.is_default else CONFIG.identity_digest
+
+def config_worker_args():
+    value=config_digest()
+    return ['--config-digest',value] if value is not None else []
+
+def config_options_current(opts):
+    # The wire form is exactly one option pair (or no flag for no config).
+    if any(x.startswith('--config-digest=') for x in opts):return False
+    count=opts.count('--config-digest')
+    if count==0:return config_digest() is None
+    if count!=1:return False
+    i=opts.index('--config-digest')
+    return i+1<len(opts) and opts[i+1]==config_digest()
+
 @contextlib.contextmanager
 def lock(path):
     fd=os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
@@ -28,8 +63,11 @@ def route(t):
         if w[1]=='v2-run':
             import resource_admission as admission
             return 'v2' if admission.task_info(t) else 'unknown'
-        return {'heavy-run':'heavy','review-run':'default'}.get(w[1],'unknown') if {'heavy-run':'heavy','review-run':'default'}.get(w[1])==g else 'unknown'
-    if exe==str(B/'resource-parallel') and g=='opportunistic':return 'opportunistic'
+        opts=w[2:w.index('--')] if '--' in w else w[2:]
+        return g if {'heavy-run':'heavy','review-run':'default'}.get(w[1])==g and config_options_current(opts) else 'unknown'
+    if exe==str(B/'resource-parallel') and g=='opportunistic':
+        opts=w[1:w.index('--')] if '--' in w else w[1:]
+        if config_options_current(opts):return 'opportunistic'
     if exe==str(B/'disk-maintenance') and w[1:2]==['clean'] and g=='heavy':return 'maintenance'
     return 'unknown'
 def own(s,group,token=None,maintenance=False):
@@ -118,15 +156,8 @@ def check_lease(slot, legacy_only=False):
     if slot in ('heavy','extra') and not legacy_only and lease_names(v2_only=True):
         raise Deferred('v2 process lease active or unresolved; inspect before legacy work')
 def proc_table():
-    rows={}
-    for line in subprocess.check_output(['/bin/ps','-axo','pid=,ppid=,pgid=,state=,lstart='],text=True,timeout=5).splitlines():
-        p=line.strip().split(maxsplit=4)
-        if len(p)!=5 or not all(x.isdecimal() for x in p[:3]) or not p[3] or not p[4]:raise Deferred('incomplete process snapshot')
-        pid=int(p[0])
-        if pid in rows:raise Deferred('duplicate process identity')
-        rows[pid]=(int(p[1]),int(p[2]),p[4],p[3])
-    if os.getpid() not in rows:raise Deferred('own process missing from snapshot')
-    return rows
+    try:return HOST.process_rows()
+    except ProbeError as e:raise Deferred(str(e)) from e
 
 def tracked(rows,pgid,known,known_groups=()):
     # Observe zombies for ancestry only; they are not executable residual work.
@@ -273,6 +304,7 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         sync_directory(path.parent)
         if interrupted[0]:path.unlink();return refuse('interrupted before start')
         with launch_serial():
+            ensure_current_config()
             final_admission(path,admitted_leases)
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
             child_options={'stdin':subprocess.DEVNULL} if review_profile is not None else {}
@@ -281,6 +313,8 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                 # moment of spawn, not by redacting persisted output later.
                 child_options.update(stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             if exec_env is not None:child_options['env']=exec_env
+            ensure_current_config()
+            if interrupted[0]:path.unlink();return refuse('interrupted before start')
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
         live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'));saved.update(live)

@@ -1,7 +1,11 @@
 #!/opt/homebrew/bin/python3
 """Read-only observation of the managed queue; never controls admission or jobs."""
-import argparse, datetime as dt, fcntl, hashlib, json, math, os, pathlib, re, shlex, shutil, sqlite3, stat, subprocess, time
-H=pathlib.Path.home(); S=H/'.local/state'; ROOT=S/'resource-telemetry'; P='/opt/homebrew/bin/pueue'
+import argparse, datetime as dt, fcntl, hashlib, json, math, os, pathlib, re, shlex, sqlite3, stat, subprocess, time
+import resource_runtime as rt
+from resource_platform import MacOSPlatform, parse_process_rows, parse_swap_mib
+
+HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
+H=rt.H; S=rt.S; ROOT=S/'resource-telemetry'; P=rt.P
 CLASSES={'review','unit','build','heavy','emulator','simulator','deploy'}
 TOKEN=re.compile(r'^[0-9a-f]{32}$')
 def output(*args):return subprocess.check_output(args,text=True,timeout=5)
@@ -10,24 +14,13 @@ def timestamp(x):
     try:return dt.datetime.fromisoformat(x).timestamp()
     except (TypeError,ValueError):return None
 def elapsed(a,b):return max(0,b-a) if a is not None and b is not None else None
-def swap_mib(s):
-    m=re.search(r'\bused\s*=\s*([0-9.]+)\s*([KMGTP])',s)
-    if not m:raise ValueError('unknown swap format')
-    return float(m[1])*1024**('KMGTP'.index(m[2])-1)
-def process_rows(s):
-    rows={}
-    for line in s.splitlines():
-        p=line.strip().split(maxsplit=6)
-        if len(p)!=7:raise ValueError('incomplete process snapshot')
-        pid,ppid,pgid,rss=map(int,p[:4]); cpu=float(p[4])
-        if pid in rows or not math.isfinite(cpu) or min(pid,ppid,pgid,rss,cpu)<0:raise ValueError('invalid process snapshot')
-        rows[pid]=(ppid,pgid,rss,cpu,p[5],p[6])
-    if not rows:raise ValueError('empty process snapshot')
-    return rows
+# Kept as aliases for existing local readers of the telemetry helpers.
+swap_mib = parse_swap_mib
+def process_rows(s):return parse_process_rows(s,detailed=True)
 def managed(t):
     try:
         w=shlex.split(t['command']); i=w.index('--',2); opts=w[2:i]
-        if w[:2]!=[str(H/'.local/bin/resource-submit'),'v2-run'] or len(opts)%2:return None
+        if w[:2]!=[str(rt.B/'resource-submit'),'v2-run'] or len(opts)%2:return None
         o=dict(zip(opts[::2],opts[1::2])); k=o['--class']; token=o['--token']
         if k not in CLASSES or not TOKEN.fullmatch(token):return None
         expected={'review':'cloud-review','unit':'unit'}.get(k,'heavy')
@@ -135,10 +128,9 @@ def sample(root):
         now=time.time()
         s=json.loads(output(P,'status','-j'))
         if not isinstance(s.get('tasks'),dict) or not isinstance(s.get('groups'),dict):raise ValueError('invalid queue snapshot')
-        rows=process_rows(output('/bin/ps','-axo','pid=,ppid=,pgid=,rss=,%cpu=,state=,lstart='))
-        pressure=int(output('/usr/sbin/sysctl','-n','kern.memorystatus_vm_pressure_level'))
-        if pressure not in (1,2,4):raise ValueError('unknown pressure')
-        host=(shutil.disk_usage('/System/Volumes/Data').free,int(output('/usr/sbin/sysctl','-n','hw.memsize')),pressure,swap_mib(output('/usr/sbin/sysctl','-n','vm.swapusage')),*os.getloadavg()[:2])
+        rows=HOST.process_rows(detailed=True)
+        pressure=HOST.pressure()
+        host=(HOST.disk_free_bytes(),HOST.memory_bytes(),pressure,HOST.swap_mib(),*HOST.load_averages()[:2])
         with connect(root) as c:
             collect(c,s,rows,host,now,S)
     finally:os.close(fd)
@@ -154,10 +146,13 @@ def report(root):
         prev=c.execute('SELECT * FROM host WHERE ts<? ORDER BY ts DESC LIMIT 1',(latest['ts']-60,)).fetchone() if latest else None
         groups=[dict(r) for r in c.execute("""SELECT class,count(*) AS jobs,sum(result='Success') AS successes,avg(CASE WHEN ended IS NOT NULL THEN ended-started END) AS mean_wrapper_seconds,avg(started-enqueued) AS mean_queue_seconds,avg(payload_first-started) AS mean_observed_admission_seconds FROM jobs GROUP BY class ORDER BY class""")]
         running=[dict(r) for r in c.execute("""SELECT j.task_id,j.class,MAX(s.rss_bytes) AS sampled_peak_rss_bytes,MAX(s.cpu_pct) AS sampled_peak_cpu_pct,COUNT(s.ts) AS samples FROM jobs j LEFT JOIN samples s ON j.key=s.key WHERE j.status='Running' GROUP BY j.key""")]
-        return {'host':dict(latest) if latest else None,'host_samples':c.execute('SELECT count(*) FROM host').fetchone()[0],'swap_mib_per_min':(latest['swap_mib']-prev['swap_mib'])*60/(latest['ts']-prev['ts']) if prev else None,'classes':groups,'running':running,'workload_profiles':[dict(r) for r in c.execute("""WITH peaks AS (SELECT key,MAX(rss_bytes) AS rss,MAX(cpu_pct) AS cpu,COUNT(*) AS samples FROM samples GROUP BY key) SELECT j.class,substr(j.repo_hash,1,12) AS repo,substr(j.command_hash,1,12) AS workload,COUNT(*) AS completed_sampled_runs,MAX(p.rss) AS max_sampled_rss_bytes,MAX(p.cpu) AS max_sampled_cpu_pct,MIN(p.samples) AS min_samples_per_run,AVG(j.ended-j.started) AS mean_wrapper_seconds FROM jobs j JOIN peaks p ON j.key=p.key WHERE j.result='Success' GROUP BY j.class,j.repo_hash,j.command_hash ORDER BY completed_sampled_runs DESC LIMIT 30""")],'note':'RSS sums shared pages; CPU is ps sampled percent; short jobs may lack payload samples; host disk and swap are not attributed to individual jobs.'}
+        return {'host':dict(latest) if latest else None,'host_samples':c.execute('SELECT count(*) FROM host').fetchone()[0],'swap_mib_per_min':(latest['swap_mib']-prev['swap_mib'])*60/(latest['ts']-prev['ts']) if prev else None,'classes':groups,'running':running,'workload_profiles':[dict(r) for r in c.execute("""WITH peaks AS (SELECT key,MAX(rss_bytes) AS rss,MAX(cpu_pct) AS cpu,COUNT(*) AS samples FROM samples GROUP BY key) SELECT j.class,substr(j.repo_hash,1,12) AS repo,substr(j.command_hash,1,12) AS workload,COUNT(*) AS completed_sampled_runs,MAX(p.rss) AS max_sampled_rss_bytes,MAX(p.cpu) AS max_sampled_cpu_pct,MIN(p.samples) AS min_samples_per_run,AVG(j.ended-j.started) AS mean_wrapper_seconds FROM jobs j JOIN peaks p ON j.key=p.key WHERE j.result='Success' GROUP BY j.class,j.repo_hash,j.command_hash ORDER BY completed_sampled_runs DESC LIMIT 30""")],'note':'RSS sums shared pages; CPU is ps sampled percent; short jobs may lack payload samples; host disk and swap are not attributed to individual jobs; free disk is the protected Data volume or the lower reading when a second volume is configured.'}
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser();p.add_argument('action',choices=['collect','report']);p.add_argument('--root',type=pathlib.Path,default=ROOT);a=p.parse_args()
     if a.action=='collect':sample(a.root)
     else:print(json.dumps(report(a.root),indent=2))
-if __name__=='__main__':main()
+if __name__=='__main__':
+    try:main()
+    except (rt.Deferred,OSError,ValueError,subprocess.SubprocessError):
+        raise SystemExit(rt.refuse('telemetry unavailable')) from None

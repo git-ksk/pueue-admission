@@ -6,7 +6,7 @@ import resource_runtime as rt, resource_admission as ad, resource_dispatch as di
 import resource_markers as markers
 AUTO_INTAKE=rt.S/'resource-auto-intake-enabled'; MAX_PARKED=32
 REGISTRATION=rt.S/'resource-park-registration.json'
-ROOT=rt.S/'resource-parked'; JOURNAL=rt.S/'resource-park-reconcile.json'; FREEZE=rt.S/'resource-park-dispatch-frozen'; P='/opt/homebrew/bin/pueue'
+ROOT=rt.S/'resource-parked'; JOURNAL=rt.S/'resource-park-reconcile.json'; FREEZE=rt.S/'resource-park-dispatch-frozen'; P=rt.P
 ENV={k:v for k,v in os.environ.items() if k in ('HOME','USER','LOGNAME','PATH','SHELL','TMPDIR','LANG','LC_ALL','LC_CTYPE','TERM')}
 def root():
  ROOT.mkdir(mode=0o700,exist_ok=True);s=ROOT.lstat()
@@ -32,7 +32,8 @@ def read():
 def register(kind,label,disk,floor,cmd):
  if kind not in ('review','unit'):raise ValueError('unsupported parked job')
  disk=ad.DEFAULT_DISK[kind] if disk is None else disk
- if not cmd or not 0<=disk<=1024*100 or not (5 if kind=='review' else 10)<=floor<10000:raise ValueError('unsupported parked job')
+ if floor is None:floor=10 if rt.CONFIG.is_default else max(10,ad.DEFAULT_FLOOR[kind])
+ if not cmd or not ad.valid_estimates(kind,disk,floor):raise ValueError('unsupported parked job')
  # Match the existing submitter credential filter; keep argv out of registry.
  if any(re.search(r'(?i)(?:--?(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)(?:=|$)|(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)\s*[:=]|https?://[^/\s]+:[^/\s]+@|\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{12,})',x) for x in [label,*cmd]):raise ValueError('credential-like argument')
  cwd=pathlib.Path.cwd().resolve()
@@ -40,21 +41,50 @@ def register(kind,label,disk,floor,cmd):
  with rt.Gate(wait=30):
   return register_locked(kind,label,disk,floor,cmd,cwd,rt.state(),read())
 
+def write_registration_intent(intent):
+ fd=os.open(REGISTRATION,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+ with os.fdopen(fd,'w') as f:
+  json.dump(intent,f);f.flush();os.fsync(f.fileno())
+  return registration_identity(os.fstat(f.fileno()))
+
+def registration_identity(st):
+ return (st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink)
+
+def rollback_unattempted_registration(intent,owned):
+ # This is under the shared start gate and before any native call, never a
+ # generic lost-reply recovery. Do not remove a replaced/different intent.
+ if registration_identity(REGISTRATION.lstat())!=owned:
+  raise rt.Deferred('registration intent changed; reconcile')
+ REGISTRATION.unlink()
+ try:sync_state()
+ except OSError:
+  # An unsynced unlink could be reversed by a reboot. Restore the conservative
+  # fence now when possible and never touch another file planted at this path.
+  try:write_registration_intent(intent)
+  except OSError:pass
+  raise
+
 def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  # Caller already holds start gate. Never create another stash on ambiguity.
+ rt.ensure_current_config()
+ if not ad.valid_estimates(kind,disk,floor):raise rt.Deferred('invalid disk estimate or threshold')
  if not ad.group_ok(s):raise rt.Deferred('group mismatch')
  if request_id is not None:
   existing=request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records)
   if existing is not None:return existing
  if sum(r['phase']=='parked' for r in records.values())>=MAX_PARKED:raise rt.Deferred('parked capacity reached; no task registered')
  if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; reconcile before retry')
- token=uuid.uuid4().hex; argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2','--',*cmd]
+ token=uuid.uuid4().hex; argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2',*rt.config_worker_args(),'--',*cmd]
  # Persist intent before the non-idempotent external action. A crash, lost
  # response or failed registry sync leaves the journal to block dispatch.
  intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest(),'request_id':request_id}
- fd=os.open(REGISTRATION,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
- with os.fdopen(fd,'w') as f:json.dump(intent,f);f.flush();os.fsync(f.fileno())
+ owned=write_registration_intent(intent)
  sync_state()
+ try:rt.ensure_current_config()
+ except rt.Deferred:
+  try:rollback_unattempted_registration(intent,owned)
+  except (OSError,rt.Deferred):raise rt.Deferred('registration intent rollback unavailable; reconcile') from None
+  raise
  try:
   i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
   if not i.isdigit() or i in records:raise rt.Deferred('ambiguous parked registration')
@@ -150,7 +180,8 @@ def reconcile(s,records):
  for i,r in records.items():
   if r['phase']!='parked':continue
   task=s['tasks'].get(i)
-  if not task or not dispatch.eligible_record(r,task):
+  state=dispatch.record_state(r,task) if task else 'changed'
+  if state=='changed':
    r['phase']='held';r['reason']='identity or stash changed';save(i,r);continue
   token=r.get('token','')
   if not re.fullmatch('[0-9a-f]{32}',token):raise rt.Deferred('invalid parked token')
@@ -187,20 +218,23 @@ def tick():
   records=read()
   if not any(r['phase']=='parked' for r in records.values()):return None
   with rt.Gate(wait=1):
+   rt.ensure_current_config()
    if markers.present(FREEZE):return None
    if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
    records=read()
    if sum(r['phase']=='parked' for r in records.values())>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
    s=reconciled_snapshot(records)
-   if not any(r['phase']=='parked' for r in records.values()):return None
+   eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
+   if not eligible:return None
    blocked=pending_groups(s)
-   if all(t.get('group') in blocked for i,t in s['tasks'].items() if i in records and records[i]['phase']=='parked'):return None
+   if all(s['tasks'][i].get('group') in blocked for i in eligible):return None
    active=ad.active_jobs(s,'-1')
-   def enqueue(i):subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
+   def enqueue(i):
+    subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
    def refresh():
     fresh=reconciled_snapshot(records)
     return fresh
-   return dispatch.dispatch_once(s,records,active,ad.snapshot(),save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups)
+   return dispatch.dispatch_once(s,records,active,ad.snapshot(),save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,fence=rt.ensure_current_config)
 
 def pending_groups(s):
  # Ordinary waiting wrappers reserve their own class, not every class.
@@ -220,7 +254,7 @@ def pending(s):return bool(pending_groups(s))
 
 def main():
  import argparse
- ap=argparse.ArgumentParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float,default=10);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
+ ap=argparse.ArgumentParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
  if a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))
  elif a.action=='tick':print('dispatch',tick())
  elif a.action=='service-tick':
@@ -246,4 +280,7 @@ def main():
  else:
   with rt.Gate(wait=10):
    s=rt.state();print(json.dumps([{'id':i,'phase':r['phase'],'age_seconds':round(time.time()-r['created']),'request_id':r.get('request_id'),'queue_state':list(s['tasks'].get(i,{}).get('status',{}))} for i,r in read().items()]))
-if __name__=='__main__':main()
+if __name__=='__main__':
+ try:main()
+ except rt.Deferred as exc:raise SystemExit(rt.refuse(exc)) from None
+ except (OSError,ValueError,KeyError,subprocess.SubprocessError):raise SystemExit(rt.refuse('parked operation unavailable')) from None

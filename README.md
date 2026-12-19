@@ -8,7 +8,7 @@ Resource-aware admission control for local development and coding agents, built 
 
 Pueue owns the queue, groups, worker pools, logs and task lifecycle. This extension adds host resource checks, Git/workspace conflict detection, workload-class policies, pre-launch waiting, request identity, cooperative process supervision and conservative recovery. It uses Pueue's existing stashed tasks rather than building another job queue.
 
-The intended initial platform is macOS on Apple Silicon with Pueue 4.0.5 and Python 3.14. The code is an early research implementation with migration compatibility branches, hard-coded platform defaults and an experimental review profile; configuration and an isolated installer are planned. The review profile uses a placeholder model and is not enabled by default.
+The verified native CI target is macOS on Apple Silicon with Pueue 4.0.5 and Python 3.14. See [validated local configuration](docs/configuration.md) for optional settings and the macOS observation boundary. Defaults preserve the repository baseline; configuration is not an installer or authorization to change a running queue. The experimental review profile uses a placeholder model; overlap requires separate opt-in and the existing resource checks.
 
 ## Project status and roadmap
 

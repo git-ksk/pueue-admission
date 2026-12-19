@@ -8,15 +8,26 @@ import resource_admission as ad,resource_runtime as rt
 def fingerprint(t):
     return hashlib.sha256(json.dumps([rt.identity(t),t.get('group'),t.get('path'),t.get('command')],separators=(',',':')).encode()).hexdigest()
 
-def eligible_record(rec,t):
-    if rec.get('phase')!='parked' or rec.get('version')!=2 or not rt.identity(t) or rec.get('fingerprint')!=fingerprint(t):return False
-    status=t.get('status',{}); info=ad.task_info(t);words=rt.words(t)
+def record_state(rec,t):
+    if rec.get('phase')!='parked' or rec.get('version')!=2 or not rt.identity(t) or rec.get('fingerprint')!=fingerprint(t):return 'changed'
+    status=t.get('status',{});words=rt.words(t)
     try:
-        idx=words.index('--'); opt=words.index('--parked'); marked=opt+1<idx and words[opt+1]=='v2'
-    except ValueError:marked=False
-    if not marked:return False
-    # An ordinary manual stash, a delayed task or a task that already ran is not ours.
-    return bool(info and info[0] in ('review','unit') and info[1]==rec.get('token') and isinstance(status,dict) and set(status)=={'Stashed'} and isinstance(status['Stashed'],dict) and not status['Stashed'].get('enqueue_at') and rec.get('authorized') is True)
+        idx=words.index('--'); opts=words[2:idx]; opt=opts.index('--parked')
+        marked=opt%2==0 and opts.count('--parked')==1 and opts[opt+1:opt+2]==['v2']
+    except ValueError:return 'changed'
+    # Exact saved fingerprint and stash shape are checked separately from the
+    # current configuration. Restoring the exact prior generation is reversible.
+    info=ad.fields(words,current=False) if len(words)>=2 and words[0].startswith('/') and words[0].endswith('/resource-submit') and words[1]=='v2-run' else None
+    if not (marked and info and info[0] in ('review','unit') and t.get('group')==ad.GROUP[info[0]]
+            and info[1]==rec.get('token') and rec.get('authorized') is True
+            and isinstance(status,dict) and set(status)=={'Stashed'}
+            and isinstance(status['Stashed'],dict) and not status['Stashed'].get('enqueue_at')):
+        return 'changed'
+    if not rt.config_options_current(opts):return 'stale'
+    return 'eligible' if ad.task_info(t) else 'changed'
+
+def eligible_record(rec,t):
+    return record_state(rec,t)=='eligible'
 
 def choose(s,records,active,sample,blocked_groups=()):
     """Select one eligible task per scan. Admission is repeated by its worker.
@@ -39,20 +50,36 @@ def choose(s,records,active,sample,blocked_groups=()):
         return i
     return None
 
-def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_groups=(),refresh_blocked=None):
+def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_groups=(),refresh_blocked=None,fence=None):
     # Caller must hold the shared admission gate and single-controller lock.
     i=choose(s,records,active,sample,blocked_groups)
     if i is None:return None
     if refresh is not None:
         fresh=refresh(); t=fresh['tasks'].get(i)
-        if not t or not eligible_record(records[i],t):
+        state=record_state(records[i],t) if t else 'changed'
+        if state=='stale':return None
+        if state=='changed':
             persist(i,{**records[i],'phase':'held','reason':'identity or stash changed'});return None
         if not ad.group_ok(fresh):return None
         g=t['group']
         if refresh_blocked is not None and g in refresh_blocked(fresh):return None
         if sum(x.get('group')==g and any(k in x['status'] for k in ('Queued','Running','Paused')) for x in fresh['tasks'].values())>=fresh['groups'][g]['parallel_tasks']:return None
-    rec={**records[i],'phase':'dispatching'}
+    if fence is not None:fence()
+    original={**records[i]}
+    rec={**original,'phase':'dispatching'}
     persist(i,rec) # durable BEFORE the external action
+    if fence is not None:
+        try:fence()
+        except rt.Deferred:
+            # No native enqueue has been attempted; only this branch can undo
+            # the unattempted intent. Any failed rollback re-establishes a hold
+            # when storage permits. An attempted enqueue is never replayed.
+            try:persist(i,original)
+            except OSError:
+                try:persist(i,rec)
+                except OSError:pass
+                raise rt.Deferred('dispatch intent rollback unavailable; reconcile') from None
+            raise
     # If response is lost, dispatching remains and is never selected again.
     enqueue(i)
     persist(i,{**rec,'phase':'dispatched'})

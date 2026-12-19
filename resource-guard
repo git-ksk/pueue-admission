@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Local preflight only; use Pueue heavy group for serialization."""
-import argparse, os, shutil, subprocess, sys
+import argparse, os, subprocess, sys
+import resource_runtime as rt
+from resource_platform import MacOSPlatform
+
+HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
@@ -9,26 +13,29 @@ def main():
     ap.add_argument('command', nargs=argparse.REMAINDER)
     a=ap.parse_args()
     if not 0 < a.min_free_gib < 10000: ap.error('invalid disk threshold')
-    a.min_free_gib=max(10,a.min_free_gib)
+    q=rt.CONFIG.policy.thresholds
+    a.min_free_gib=max(q.local_free_gib,a.min_free_gib)
     if a.command and a.command[0]=='--': a.command=a.command[1:]
     if a.action=='run' and not a.command: ap.error('run requires a command')
     if a.action=='check' and a.command: ap.error('check takes no command')
     try:
-        free=shutil.disk_usage('/System/Volumes/Data').free / 1024**3
-        pressure=int(subprocess.check_output(['/usr/sbin/sysctl','-n','kern.memorystatus_vm_pressure_level'], text=True, timeout=5).strip())
-        load=os.getloadavg()
-        if pressure not in (1,2,4): raise ValueError('unknown memory pressure')
-    except (OSError,ValueError,subprocess.SubprocessError) as e:
-        print('BLOCK: preflight unavailable:',e,file=sys.stderr); return 75
+        free=HOST.disk_free_bytes() / 1024**3
+        pressure=HOST.pressure()
+        load=HOST.load_averages()
+    except (OSError,ValueError,subprocess.SubprocessError):
+        print('BLOCK: resource preflight unavailable',file=sys.stderr); return 75
     print(f'free={free:.2f}GiB memory_pressure={pressure} load={load[0]:.2f}/{load[1]:.2f}/{load[2]:.2f}',flush=True)
     reasons=[]
     if free<a.min_free_gib: reasons.append('disk below minimum')
     if pressure==4: reasons.append('critical memory pressure')
-    if load[0]>20 and load[1]>20: reasons.append('sustained high load')
+    if load[0]>q.local_load_max and load[1]>q.local_load_max: reasons.append('sustained high load')
     if free<15: print('WARN: disk low; large builds should require at least 15GiB',file=sys.stderr)
     if free<20 or pressure==2 or load[0]>10: print('WARN: resource headroom reduced',file=sys.stderr)
     if reasons:
         print('BLOCK: '+', '.join(reasons),file=sys.stderr); return 75
-    if a.action=='run': os.execvp(a.command[0],a.command)
+    if a.action=='run':
+        try:rt.ensure_current_config()
+        except rt.Deferred as exc:return rt.refuse(exc)
+        os.execvp(a.command[0],a.command)
     return 0
 if __name__=='__main__': sys.exit(main())
