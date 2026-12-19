@@ -1,0 +1,118 @@
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from resource_ledger import Ledger, Held, digest
+
+def uid():
+    return str(uuid.uuid4())
+
+class LedgerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ledger = Ledger.initialize(Path(self.tmp.name)/'isolated', uid())
+        self.rid, self.op = uid(), uid()
+        self.fp = digest(['test'])
+        self.ledger.accept(self.rid,self.fp,self.op)
+
+    def test_acceptance(self):
+        self.assertEqual(self.ledger.accept(self.rid,self.fp,uid()), 'existing')
+        self.assertEqual(self.ledger.resolve(self.rid,self.op,-1,'accepted',{'fingerprint':self.fp}), 'committed')
+        with self.assertRaises(ValueError):
+            self.ledger.accept(self.rid,digest(['different']),uid())
+
+    def test_transition_resolution(self):
+        op = uid()
+        self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}), 'absent')
+        self.assertEqual(self.ledger.transition(self.rid,op,0,'intent',{}), 'committed')
+        self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}), 'committed')
+        self.assertEqual(self.ledger.transition(self.rid,op,0,'intent',{}), 'committed')
+        self.ledger.transition(self.rid,uid(),1,'observed',{})
+        with self.assertRaises(Held):
+            self.ledger.resolve(self.rid,op,0,'intent',{})
+
+    def test_missing_projection(self):
+        with self.ledger.connection() as conn:
+            conn.execute('DELETE FROM projection')
+        with self.assertRaises(Held):
+            self.ledger.status(uid())
+
+    def test_tampered_event(self):
+        with self.ledger.connection() as conn:
+            conn.execute("UPDATE events SET payload='{}'")
+        with self.assertRaises(Held):
+            self.ledger.status(self.rid)
+
+    def test_missing_database(self):
+        self.ledger.db.unlink()
+        with self.assertRaises(Held):
+            self.ledger.status(self.rid)
+        self.assertFalse(self.ledger.db.exists())
+
+    def test_missing_manifest(self):
+        self.ledger.manifest.unlink()
+        with self.assertRaises(Held):
+            self.ledger.status(self.rid)
+
+    def test_rollback(self):
+        with self.ledger.connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('DELETE FROM projection')
+        self.assertEqual(self.ledger.status(self.rid),(self.fp,))
+
+    def test_concurrent_accept(self):
+        from concurrent.futures import ThreadPoolExecutor
+        rid = uid()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.ledger.accept(rid,self.fp,uid()), range(8)))
+        self.assertEqual(results.count('accepted'),1)
+        self.assertEqual(results.count('existing'),7)
+
+    def test_process_death_before_commit(self):
+        import subprocess
+        import sys
+        code = """
+import os,sys
+from resource_ledger import Ledger
+with Ledger(sys.argv[1]).connection() as conn:
+    conn.execute('BEGIN IMMEDIATE')
+    conn.execute('DELETE FROM projection')
+    os._exit(91)
+"""
+        result = subprocess.run([sys.executable,'-B','-c',code,str(self.ledger.root)], timeout=10)
+        self.assertEqual(result.returncode,91)
+        self.assertEqual(self.ledger.status(self.rid),(self.fp,))
+
+    def test_process_death_after_commit(self):
+        import subprocess
+        import sys
+        op = uid()
+        code = """
+import os,sys
+from resource_ledger import Ledger
+Ledger(sys.argv[1]).transition(sys.argv[2],sys.argv[3],0,'intent',{})
+os._exit(92)
+"""
+        result = subprocess.run([sys.executable,'-B','-c',code,str(self.ledger.root),self.rid,op], timeout=10)
+        self.assertEqual(result.returncode,92)
+        self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}),'committed')
+
+    def test_missing_event(self):
+        with self.ledger.connection() as conn:
+            conn.execute('DELETE FROM projection')
+            conn.execute('DELETE FROM events')
+        with self.assertRaises(Held):
+            self.ledger.status(uid())
+
+    def test_operation_collision(self):
+        with self.assertRaises(Held):
+            self.ledger.transition(self.rid,self.op,0,'intent',{})
+
+    def test_fenced_manifest(self):
+        import json
+        manifest = json.loads(self.ledger.manifest.read_text())
+        manifest['fenced'] = True
+        self.ledger.manifest.write_text(json.dumps(manifest))
+        with self.assertRaises(Held):
+            self.ledger.status(uid())
