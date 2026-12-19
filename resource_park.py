@@ -4,6 +4,7 @@ No restart command, no queue reset, no automatically adopted manual stashes.
 import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib
 import resource_runtime as rt, resource_admission as ad, resource_dispatch as dispatch
 import resource_markers as markers
+import resource_recovery as recovery
 AUTO_INTAKE=rt.S/'resource-auto-intake-enabled'; MAX_PARKED=32
 REGISTRATION=rt.S/'resource-park-registration.json'
 ROOT=rt.S/'resource-parked'; JOURNAL=rt.S/'resource-park-reconcile.json'; FREEZE=rt.S/'resource-park-dispatch-frozen'; P=rt.P
@@ -67,6 +68,7 @@ def rollback_unattempted_registration(intent,owned):
 def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  # Caller already holds start gate. Never create another stash on ambiguity.
  rt.ensure_current_config()
+ if kind not in ad.DURABLE:raise rt.Deferred("deploy requires direct approval")
  if not ad.valid_estimates(kind,disk,floor):raise rt.Deferred('invalid disk estimate or threshold')
  if not ad.group_ok(s):raise rt.Deferred('group mismatch')
  if request_id is not None:
@@ -223,6 +225,7 @@ def tick():
    if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
    records=read()
    if sum(r['phase']=='parked' for r in records.values())>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
+   recovery.recover_locked()
    s=reconciled_snapshot(records)
    eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
    if not eligible:return None
@@ -234,7 +237,8 @@ def tick():
    def refresh():
     fresh=reconciled_snapshot(records)
     return fresh
-   return dispatch.dispatch_once(s,records,active,ad.snapshot(),save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,fence=rt.ensure_current_config)
+   sample=ad.snapshot()
+   return dispatch.dispatch_once(s,records,active,sample,save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,recheck=lambda fresh:dispatch.choose(fresh,records,ad.active_jobs(fresh,'-1'),ad.snapshot(),pending_groups(fresh)),fence=rt.ensure_current_config)
 
 def pending_groups(s):
  # Ordinary waiting wrappers reserve their own class, not every class.
@@ -246,7 +250,7 @@ def pending_groups(s):
   if 'Queued' not in status and 'Running' not in status and 'Paused' not in status:continue
   if not info or 'Paused' in status:return all_groups
   if 'Running' in status and rt.exists_strict(rt.lease_path('v2-'+info[1])):continue
-  if info[0] in ad.EXCLUSIVE:return all_groups
+  if info[0] in ad.EXCLUSIVE or '--parked' in rt.words(t)[:rt.words(t).index('--')]:return all_groups
   blocked.add(t['group'])
  return blocked
 

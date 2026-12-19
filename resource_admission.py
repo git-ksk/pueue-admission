@@ -8,6 +8,7 @@ HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
 
 GROUP = {'review':'cloud-review','unit':'unit','build':'heavy','heavy':'heavy',
          'emulator':'heavy','simulator':'heavy','deploy':'heavy'}
+DURABLE = frozenset(GROUP) - {"deploy"}
 CAP = {'cloud-review':4,'unit':4,'heavy':1,'default':1,'opportunistic':1,'build':2}
 BASE_CAP = {**CAP,'cloud-review':3,'unit':2}
 # Legacy GROUP mapping remains valid for old submitters. The new route is fenced.

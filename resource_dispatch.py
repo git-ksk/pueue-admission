@@ -2,11 +2,10 @@
 An externally authorized record identifies exactly one never-started Pueue task.
 Dispatch uncertainty is terminal for automation, never a reason to retry enqueue.
 """
-import hashlib,json,math,datetime
+
 import resource_admission as ad,resource_runtime as rt
 
-def fingerprint(t):
-    return hashlib.sha256(json.dumps([rt.identity(t),t.get('group'),t.get('path'),t.get('command')],separators=(',',':')).encode()).hexdigest()
+fingerprint = ad.command_digest
 
 def record_state(rec,t):
     if rec.get('phase')!='parked' or rec.get('version')!=2 or not rt.identity(t) or rec.get('fingerprint')!=fingerprint(t):return 'changed'
@@ -18,7 +17,7 @@ def record_state(rec,t):
     # Exact saved fingerprint and stash shape are checked separately from the
     # current configuration. Restoring the exact prior generation is reversible.
     info=ad.fields(words,current=False) if len(words)>=2 and words[0].startswith('/') and words[0].endswith('/resource-submit') and words[1]=='v2-run' else None
-    if not (marked and info and info[0] in ('review','unit') and t.get('group')==ad.GROUP[info[0]]
+    if not (marked and info and info[0] in ad.DURABLE and t.get('group')==ad.GROUP[info[0]]
             and info[1]==rec.get('token') and rec.get('authorized') is True
             and isinstance(status,dict) and set(status)=={'Stashed'}
             and isinstance(status['Stashed'],dict) and not status['Stashed'].get('enqueue_at')):
@@ -40,17 +39,25 @@ def choose(s,records,active,sample,blocked_groups=()):
     for t in tasks.values():
         if any(x in t['status'] for x in ('Queued','Running','Paused')):
             if t.get('group') in counts:counts[t['group']]+=1
-    for i,rec in sorted(records.items(),key=lambda x:(x[1].get('created',0),int(x[0]))):
+    ordered=sorted(records.items(),key=lambda x:(x[1].get('created',0),int(x[0])))
+    # Retained intents count even when the enqueue response was lost.
+    younger=sum(r.get('phase') in ('dispatching','dispatched') for _,r in ordered)
+    for i,rec in ordered:
+        younger-=rec.get('phase') in ('dispatching','dispatched')
         t=tasks.get(i)
         if not t or not eligible_record(rec,t):continue
         kind,token,disk,floor=ad.task_info(t);g=t['group']
-        if g in blocked_groups or counts[g]>=s['groups'][g]['parallel_tasks']:continue
-        try:ad.evaluate(kind,disk,floor,t['path'],active,sample)
-        except ad.RetryAdmission:continue
+        try:
+            if g in blocked_groups or counts[g]>=s['groups'][g]['parallel_tasks']:
+                raise ad.RetryAdmission('group reserved')
+            ad.evaluate(kind,disk,floor,t['path'],active,sample)
+        except ad.RetryAdmission:
+            if younger>=8:return None
+            continue
         return i
     return None
 
-def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_groups=(),refresh_blocked=None,fence=None):
+def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_groups=(),refresh_blocked=None,fence=None,recheck=None):
     # Caller must hold the shared admission gate and single-controller lock.
     i=choose(s,records,active,sample,blocked_groups)
     if i is None:return None
@@ -61,6 +68,7 @@ def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_g
         if state=='changed':
             persist(i,{**records[i],'phase':'held','reason':'identity or stash changed'});return None
         if not ad.group_ok(fresh):return None
+        if recheck is not None and recheck(fresh)!=i:return None
         g=t['group']
         if refresh_blocked is not None and g in refresh_blocked(fresh):return None
         if sum(x.get('group')==g and any(k in x['status'] for k in ('Queued','Running','Paused')) for x in fresh['tasks'].values())>=fresh['groups'][g]['parallel_tasks']:return None

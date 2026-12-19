@@ -48,8 +48,11 @@ def lock(path):
         except BlockingIOError:raise LockBusy('slot or start gate busy')
         yield fd
     finally:os.close(fd)
-def state():
-    return json.loads(subprocess.check_output([P,'status','-j'],text=True,timeout=10))
+def state(*,env=None,timeout=10):
+    result=json.loads(subprocess.check_output([P,'status','-j'],env=env,text=True,timeout=timeout))
+    if not isinstance(result,dict) or not isinstance(result.get('tasks'),dict):
+        raise Deferred('invalid native queue snapshot')
+    return result
 def active(t):return any(x in t['status'] for x in ('Running','Paused'))
 def valid(s):return all(s.get('groups',{}).get(g,{}).get('parallel_tasks')==1 for g in GROUPS)
 def words(t):

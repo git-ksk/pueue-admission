@@ -19,7 +19,7 @@ RUN_KINDS={'heavy':'heavy-run','review':'review-run'}
 ENV={k:v for k,v in os.environ.items() if k in ('HOME','USER','LOGNAME','PATH','SHELL','TMPDIR','LANG','LC_ALL','LC_CTYPE','TERM')}
 ENV.setdefault('HOME',str(H)); ENV.setdefault('PATH','/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin')
 def state():
-    return json.loads(subprocess.check_output([P,'status','-j'],env=ENV,text=True,timeout=10))
+    return rt.state(env=ENV)
 def active(t):
     return any(k in t['status'] for k in ('Running','Paused'))
 def block(msg):
@@ -169,7 +169,7 @@ def main():
     digest=a.cloud_run_ref_digest
     if digest is not None and (a.kind!='v2-run' or a.job_class!='deploy' or not cloud_run.DIGEST.fullmatch(digest)):
         return block('invalid Cloud Run reference worker identity')
-    if a.request_id is not None and a.kind not in ('review','unit'):return block('request-id only valid for review/unit intake')
+    if a.request_id is not None and a.kind not in ad.DURABLE:return block('request-id requires non-deploy managed intake')
     if a.review_profile and (a.kind not in ('review','v2-run') or (a.kind=='v2-run' and a.job_class!='review') or not ad.readonly_command(cmd)):return block('readonly review profile requires approved direct Codex argv')
     if a.review_profile and a.request_id:return block('combined keyed/profile intake not supported in pilot')
     if a.parked and a.kind!='v2-run':return block('parked marker only valid in v2 worker')
@@ -311,7 +311,7 @@ def main():
             if not ad.group_ok(submission_state):raise rt.Deferred('v2 group configuration invalid')
             cwd=pathlib.Path.cwd().resolve()
             if cwd==pathlib.Path('/') or cwd==H:raise rt.Deferred('use dedicated repository or evidence directory')
-            if kind in ('review','unit'):
+            if kind in ad.DURABLE:
                 parked_id=resource_park.auto_intake(kind,a.label,disk,floor,cmd,cwd,submission_state,request_id=a.request_id)
             if parked_id is None:
                 run=[str(SELF),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),*rt.config_worker_args(),'--']+cmd
