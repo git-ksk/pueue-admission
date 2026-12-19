@@ -28,7 +28,7 @@ The script creates a temporary HOME and removes it when tests exit. GitHub Actio
 
 ## Safety contract
 
-Cooperative foreground workloads only. This is not a security sandbox, cgroup, or guarantee of exactly-once external side effects. Unknown ownership or ambiguous registration must fail closed; no automatic replay after launch. Native queue operations must not bypass admission. Do not run the development snapshot against an active production queue. See [scope and roadmap](docs/scope.md).
+Cooperative foreground workloads only. This is not a security sandbox, cgroup, or guarantee of exactly-once external side effects. Unknown ownership or ambiguous registration must fail closed; no automatic replay after launch. Native queue operations must not bypass admission. Do not run the development snapshot against an active production queue. See [scope and roadmap](docs/scope.md) and the opt-in [Cloud Run reference-only deploy mode](docs/cloud-run-secret-references.md).
 
 ## License
 
