@@ -1,11 +1,12 @@
 #!/opt/homebrew/bin/python3
 """Local admission and submission for Pueue; no project dependencies."""
-import argparse, fcntl, json, os, pathlib, subprocess, sys, time, uuid, hashlib, re, contextlib
+import argparse, fcntl, json, os, pathlib, subprocess, sys, time, uuid, hashlib, contextlib
 import resource_runtime as rt
 import resource_admission as ad
 import resource_recovery as recovery
 import resource_waiting as waiting
 import resource_park
+import resource_cloud_run as cloud_run
 H=pathlib.Path.home(); BIN=H/'.local/bin'; P='/opt/homebrew/bin/pueue'
 LOCK=H/'.local/state/resource-extra-slot.lock'; AUDIT=H/'.local/state/resource-queue-audit.json'; LOG=H/'Library/Logs/resource-queue-audit.log'
 SELF=BIN/'resource-submit'; GUARD=BIN/'resource-guard'; PAR=BIN/'resource-parallel'
@@ -71,10 +72,20 @@ def main():
     ap.add_argument('kind',choices=[*ad.GROUP,'parallel','audit','freeze-build','v2-run',*RUN_KINDS.values()])
     ap.add_argument('--token');ap.add_argument('--label');ap.add_argument('--class',dest='job_class');ap.add_argument('--min-free-gib',type=float)
     ap.add_argument('--parked',choices=['v2']);ap.add_argument('--request-id');ap.add_argument('--review-profile',choices=[ad.REVIEW_PROFILE])
+    ap.add_argument('--cloud-run-secret-refs',action='store_true',
+                    help='deploy only: use owner-only Cloud Run Secret Manager reference manifest')
+    ap.add_argument('--cloud-run-ref-digest',help=argparse.SUPPRESS)
     ap.add_argument('--alongside');ap.add_argument('--memory-mib',type=int);ap.add_argument('--disk-mib',type=int);ap.add_argument('--reason')
     # Options follow kind and precede the explicit -- separator.
     argv=sys.argv[1:]; split=argv.index('--') if '--' in argv else len(argv)
+    if any(x.startswith('--cloud-run-secret-refs=') for x in argv[:split]):
+        return block('Cloud Run reference option takes no inline value')
     a=ap.parse_args(argv[:split]); cmd=argv[split+1:]
+    if a.cloud_run_secret_refs and a.kind!='deploy':
+        return block('Cloud Run reference option only valid for deploy')
+    digest=a.cloud_run_ref_digest
+    if digest is not None and (a.kind!='v2-run' or a.job_class!='deploy' or not cloud_run.DIGEST.fullmatch(digest)):
+        return block('invalid Cloud Run reference worker identity')
     if a.request_id is not None and a.kind not in ('review','unit'):return block('request-id only valid for review/unit intake')
     if a.review_profile and (a.kind not in ('review','v2-run') or (a.kind=='v2-run' and a.job_class!='review') or not ad.readonly_command(cmd)):return block('readonly review profile requires approved direct Codex argv')
     if a.review_profile and a.request_id:return block('combined keyed/profile intake not supported in pilot')
@@ -96,6 +107,18 @@ def main():
         return 0
     if not cmd:ap.error('command required after --')
     if a.kind=='v2-run':
+        launch_cmd=cmd
+        if digest is not None:
+            if any(cloud_run.CREDENTIAL.search(x) for x in cmd):
+                return block('credential-like argument rejected; use secure runtime retrieval')
+            try:
+                filename=cloud_run.check_command(cmd)
+                observed, option=cloud_run.read_bindings(filename,pathlib.Path.cwd())
+            except ValueError as e:
+                return block(str(e))
+            if observed!=digest:
+                return block('Cloud Run reference manifest changed after registration')
+            launch_cmd=[*cmd,option]
         kind=a.job_class; token=a.token
         if kind not in ad.GROUP or not token or not ad.TOKEN.fullmatch(token):return block('invalid v2 identity')
         slot='v2-'+token
@@ -115,6 +138,8 @@ def main():
                         recovery.recover_locked()
                         s=rt.state();k,t=ad.own(s,kind,token)
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib) or pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 identity changed after recovery')
+                        if digest is not None and rt.words(t)[1:]!=sys.argv[1:]:
+                            return block('Cloud Run reference worker argv mismatch')
                         known=waiting.identity(k,t,kind,token)
                         if receipt is None:
                             waiting.previous(known);receipt=known
@@ -143,7 +168,9 @@ def main():
                                 if kind in ('review','unit') and (pressure==4 or free<5):return 'critical resource pressure'
                                 return None
                             # No retry around supervise: once launched, even exit 75 is final.
-                            result=rt.supervise(cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,**({'review_profile':a.review_profile,'command_digest':ad.command_digest(t)} if a.review_profile else {}))
+                            filters={'exec_env':ENV} if digest is not None else {}
+                            if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
+                            result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,**filters)
                             if receipt is not None:
                                 try:waiting.mark(receipt,'terminal',None,result=result)
                                 except (OSError,ValueError,rt.Deferred) as e:print('WAIT RECEIPT RECONCILIATION REQUIRED: '+type(e).__name__,file=sys.stderr,flush=True)
@@ -175,8 +202,14 @@ def main():
                     return None
                 return rt.supervise(cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=set())
     if not a.label:ap.error('--label required')
-    if not all(not re.search(r'(?i)(?:--?(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)(?:=|$)|(?:api[-_]?key|access[-_]?token|token|password|secret|authorization)\s*[:=]|https?://[^/\s]+:[^/\s]+@|\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{12,})',x) for x in [a.label,a.reason or '',*cmd]):
+    if any(cloud_run.CREDENTIAL.search(x) for x in [a.label,a.reason or '',*cmd]):
         return block('credential-like argument rejected; use secure runtime retrieval')
+    if a.cloud_run_secret_refs:
+        try:
+            filename=cloud_run.check_command(cmd)
+            digest,_=cloud_run.read_bindings(filename,pathlib.Path.cwd())
+        except ValueError as e:
+            return block(str(e))
     token=uuid.uuid4().hex
     if a.kind in ad.GROUP:
         kind=a.kind; floor=a.min_free_gib if a.min_free_gib is not None else (5 if kind=='review' else 15 if kind in ('build','heavy','simulator') else 10)
@@ -193,6 +226,7 @@ def main():
             if parked_id is None:
                 run=[str(SELF),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--']+cmd
                 if a.review_profile:run[run.index('--'):run.index('--')]=['--review-profile',a.review_profile]
+                if digest is not None:run[run.index('--'):run.index('--')]=['--cloud-run-ref-digest',digest]
                 group=ad.submit_group(kind,submission_state) if hasattr(ad,'submit_group') else ad.GROUP[kind]
                 try:direct=subprocess.run([P,'add','-g',group,'-p','-l',a.label,'-e','--']+run,env=ENV,timeout=3,capture_output=True,text=True)
                 except (subprocess.TimeoutExpired,resource_park.TickExpired) as e:raise rt.Deferred('direct registration outcome uncertain; inspect queue before retry') from e

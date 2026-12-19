@@ -1,0 +1,60 @@
+# Cloud Run secret references (opt-in, development snapshot)
+
+Do not install this snapshot over a live queue. Use the `deploy` workload
+class only after the normal deployment authorization; it remains exclusive.
+The typed mode does not grant an IAM role, create or read a Secret Manager
+secret, access its value locally, or change normal resource admission.
+
+For a same-project service, create the private directory
+`~/.local/state/resource-cloud-run-refs` (mode 0700) and a regular, single-link
+file `PROJECT.REGION.SERVICE.json` inside it (mode 0600 or 0400, current owner,
+no symlink). For example, `example-project.us-central1.example-service.json`:
+
+```json
+{
+  "env": [
+    {"name":"SERVICE_API_KEY","secret":"example-api-reference","version":"4"},
+    {"name":"SERVICE_TOKEN","secret":"example-token-reference","version":"latest"}
+  ]
+}
+```
+
+This file is **only for Secret Manager identifiers**, not credentials.
+`secret` is a same-project secret name; `version` is a positive version
+number as a string, or `latest`. Do not paste the secret value into this
+file, shell arguments, labels, or environment variables. The Cloud Run
+service identity must already have the necessary Secret Manager access.
+
+From the source checkout, an example invocation for an authorized deployment
+is:
+
+```sh
+resource-submit deploy --label example-release --cloud-run-secret-refs -- \
+  gcloud run deploy example-service --project example-project \
+  --region us-central1 --source . --no-traffic
+```
+
+Use trusted `gcloud` from PATH. The mode requires direct `gcloud run deploy`
+argv and explicit project/region, plus either `--source .` or `--image`.
+`--no-traffic` is optional; no other gcloud options are accepted in this
+first slice. In particular, shell wrappers, inline environment/secret flags,
+flag files, cross-project secret IDs, and secret-volume mounts are not
+supported. The option adds bindings via `--update-secrets`; it does not
+reset the service's other bindings. The existing option set without
+`--cloud-run-secret-refs` is unchanged.
+
+The queue's native command contains the ordinary deploy arguments and a
+digest of the exact manifest bytes, not the manifest, its bindings, or any
+secret values. Submission and execution retain the existing environment
+allowlist. Before launch the worker verifies the working directory and
+native command, and refuses a missing, changed, or invalid manifest.
+The worker supplies the typed references to gcloud as one argv item without
+a shell. Those references are **metadata**, visible to gcloud and possibly
+its own diagnostics; do not put credentials in reference names.
+
+This does not scrub previous queue or shell history, prevent other tools
+from logging arguments, or turn Pueue into a security sandbox. Use
+synthetic fixtures for verification; deployment and real-daemon rollout
+are separate from the offline regression suite.
+
+Google Cloud reference: [Configure secrets for Cloud Run services](https://docs.cloud.google.com/run/docs/configuring/services/secrets).

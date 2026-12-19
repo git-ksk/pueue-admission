@@ -251,7 +251,7 @@ def emergency_fence(slot,base):
     try:os.fsync(fd)
     finally:os.close(fd)
 
-def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None):
+def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None):
     """Foreground-only workload contract. A durable lease fences abnormal exits."""
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
@@ -279,7 +279,9 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         with launch_serial():
             final_admission(path,admitted_leases)
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
-            child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**({'stdin':subprocess.DEVNULL} if review_profile is not None else {}))
+            child_options={'stdin':subprocess.DEVNULL} if review_profile is not None else {}
+            if exec_env is not None:child_options['env']=exec_env
+            child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
         live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'));saved.update(live)
         write_lease(path,{**base,'phase':'running','pgid':child.pid,'observed':live,'known':known,'known_groups':sorted(known_groups)})
