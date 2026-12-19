@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Cancellation and cooperative orphan recovery, on an owned Pueue 4.0.5 only."""
 import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -61,6 +63,29 @@ def private_runtime(q):
     rt.state = lambda: json.loads(q.cli("status", "--json"))
 
 
+
+# An owned test helper uses its own fresh session, accepts only a fixture
+# rendezvous, and exits by itself even if the harness stops unexpectedly.
+DETACHED_PAYLOAD = r"""
+import pathlib, subprocess, sys, time
+launch, quit_parent, quit_helper, ready = map(pathlib.Path, sys.argv[1:5])
+subprocess.Popen([sys.executable, "-B", "-c", sys.argv[5], str(ready), str(quit_helper)],
+                 start_new_session=True, stdin=subprocess.DEVNULL,
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+launch.write_bytes(b"run\n")
+end=time.monotonic()+10
+while not quit_parent.exists() and time.monotonic()<end:
+    time.sleep(.05)
+"""
+DETACHED_HELPER = """
+import os, pathlib, sys, time
+ready, stop = map(pathlib.Path, sys.argv[1:])
+ready.write_text(str(os.getpid()))
+end = time.monotonic() + 40
+while stop.parent.is_dir() and not stop.exists() and time.monotonic() < end:
+    time.sleep(.05)
+"""
+
 def fixture_worker(root, worker_args):
     owned_root(root)
     require(Path.home() == root / "home" and rt.S == root / "home/.local/state",
@@ -81,6 +106,11 @@ def fixture_worker(root, worker_args):
         "pathlib.Path(sys.argv[1]).open('ab').write(b'run\\n'); time.sleep(int(sys.argv[2]))",
         str(root / (token + "-launch-marker")), str(meta["seconds"]),
     ]
+    if meta.get("detached") is True:
+        command = [PYTHON, "-B", "-c", DETACHED_PAYLOAD,
+                   *(str(root / (token + "-" + name))
+                     for name in ("launch-marker", "quit-parent", "quit-helper", "helper-ready")),
+                   DETACHED_HELPER]
     slot = "v2-" + token
     with rt.lock(rt.S / ("resource-" + slot + ".lock")) as fd, rt.Gate() as gate:
         return rt.supervise(command, slot, fd, gate, task=meta["id"],
@@ -92,7 +122,7 @@ def run_recovery():
         return recovery.recover_locked()
 
 
-def register_managed(q, wrapper, seconds):
+def register_managed(q, wrapper, seconds, *, detached=False):
     token = uuid.uuid4().hex
     command = [str(wrapper), "v2-run", "--class", GROUP, "--token", token,
                "--disk-mib", "32", "--min-free-gib", "10", "--"]
@@ -100,9 +130,85 @@ def register_managed(q, wrapper, seconds):
     original = q.status(task, "Stashed")
     require(ad.task_info(original) == (GROUP, token, 32, 10), "native task is not recognized")
     (q.root / (token + "-native-task.json")).write_text(json.dumps({
-        "id": task, "token": token, "created_at": original["created_at"], "seconds": seconds,
+        "id": task, "token": token, "created_at": original["created_at"], "seconds": seconds, "detached": detached,
     }), encoding="utf-8")
     return token, task, original
+
+
+
+def detached_scenario(q, wrapper):
+    token, task, original = register_managed(q, wrapper, 0, detached=True)
+    slot = "v2-" + token
+    lease = rt.lease_path(slot)
+    marker, quit_parent, quit_helper, ready = (
+        q.root / (token + "-" + name)
+        for name in ("launch-marker", "quit-parent", "quit-helper", "helper-ready")
+    )
+    q.cli("enqueue", task)
+    try:
+        def recorded_identity():
+            if not ready.exists() or not lease.exists():
+                return None
+            helper = ready.read_text().strip()
+            if not helper.isascii() or not helper.isdecimal() or not marker.exists():
+                return None
+            live = json.loads(lease.read_text())
+            row = recovery.snapshot().get(int(helper))
+            if (live.get("phase") == "running" and row and row[1] == int(helper)
+                    and live.get("known", {}).get(helper) == row[2]
+                    and live["pgid"] != row[1] and rt.health_live(slot)):
+                return int(helper), row[2]
+            return None
+
+        pid, birth = wait_for(recorded_identity, "detached helper was not observed in its own session")
+        quit_parent.touch()
+        # The generic 8-second transition budget is shorter than the
+        # supervisor's orderly grace plus TERM/KILL cleanup deadlines.
+        terminal = None
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            observed = q.tasks().get(task, {})
+            if "Done" in observed.get("status", {}):
+                terminal = observed
+                break
+            time.sleep(.1)
+        require(terminal and terminal["created_at"] == original["created_at"]
+                and terminal["status"]["Done"]["result"] == {"Failed":75}
+                and not rt.health_live(slot), "detached helper must leave a terminal hold, not success")
+        # Exercise the CLI parser and fixed safe JSON output, using the
+        # same already-bound private native adapter and actual process sample.
+        output = io.StringIO()
+        argv = sys.argv
+        try:
+            sys.argv = [str(recovery.__file__), "--inspect", token]
+            with contextlib.redirect_stdout(output):
+                recovery.main()
+        finally:
+            sys.argv = argv
+        diagnostic = json.loads(output.getvalue())
+        rows = recovery.snapshot()
+        require(rows.get(pid) and rows[pid][2] == birth
+                and set(diagnostic) == {"status","reason","task","observed_detached_pids","residual_pids","reused_pids"}
+                and diagnostic["status"] == "held" and diagnostic["reason"] == "residual_process_evidence"
+                and diagnostic["task"] == task and diagnostic["observed_detached_pids"] == [pid]
+                and pid in diagnostic["residual_pids"] and not diagnostic["reused_pids"]
+                and lease.exists() and run_recovery() == [],
+                "exact detached helper not reported and held without signalling")
+        try:
+            ad.active_jobs(rt.state(), "-1")
+        except rt.Deferred:
+            pass
+        else:
+            raise RuntimeError("uncertain detached lease should fence new work")
+    finally:
+        # Never send a signal to a PID read from a receipt. Only the existing
+        # cooperative source can request its own helper shutdown.
+        quit_helper.touch(exist_ok=True)
+        quit_parent.touch(exist_ok=True)
+    wait_for(lambda: True if pid not in recovery.snapshot() else None,
+             "cooperative helper did not exit")
+    require(run_recovery() == [task] and not lease.exists()
+            and marker.read_bytes() == b"run\n", "detached fixture did not archive once after ownership resolved")
 
 
 def scenario(q):
@@ -160,7 +266,7 @@ def scenario(q):
                     eligible = recovery.check(lease, raw, state, rows)
                     if eligible is not None:
                         require(eligible["task"] == task and eligible["result"] == "Killed"
-                                and eligible["created_at"] == original["created_at"],
+                                and eligible["created_at"] == original["created_at"] and not rt.health_live(slot),
                                 "unexpected recovery eligibility for the original lease")
                         mismatch = {**json.loads(raw), "created_at": "mismatched fixture generation"}
                         rt.write_lease(lease, mismatch)
@@ -207,6 +313,8 @@ def scenario(q):
             and q.status(task, "Done", "Killed") == terminal
             and marker.read_bytes() == b"run\n",
             "manual stash, terminal identity or observed launch count changed")
+    detached_scenario(q, wrapper)
+    require(q.status(manual, "Stashed") == manual_row, "manual stash changed during detached recovery")
     q.stop()
 
 
@@ -231,7 +339,8 @@ def main():
         finally:
             q.cleanup()
     print("Native cancellation/recovery PASS: live and mismatched leases held; "
-          "proven cancelled lease archived once; next job ran; manual stash unchanged.", flush=True)
+          "proven cancelled lease archived once; next job ran; detached helper held "
+          "until cooperative shutdown; manual stash unchanged.", flush=True)
     return 0
 
 

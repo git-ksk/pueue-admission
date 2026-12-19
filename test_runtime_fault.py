@@ -78,3 +78,57 @@ class Cleanup(unittest.TestCase):
   import tempfile,pathlib
   with tempfile.TemporaryDirectory() as d,patch.object(r,'S',pathlib.Path(d)),patch.object(r,'state_names',side_effect=PermissionError('scan failed')):
    with self.assertRaises(PermissionError):r.check_lease('heavy')
+
+ def test_starting_lease_dirsync_failure_does_not_launch(self):
+  import tempfile,pathlib
+  from unittest.mock import Mock
+  with tempfile.TemporaryDirectory() as d,patch.object(r,'S',pathlib.Path(d)):
+   gate=Mock(fd=None)
+   with patch.object(r,'sync_directory',side_effect=OSError('start lease fsync failed')),patch.object(r,'launch_serial',side_effect=AssertionError('must not authorize launch')):
+    with self.assertRaisesRegex(OSError,'start lease fsync'):
+     r.supervise(['/usr/bin/true'],'v2-fixture',0,gate)
+   self.assertFalse(r.lease_path('v2-fixture').exists())
+   self.assertFalse(r.health_live('v2-fixture'))
+ def test_supervision_storage_and_proc_failure_keeps_prelaunch_fence(self):
+  import tempfile,pathlib,json
+  with tempfile.TemporaryDirectory() as d,patch.object(r,'S',pathlib.Path(d)),patch.object(r,'START',pathlib.Path(d)/'start.lock'):
+   owns=[]
+   real_spawn=subprocess.Popen
+   def spawn(*args,**kwargs):
+    p=real_spawn(*args,**kwargs)
+    if args and args[0][0]==sys.executable:owns.append(p)
+    return p
+   real_sample=r.proc_table
+   real_write=r.write_lease
+   def sample():
+    if owns:raise r.Deferred('snapshot failed after actual launch')
+    return real_sample()
+   def write(path,obj):
+    if owns:raise OSError('supervisor and emergency writes failed')
+    return real_write(path,obj)
+   try:
+    with r.lock(r.S/'test.lock') as fd,r.Gate() as gate,patch.object(r,'proc_table',side_effect=sample),patch.object(r,'write_lease',side_effect=write),patch.object(r.subprocess,'Popen',side_effect=spawn),patch.object(r.time,'sleep',side_effect=lambda _:None),patch.object(r.time,'monotonic',side_effect=iter(range(500))):
+     self.assertEqual(r.supervise([sys.executable,'-c','import time; time.sleep(30)'],'v2-fixture',fd,gate),75)
+    self.assertEqual(len(owns),1)
+    self.assertIsNotNone(owns[0].poll())
+    self.assertEqual(json.loads(r.lease_path('v2-fixture').read_text())['phase'],'starting')
+    self.assertFalse(r.health_live('v2-fixture'))
+    with self.assertRaisesRegex(r.Deferred,'unhealthy or unresolved'):
+     r.final_admission(r.lease_path('another'))
+   finally:
+    for p in owns:
+     if p.poll() is None:p.kill();p.wait(timeout=3)
+
+ def test_only_direct_child_gets_signals_and_every_other_survivor_holds(self):
+  from unittest.mock import Mock
+  child=Mock(pid=42)
+  child.poll.return_value=None
+  rows={43:(42,43,'detached','R'),44:(42,42,'known-in-group','R'),
+        45:(1,42,'unowned-in-group','R'),46:(1,77,'reused','R')}
+  known={43:'detached',44:'known-in-group',46:'old'}
+  with patch.object(r,'proc_table',return_value=rows),patch.object(r.os,'kill') as kill,patch.object(r.time,'sleep',side_effect=lambda _:None),patch.object(r.time,'monotonic',side_effect=iter(range(500))):
+   self.assertFalse(r.cleanup_owned(child,known,set()))
+  kill.assert_not_called()
+  self.assertEqual([c.args[0] for c in child.send_signal.call_args_list],[signal.SIGTERM,signal.SIGKILL])
+  self.assertNotIn(45,known)
+  self.assertEqual(known[46],'old')

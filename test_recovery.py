@@ -3,18 +3,45 @@ from unittest.mock import patch
 import resource_runtime as r
 import resource_admission as a
 import resource_recovery as rec
+TIME='2026-12-19T13:03:34.987654321Z'
 class Recovery(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=pathlib.Path(self.tmp.name);self.token='a'*32
         self.path=self.root/('resource-v2-'+self.token+'-lease.json')
-        self.task={'created_at':'generation','group':'unit','command':shlex.join([str(r.B/'resource-submit'),'v2-run','--class','unit','--token',self.token,'--disk-mib','64','--min-free-gib','10','--','true']),'status':{'Done':{'end':'finished','result':'Killed'}}}
-        self.lease={'task':'42','created_at':'generation','phase':'running','supervisor':100,'pgid':101,'supervisor_birth':'birth','leader_birth':'birth','observed':{'102':'birth'},'known':{'103':'birth'}}
+        self.task={'id':42,'created_at':TIME,'group':'unit','command':shlex.join([str(r.B/'resource-submit'),'v2-run','--class','unit','--token',self.token,'--disk-mib','64','--min-free-gib','10','--','true']),'status':{'Done':{'enqueued_at':TIME,'start':TIME,'end':TIME,'result':'Killed'}}}
+        self.lease={'task':'42','created_at':TIME,'phase':'running','supervisor':100,'pgid':101,'supervisor_birth':'birth','leader_birth':'birth','observed':{'102':'birth'},'known':{'103':'birth'}}
         self.rows={999:(1,999,'other','S')}
         self.s={'tasks':{'42':self.task}}
         self.path.write_text(json.dumps(self.lease))
+        self.path.chmod(0o600)
     def check(self):return rec.check(self.path,json.dumps(self.lease),self.s,self.rows)
     def test_terminal_orphan(self):self.assertEqual(self.check()['ids_checked'],[100,101,102,103])
+    def test_pinned_terminal_result_contract(self):
+        valid=self.task['status']['Done'].copy()
+        for result in ('Success','Killed','Errored',{'Failed':75},{'Failed':-(2**31)}):
+            with self.subTest(result=result):
+                self.task['status']={'Done':{**valid,'result':result}}
+                self.assertIsNotNone(self.check())
+        for result in ('Unknown','DependencyFailed',{'FailedToSpawn':'not launched'}, {'Failed':True},
+                       {'Failed':0},{'Failed':2**31},{'Failed':1,'Other':0}):
+            with self.subTest(result=result):
+                self.task['status']={'Done':{**valid,'result':result}}
+                self.assertIsNone(self.check())
+        for status in ({'Done':valid,'Running':{}},{'Done':valid,'Queued':{}},
+                       {'Done':{**valid,'end':True}},{'Done':{**valid,'end':'2026-02-30T00:00:00Z'}},
+                       {'Done':{**valid,'start':'2026-12-19T13:00:00'}},{'Done':{**valid,'unexpected':1}}):
+            with self.subTest(status=status):
+                self.task['status']=status
+                self.assertIsNone(self.check())
+    def test_managed_token_must_be_unique_but_unrelated_stashes_stay_unchanged(self):
+        other={**self.task,'id':43,'status':{'Stashed':{'enqueue_at':None}}}
+        self.s['tasks']['43']=other
+        self.assertIsNone(self.check())
+        other['command']=other['command'].replace(self.token,'b'*32)
+        self.s['tasks']['44']={'id':44,'command':'/usr/bin/true','status':{'Stashed':{'enqueue_at':None}}}
+        self.assertIsNotNone(self.check())
+        self.assertEqual(self.s['tasks']['43']['status'],{'Stashed':{'enqueue_at':None}})
     def test_running(self):
         self.task['status']={'Running':{}};self.assertIsNone(self.check())
     def test_generation_mismatch(self):
@@ -65,6 +92,61 @@ class Recovery(unittest.TestCase):
     def test_missing_own_process(self):
         with patch.object(rec.subprocess,'check_output',return_value='999 1 999 S Tue Dec 15 00:00:00 2026'):
             with self.assertRaises(ValueError):rec.snapshot()
+    def recover_or_inspect(self, operation):
+        with patch.object(r,'S',self.root),patch.object(r,'START',self.root/'start.lock'),patch.object(r,'state',return_value=self.s),patch.object(rec,'snapshot',return_value=self.rows),r.Gate():
+            return operation()
+    def test_readonly_classifies_detached_reused_and_relative_without_writes(self):
+        self.rows.update({100:(1,100,'reused','S'),103:(1,103,'birth','S'),888:(1,103,'unknown','S')})
+        with patch.object(r,'S',self.root),patch.object(r,'state',return_value=self.s),patch.object(rec,'snapshot',return_value=self.rows),patch.object(r.os,'kill',side_effect=AssertionError('inspection must never signal')):
+            before={p.name:p.read_bytes() for p in self.root.iterdir()}
+            self.assertEqual(rec.inspect(self.token),{'status':'held','reason':'residual_process_evidence',
+                'task':'42','reused_pids':[100],'observed_detached_pids':[103],'residual_pids':[100,103,888]})
+            del self.rows[100],self.rows[103],self.rows[888]
+            self.assertEqual(rec.inspect(self.token),{'status':'observed','reason':'needs_two_locked_samples','task':'42'})
+            self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.iterdir()})
+    def test_wrong_lease_mode_stays_held(self):
+        self.path.chmod(0o644)
+        self.assertEqual(self.recover_or_inspect(rec.recover_locked),[])
+        self.assertTrue(self.path.is_file())
+    def test_conflicting_birth_stays_held(self):
+        self.lease['known']['101']='different'
+        self.assertIsNone(self.check())
+    def test_recovery_intent_creation_failure_preserves_original_lease(self):
+        original=self.path.read_bytes()
+        with patch.object(r,'sync_directory',side_effect=OSError('intent fsync failed')):
+            self.assertEqual(self.recover_or_inspect(rec.recover_locked),[])
+        self.assertEqual(original,self.path.read_bytes())
+        with patch.object(r,'S',self.root):
+            self.assertTrue(rec._recovery_journal(self.token).is_file())
+            with self.assertRaisesRegex(r.Deferred,'emergency'):
+                r.check_emergency()
+    def test_archive_fsync_and_failed_recheck_hold_even_when_original_path_gone(self):
+        original=self.path.read_bytes();real_sync=r.sync_directory
+        def fail_after_rename(path):
+            if not self.path.exists():raise OSError('archive directory fsync failed')
+            return real_sync(path)
+        with patch.object(r,'sync_directory',side_effect=fail_after_rename):
+            self.assertEqual(self.recover_or_inspect(rec.recover_locked),[])
+        self.assertFalse(self.path.exists())
+        archives=[p for p in self.root.glob('*recovered*.json') if not p.name.endswith('-evidence.json')]
+        self.assertEqual([p.read_bytes() for p in archives],[original])
+        with patch.object(r,'S',self.root),patch.object(r,'state',side_effect=OSError('queue unavailable')):
+            self.assertEqual(rec.inspect(self.token),{'status':'held','reason':'emergency_or_recovery_journal_present'})
+            with self.assertRaisesRegex(r.Deferred,'emergency'):
+                r.final_admission(r.lease_path('another'))
+        self.assertEqual(self.recover_or_inspect(rec.recover_locked),[])
+        self.assertTrue(list(self.root.glob('*recovery-emergency.json')))
+    def test_audit_write_failure_never_removes_source(self):
+        with patch.object(r,'write_lease',side_effect=OSError('audit failing')),patch.object(rec.os,'rename',side_effect=AssertionError('must not rename without audit')):
+            self.assertEqual(self.recover_or_inspect(rec.recover_locked),[])
+        self.assertTrue(self.path.is_file())
+        self.assertTrue(list(self.root.glob('*recovery-emergency.json')))
+    def test_rename_failure_preserves_audit_and_fence(self):
+        with patch.object(rec.os,'rename',side_effect=OSError('archive rename failed')):
+            self.assertEqual(self.recover_or_inspect(rec.recover_locked),[])
+        self.assertTrue(self.path.is_file())
+        self.assertTrue(list(self.root.glob('*recovery-emergency.json')))
+        self.assertEqual(len(list(self.root.glob('*-evidence.json'))),1)
     def test_retry_class(self):
         with self.assertRaises(a.RetryAdmission):a.evaluate('unit',512,10,'/a',[],(8,1,(1,1)))
         with self.assertRaises(r.Deferred) as ctx:a.evaluate('unit',512,10,'/a',[],(18,9,(1,1)))

@@ -34,5 +34,7 @@ This drives the present cooperative supervisor and orphan recovery code,
 not integrated M1 ledger/dispatcher cancellation. It is not a generic
 kill utility, or evidence for cancellation between registration and
 enqueue, dispatcher death, ambiguous native mutations, timing against
-other writers, or host reboot. [#7](https://github.com/git-ksk/pueue-admission/issues/7)
-remains open for full integration acceptance.
+other writers, or host reboot. The distinct
+[M1 CI scenarios](native-pueue-testing.md) cover the isolated integration
+acceptance. For detached helpers and recovery faults, see the
+[supervision and orphan evidence guide](supervision-recovery.md).
