@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import uuid
 import time
@@ -23,6 +24,9 @@ CREATE TRIGGER accepted_no_update BEFORE UPDATE ON accepted BEGIN SELECT RAISE(A
 CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append-only events'); END;
 CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append-only events'); END;
 """
+
+MANIFEST_LIMIT = 4096
+MAX_GENERATION = (1 << 63) - 1  # SQLite signed INTEGER
 
 class Held(RuntimeError):
     """Authority unavailable; do not perform external actions."""
@@ -83,10 +87,37 @@ def sync_dir(path):
         os.close(fd)
 
 def valid_uuid(value):
+    if type(value) is not str:
+        raise ValueError('canonical UUIDv4 required')
     parsed = uuid.UUID(value)
     if parsed.version != 4 or str(parsed) != value:
         raise ValueError('canonical UUIDv4 required')
     return value
+
+def valid_fingerprint(value):
+    if type(value) is not str or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+        raise ValueError('SHA-256 fingerprint required')
+    return value
+
+def event_evidence(rid, op, prior, kind, payload, *, allow_accept=False):
+    valid_uuid(rid)
+    valid_uuid(op)
+    if type(prior) is not int or type(kind) is not str or not kind:
+        raise ValueError('invalid transition')
+    if kind == 'accepted':
+        if not allow_accept or prior != -1:
+            raise ValueError('invalid acceptance generation')
+    elif not 0 <= prior < MAX_GENERATION:
+        raise ValueError('invalid prior generation')
+
+    encoded = canonical(payload)
+    snapshot = json.loads(encoded)
+    if kind == 'accepted':
+        if type(snapshot) is not dict or snapshot.keys() != {'fingerprint'}:
+            raise ValueError('invalid acceptance payload')
+        valid_fingerprint(snapshot['fingerprint'])
+    generation = prior + 1
+    return (rid, generation, kind, encoded, digest([op,rid,generation,kind,snapshot]))
 
 class Ledger:
     def __init__(self, root, namespace, *, budget=10):
@@ -165,27 +196,56 @@ class Ledger:
         except sqlite3.Error as exc:
             raise CommitUncertain('resolve original operation') from exc
 
-    def fence_offline(self):
-        """Permanent fence; caller must first stop and drain external owners."""
-        fd = os.open(self.root / 'authority.lock', os.O_RDONLY | os.O_NOFOLLOW)
+    def read_manifest(self):
+        """Check the authoritative manifest without opening the database."""
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            temp = self.root / ('manifest-' + str(uuid.uuid4()))
-            with temp.open('x', encoding='utf-8') as stream:
-                stream.write(canonical({'namespace': self.namespace, 'fenced': True}))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp,self.manifest)
-            sync_dir(self.root)
-        finally:
-            os.close(fd)
+            fd = os.open(self.manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError('manifest is not a regular file')
+                raw = stream.read(MANIFEST_LIMIT + 1)
+            if len(raw) > MANIFEST_LIMIT:
+                raise ValueError('manifest too large')
+            manifest = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
+            if (type(manifest) is not dict or manifest.keys() != {'namespace','fenced'}
+                    or type(manifest['fenced']) is not bool):
+                raise ValueError('invalid manifest schema')
+            if valid_uuid(manifest['namespace']) != self.namespace:
+                raise Held('manifest namespace mismatch')
+            return manifest
+        except (OSError, ValueError, RecursionError) as exc:
+            raise Held('invalid authority manifest') from exc
+
+    def fence_offline(self):
+        """Permanently fence a verified namespace after stopping external owners."""
+        try:
+            fd = os.open(self.root / 'authority.lock', os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise Busy('authority maintenance') from exc
+                # The separately retained manifest is authoritative. The
+                # database may be missing during recovery; do not create or
+                # replace authority on the basis of an unverified manifest.
+                manifest = self.read_manifest()
+                manifest['fenced'] = True
+                temp = self.root / ('manifest-' + str(uuid.uuid4()))
+                with temp.open('x', encoding='utf-8') as stream:
+                    stream.write(canonical(manifest))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp,self.manifest)
+                sync_dir(self.root)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise Held('authority fence unavailable') from exc
 
     def verify(self, conn):
         try:
-            manifest = json.loads(self.manifest.read_text(encoding='utf-8'), object_pairs_hook=unique_object)
-            if set(manifest) != {'namespace','fenced'} or valid_uuid(manifest['namespace']) != self.namespace:
-                raise Held('manifest namespace mismatch')
-            if manifest['fenced'] is not False:
+            manifest = self.read_manifest()
+            if manifest['fenced']:
                 raise Held('namespace fenced')
             if conn.execute('SELECT namespace,version FROM meta').fetchall() != [(manifest['namespace'], 1)]:
                 raise Held('namespace/schema mismatch')
@@ -216,8 +276,7 @@ class Ledger:
     def accept(self, rid, fingerprint, op):
         valid_uuid(rid)
         valid_uuid(op)
-        if not isinstance(fingerprint, str) or len(fingerprint) != 64 or any(c not in '0123456789abcdef' for c in fingerprint):
-            raise ValueError('SHA-256 fingerprint required')
+        valid_fingerprint(fingerprint)
         with self.connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
             self.verify(conn)
@@ -246,43 +305,36 @@ class Ledger:
 
     def transition(self, rid, op, prior, kind, payload):
         """Ledger-only transition primitive; callers must enforce state policy."""
-        valid_uuid(rid)
-        valid_uuid(op)
-        if type(prior) is not int or prior < 0 or type(kind) is not str or not kind or kind == 'accepted':
-            raise ValueError('invalid transition')
-        encoded = canonical(payload)
-        checksum = digest([op,rid,prior+1,kind,json.loads(encoded)])
+        expected = event_evidence(rid, op, prior, kind, payload)
+        _, generation, _, encoded, checksum = expected
         with self.connection() as conn:
             conn.execute('BEGIN IMMEDIATE')
             self.verify(conn)
             existing = conn.execute('SELECT id,generation,kind,payload,digest FROM events WHERE op=?', (op,)).fetchone()
             current = conn.execute('SELECT generation,op FROM projection WHERE id=?', (rid,)).fetchone()
             if existing:
-                if existing == (rid,prior+1,kind,encoded,checksum) and current == (prior+1,op):
+                if existing == expected and current == (generation,op):
                     return 'committed'
                 raise Held('operation or generation conflict')
             if current is None or current[0] != prior:
                 raise Held('prior generation mismatch')
             conn.execute('INSERT INTO events VALUES (?,?,?,?,?,?)',
-                         (op,rid,prior+1,kind,encoded,checksum))
+                         (op,rid,generation,kind,encoded,checksum))
             conn.execute('UPDATE projection SET generation=?,op=? WHERE id=?',
-                         (prior+1,op,rid))
+                         (generation,op,rid))
             self.commit(conn)
             return 'committed'
 
     def resolve(self, rid, op, prior, kind, payload):
         """Read-only exact commit resolution; never performs a native action."""
-        valid_uuid(rid)
-        valid_uuid(op)
-        encoded = canonical(payload)
-        expected = (rid,prior+1,kind,encoded,
-                    digest([op,rid,prior+1,kind,json.loads(encoded)]))
+        expected = event_evidence(rid, op, prior, kind, payload, allow_accept=True)
+        generation = expected[1]
         with self.connection() as conn:
             conn.execute('BEGIN')
             self.verify(conn)
             event = conn.execute('SELECT id,generation,kind,payload,digest FROM events WHERE op=?', (op,)).fetchone()
             current = conn.execute('SELECT generation,op FROM projection WHERE id=?', (rid,)).fetchone()
-            if event == expected and current == (prior+1,op):
+            if event == expected and current == (generation,op):
                 return 'committed'
             if event is None and ((prior == -1 and current is None) or
                                   (current is not None and current[0] == prior)):
