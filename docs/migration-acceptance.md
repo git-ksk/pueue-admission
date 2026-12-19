@@ -67,6 +67,8 @@ every installed caller has migrated.
    native adds, and unchanged protected/manual task identity and state.
    Ambiguous enqueue or completion is a hold. Same-key lookup is only
    status of the existing request, not authorization to run it again.
+   The rehearsal's one-tick release and marker archive are fixture
+   mechanics, not a public unfreeze command or a live procedure.
 4. **Cut back only when proven safe.** Reapply the relevant freeze and
    verify it. Observe the affected route drained again, no unresolved
    registering/dispatching state, terminal task identity and sufficient
@@ -88,6 +90,13 @@ Exit 75, missing receipts, and unknown native history never permit retry
 of a possibly launched payload.
 
 ## Rehearsal acceptance checklist
+
+Use the repository harness with verified matching Pueue 4.0.5 binaries;
+the harness owns its socket, configuration and HOME:
+
+```sh
+python3 -B tools/native-pueue-migration.py --pueue /path/to/pueue --pueued /path/to/pueued
+```
 
 - **Scoped freeze:** existing owned work stays on its original route;
   unknown new keyed requests are refused during a healthy freeze; the
