@@ -70,7 +70,7 @@ class ConfigTests(unittest.TestCase):
         a = {
             "version": 1,
             "paths": {"pueue": "/usr/local/bin/pueue", "disk_volume": "/",
-                      "bin_dir": "/pkg/tools", "audit_log": "/pkg/log path/queue.log"},
+                      "bin_dir": "/pkg/tools", "audit_log": str(self.home / "Library/Logs/queue test.log")},
             "policy": {
                 "class_caps": {"unit": 2, "build": 1},
                 "disk_mib": {"build": 4096},
@@ -82,7 +82,7 @@ class ConfigTests(unittest.TestCase):
         self.write(a)
         c = rc.load_config(self.home)
         self.assertEqual(c.paths.pueue, Path("/usr/local/bin/pueue"))
-        self.assertEqual(c.paths.audit_log, Path("/pkg/log path/queue.log"))
+        self.assertEqual(c.paths.audit_log, self.home / "Library/Logs/queue test.log")
         self.assertEqual(c.paths.bin_dir, Path("/pkg/tools"))
         self.assertEqual(c.paths.disk_volume, Path("/"))
         self.assertEqual(c.paths.state_dir, self.home / ".local/state")
@@ -131,6 +131,26 @@ class ConfigTests(unittest.TestCase):
                        "/opt/bin/./pueue", "/opt/bin/\npueue", "/"):
             with self.subTest(path=unsafe):
                 self.invalid({"version": 1, "paths": {"pueue": unsafe}})
+
+    def test_selected_tools_logs_and_authority_stay_disjoint(self):
+        log_dir = self.home / "Library/Logs"
+        state_dir = self.home / ".local/state"
+        config_dir = self.path.parent
+        for key, path in (
+            ("audit_log", str(log_dir)),
+            ("audit_log", str(state_dir / "resource-extra-slot.lock")),
+            ("audit_log", str(config_dir / "config.json")),
+            ("audit_log", "/tmp/queue.log"),
+            ("pueue", str(state_dir / "program")),
+            ("pueue", str(log_dir / "program")),
+            ("pueue", str(config_dir / "program")),
+            ("bin_dir", str(state_dir / "bin")),
+            ("bin_dir", str(state_dir.parent)),
+            ("bin_dir", str(config_dir / "bin")),
+            ("bin_dir", str(log_dir)),
+        ):
+            with self.subTest(key=key, path=path):
+                self.invalid({"version":1, "paths":{key:path}})
 
     def test_no_weakened_or_inconsistent_policy(self):
         for invalid_policy in (

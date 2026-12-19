@@ -146,6 +146,10 @@ def _absolute(value, *, root_ok=False):
     return Path(value)
 
 
+def _overlaps(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+
 def _integer(value, lo, hi):
     if type(value) is not int or not lo <= value <= hi:
         raise invalid()
@@ -166,7 +170,17 @@ def _parse(data, default):
     old_paths, old = default.paths, default.policy
     raw_paths = _object(root.get("paths", {}), ("bin_dir", "pueue", "audit_log", "disk_volume"))
     paths = replace(old_paths, **{key: _absolute(value, root_ok=key == "disk_volume") for key, value in raw_paths.items()})
-    if paths.state_dir == paths.bin_dir or paths.pueue == paths.audit_log:
+    # HOME authority, executable search, and writable audit logs are
+    # separate. This is the lexical check; the configured audit writer also
+    # establishes ownership and identity of its actual filesystem targets.
+    home = old_paths.state_dir.parent.parent
+    state = old_paths.state_dir
+    config_dir = home / ".config/pueue-admission"
+    log_dir = old_paths.audit_log.parent
+    if (log_dir not in paths.audit_log.parents
+        or any(_overlaps(paths.bin_dir, item) for item in (state, config_dir, log_dir))
+        or any(_overlaps(paths.pueue, item) for item in (state, config_dir, log_dir))
+        or paths.pueue == paths.bin_dir):
         raise invalid()
 
     raw_policy = _object(root.get("policy", {}), ("class_caps", "disk_mib", "free_floor_gib", "thresholds", "review_profile"))
