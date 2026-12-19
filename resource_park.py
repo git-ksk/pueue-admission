@@ -3,6 +3,7 @@ No restart command, no queue reset, no automatically adopted manual stashes.
 """
 import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib
 import resource_runtime as rt, resource_admission as ad, resource_dispatch as dispatch
+import resource_markers as markers
 AUTO_INTAKE=rt.S/'resource-auto-intake-enabled'; MAX_PARKED=32
 REGISTRATION=rt.S/'resource-park-registration.json'
 ROOT=rt.S/'resource-parked'; JOURNAL=rt.S/'resource-park-reconcile.json'; FREEZE=rt.S/'resource-park-dispatch-frozen'; P='/opt/homebrew/bin/pueue'
@@ -74,7 +75,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
 def intake_enabled():
  # Deliberate freeze returns ordinary submissions to the old route. Unknown
  # marker state is an error, never an implicit route change.
- return rt.exists_strict(AUTO_INTAKE) and not rt.exists_strict(FREEZE)
+ return markers.present(AUTO_INTAKE) and not markers.present(FREEZE)
 
 def should_park(kind,disk,floor,cwd,s,records):
  # Preserve low latency for immediately admissible jobs. Older parked work
@@ -180,13 +181,13 @@ def reconciled_snapshot(records):
 def tick():
  with rt.lock(rt.S/'resource-park-controller.lock'),tick_budget():
   # No expensive Pueue snapshot if registry has no work.
-  if rt.exists_strict(FREEZE):return None
+  if markers.present(FREEZE):return None
   if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
   if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
   records=read()
   if not any(r['phase']=='parked' for r in records.values()):return None
   with rt.Gate(wait=1):
-   if rt.exists_strict(FREEZE):return None
+   if markers.present(FREEZE):return None
    if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
    records=read()
    if sum(r['phase']=='parked' for r in records.values())>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
@@ -236,10 +237,11 @@ def main():
    save(a.id,{**r,'phase':'revoked','authorized':False})
   print('Automation authorization revoked; queue unchanged')
  elif a.action=='freeze':
-  with rt.Gate(wait=30):
-   if not rt.exists_strict(FREEZE):
-    fd=os.open(FREEZE,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,'w') as f:f.write('frozen\n');f.flush();os.fsync(f.fileno())
+  try:
+   with rt.Gate(wait=30):
+    markers.ensure_frozen(FREEZE, 'frozen\n')
+  except rt.Deferred as exc:
+   raise SystemExit(rt.refuse(exc)) from None
   print('Parked dispatch frozen; existing jobs untouched')
  else:
   with rt.Gate(wait=10):

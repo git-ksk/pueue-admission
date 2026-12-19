@@ -2,6 +2,7 @@
 """Local admission and submission for Pueue; no project dependencies."""
 import argparse, fcntl, json, os, pathlib, subprocess, sys, time, uuid, hashlib, contextlib
 import resource_runtime as rt
+import resource_markers as markers
 import resource_admission as ad
 import resource_recovery as recovery
 import resource_waiting as waiting
@@ -99,10 +100,7 @@ def main():
     if a.kind=='freeze-build':
         if cmd:ap.error('freeze-build takes no command')
         with rt.Gate(wait=30):
-            p=rt.S/'resource-build-route-frozen'
-            if not rt.exists_strict(p):
-                fd=os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-                with os.fdopen(fd,'w') as f:f.write('frozen '+str(time.time())+'\n');f.flush();os.fsync(f.fileno())
+            markers.ensure_frozen(rt.S/'resource-build-route-frozen', 'frozen '+str(time.time())+'\n')
             print('Dedicated build routing frozen; existing tasks unchanged')
         return 0
     if not cmd:ap.error('command required after --')

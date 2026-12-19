@@ -72,3 +72,23 @@ Expose logical outcome, cancellation, current/prior native attempts, launch evid
 - Registration uses a durable intent and a unique attempt token before invoking native add. Only a fresh intent whose external action has provably not begun may initiate registration. After any uncertain invocation, reconcile against a complete authoritative native snapshot using token, immutable payload and creation identity; exactly one verified match may be adopted. Zero or multiple matches, incomplete history or ambiguous evidence require a hold, not another add. A crash between intent and invocation is conservatively ambiguous unless durable evidence proves otherwise.
 - Matching repeated requests return existing identity only within the supported identity lifetime. Expired namespaces return a typed expired_identity rejection, never acceptance or a new attempt. A genuinely new request requires an explicitly new identity. Exact CLI exit mapping remains an approval gate.
 - The shared gate protects individual state transitions, not the entire payload lifetime. Persist intent before external actions, reconcile under the gate, and release before admission waiting or backoff. At launch, retain the existing pre-spawn durable launch boundary, final-admission and launch-serialization checks; after spawning, release the gate once durable running ownership is established, before waiting for payload completion. Reacquire for terminal reconciliation and reservation release. Specify and test lock ordering and bounded acquisition before implementation; no blocking per-attempt lock acquisition while holding the shared gate.
+
+## Operator markers in the existing pilot
+
+The read-only overlap and keyed-intake opt-ins use the presence of an
+operator-owned marker; the build-route and parked-dispatch freeze markers use
+the same file contract. Contents are not authorization data and are never
+read. Keep each marker a single-linked regular file owned by the invoking
+account, with mode 0600 (or 0400 for an existing marker) in its owned state
+directory, which must not be writable by other accounts. Update policy under
+the start gate. A clean missing entry is different from unreadable, unsafe or
+changing metadata: an invalid opt-in never grants permission and an invalid
+freeze never authorizes resuming. An already recorded matching keyed request
+can still be looked up; it is not a new authorization.
+
+Freeze actions create a new marker only when it is absent, and do not overwrite
+or silently accept questionable state. If inspection is required, keep
+existing jobs untouched and check the state directory, the intended operator
+setting and any in-progress migration before restoring a private marker under
+the gate. This is cooperative local state, not an operating-system access
+control boundary for processes running as the same account.
