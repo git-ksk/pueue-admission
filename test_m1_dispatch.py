@@ -11,6 +11,9 @@ from resource_ledger import CommitUncertain, Ledger, digest
 from resource_m1_dispatch import dispatch_once
 
 
+TIME = "2026-01-01T00:00:03+00:00"
+
+
 def ident():
     return str(uuid.uuid4())
 
@@ -46,7 +49,7 @@ class PrivateAuthority:
         assert self.depth == 1 and incarnation == self.incarnation
         self.calls.append(target)
         self.before_enqueue()
-        self.tasks[target]["status"] = {"Queued": {}}
+        self.tasks[target]["status"] = {"Queued": {"enqueued_at": TIME}}
         return True
 
 
@@ -147,6 +150,33 @@ class M1Dispatch(unittest.TestCase):
         self.stashed(label=label)
         second = self.stashed("1", label=label)
         self.assert_ambiguous_ledger_ownership(second)
+
+    def test_unrelated_timed_stash_and_malformed_states_are_not_idle(self):
+        rid = self.stashed()
+        self.stashed("1")
+        for status in (
+            {"Stashed": {"enqueue_at": TIME}},
+            {"Stashed": {}},
+            {"Done": {"result": "Success"}},
+            {"Done": {"enqueued_at": TIME, "start": TIME, "end": TIME, "result": {"Failed": True}}},
+            {"Locked": {"previous_status": {"Stashed": {"enqueue_at": None}}}},
+        ):
+            with self.subTest(status=status):
+                self.authority.tasks["1"]["status"] = status
+                self.assertEqual(self.dispatch(rid), ("hold", "dispatch_unproven"))
+                self.assertEqual(self.phase(rid)[0], "stashed")
+                self.assertEqual(self.authority.calls, [])
+
+    def test_other_valid_terminal_and_indefinite_stash_do_not_occupy_slot(self):
+        rid = self.stashed()
+        self.stashed("1")
+        self.stashed("2")
+        done = {"enqueued_at": TIME, "start": TIME, "end": TIME, "result": {"Failed": 1}}
+        self.authority.tasks["2"]["status"] = {"Done": done}
+        self.assertEqual(self.dispatch(rid).outcome, "observed")
+        self.assertEqual(self.authority.calls, ["0"])
+        self.assertEqual(self.authority.tasks["1"]["status"], {"Stashed": {"enqueue_at": None}})
+        self.assertEqual(self.authority.tasks["2"]["status"], {"Done": done})
 
     def test_receipt_mismatch_with_older_intent_never_enqueues(self):
         rid = self.stashed(bad_intent=True)

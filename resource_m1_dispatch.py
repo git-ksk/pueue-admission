@@ -11,9 +11,48 @@ import uuid
 from resource_ledger import Held, digest, unique_object, valid_uuid
 
 _STASH = {"Stashed": {"enqueue_at": None}}
-_INACTIVE = {"Done", "Stashed"}
 _PLAN_FIELDS = {"argv", "cwd", "group", "label", "token", "started_at", "native_id", "created_at"}
 _ID = re.compile(r"0|[1-9][0-9]*", re.ASCII)
+_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                    r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+_TERMINAL_RESULTS = {"Success", "Killed", "Errored", "DependencyFailed"}
+_STATUS_FIELDS = {
+    "Queued": {"enqueued_at"},
+    "Running": {"enqueued_at", "start"},
+    "Paused": {"enqueued_at", "start"},
+    "Done": {"enqueued_at", "start", "end", "result"},
+}
+
+
+def timestamp(value):
+    if type(value) is not str or not _STAMP.fullmatch(value):
+        raise ValueError("invalid Pueue timestamp")
+    return datetime.fromisoformat(value)
+
+
+def native_status(status):
+    """Validate pinned 4.0.5 status, with no timed or unknown stash allowed."""
+    if type(status) is not dict or len(status) != 1:
+        raise ValueError("invalid Pueue status")
+    name, payload = next(iter(status.items()))
+    if status == _STASH:
+        return name
+    if name not in _STATUS_FIELDS or type(payload) is not dict or set(payload) != _STATUS_FIELDS[name]:
+        raise ValueError("unsafe or incomplete Pueue status")
+    for key in _STATUS_FIELDS[name] - {"result"}:
+        timestamp(payload[key])
+    if name == "Done":
+        result = payload["result"]
+        if type(result) is str and result in _TERMINAL_RESULTS:
+            return name
+        if type(result) is dict and set(result) == {"Failed"}:
+            code = result["Failed"]
+            if type(code) is int and -(2**31) <= code < 2**31 and code != 0:
+                return name
+        if type(result) is dict and set(result) == {"FailedToSpawn"} and type(result["FailedToSpawn"]) is str:
+            return name
+        raise ValueError("invalid Pueue terminal result")
+    return name
 
 
 class DispatchResult(NamedTuple):
@@ -44,8 +83,8 @@ class Stash:
                 not _ID.fullmatch(raw["native_id"])):
             raise Held("invalid stash identity")
         valid_uuid(raw["token"])
-        start, created = (datetime.fromisoformat(raw[k]) for k in ("started_at", "created_at"))
-        if start.utcoffset() is None or created.utcoffset() is None or not start <= created:
+        start, created = (timestamp(raw[k]) for k in ("started_at", "created_at"))
+        if start > created:
             raise Held("invalid stash creation evidence")
         return cls(tuple(argv), raw["cwd"], raw["group"], raw["label"], raw["token"],
                    raw["native_id"], raw["created_at"])
@@ -66,13 +105,10 @@ class Stash:
                         ("command", "original_command", "path", "group", "created_at")) or
                     row["label"] is not None and type(row["label"]) is not str):
                 return False
+            timestamp(row["created_at"])
             status = row["status"]
-            if type(status) is not dict or len(status) != 1:
-                return False
-            name = next(iter(status))
-            if name not in ({"Stashed", "Queued", "Running", "Done", "Paused"}):
-                return False
-            if before and name not in _INACTIVE:
+            name = native_status(status)
+            if before and name not in {"Done", "Stashed"}:
                 return False
             argv = shlex.split(row["command"])
             if ident == self.native_id or row["label"] == self.label or self.token in argv:
