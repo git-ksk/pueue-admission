@@ -123,7 +123,8 @@ after a completed native add but before a receipt transaction. Neither
 covers a still-outstanding transport mutation, a mid-commit process kill,
 sudden host failure, cancellation races, uncertain enqueue with unresolved
 reservation, the production launch boundary, process-ownership
-reconciliation, or lease cleanup. Keep #7 and the rollout gates open.
+reconciliation, or lease cleanup. These registration scenarios alone do not
+satisfy the focused native integration acceptance or the rollout gates.
 
 ### Isolated one-shot dispatcher boundary (partial #7)
 
