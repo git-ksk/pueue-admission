@@ -1,0 +1,138 @@
+# Staged migration, drain and rollback acceptance
+
+This is an acceptance plan for v0.1.0, not an installation recipe or
+authorization to act on a shared or production queue. Run the rehearsal
+only in a private HOME, state directory, configuration and socket with
+a disposable Pueue 4.0.5 daemon. The repository snapshot is not the
+installed deployment. A passing rehearsal is separate from approval to
+switch binaries, paths, installed services, or resource policy.
+
+## Inventory before any switch
+
+Record the producer owner and pause/resume control, entry point and
+version, class/profile, native group and job identity, schedule/callback,
+expected acknowledgment, and state reader for each lane. In private
+evidence, correlate the task's ID and creation time with its
+registration/generation and launch/lease records. Record `unverified`
+when a producer, configuration, or acknowledgment is unknown; do not
+infer absence from an empty poll. Do not record credentials, argv,
+labels, raw paths, environment values, or log bodies in public evidence.
+
+| Lane | Coverage and what must be frozen |
+| --- | --- |
+| Managed unkeyed review/unit and profile review | Repository ordinary submissions use direct native registration and numeric IDs. The park freeze is not an intake gate for these callers. Pause each scoped scheduled and on-demand producer at source. Treat the profile opt-in separately: it is not compatible with keyed intake and its marker is not a global freeze. |
+| Managed keyed review/unit and parked dispatcher | A valid park freeze stops new keyed registrations and dispatch ticks; a previously recorded, exactly matching key can still be looked up in a healthy registry. An unresolved registration/reconciliation remains a hold. **Explicit park registration is not frozen**; quiesce its producers as well. A scheduler service being absent in one sample does not establish no future tick. |
+| Dedicated build and compatible heavy build lane | The build-route freeze redirects future build registrations to the compatible heavy lane. Already queued or running jobs are unchanged. Pause producer submissions separately when draining; account for both route generations, not just dedicated builds. |
+| Heavy, emulator, simulator and deployment | Treat as independently scoped producers; neither freeze blocks them. Maintain capacity/overlap rules and separate deployment authorization. No real deployment or privileged workload is suitable as the migration canary. |
+| Legacy Guard/parallel, direct native CLI, callbacks and approved maintenance | These are not governed by the repository freeze markers. Keep unrelated work and its owners' procedures intact; inventory and explicitly pause any producer that can affect the migration namespace. Leave maintenance/callback behavior unchanged. Do not turn a manual stash into managed intake or assume a callback demonstrates launch. |
+| Unknown / external schedules and tool integrations | Obtain an owner-confirmed inventory and pause boundary before switching any real route. Missing authorization, missing evidence, or an unclassified writer to the affected namespace is a **NO-GO**, not permission to stop it. |
+
+A bounded, read-only macOS sample on 2026-12-19 verified installed
+managed submit, status, park and legacy compatibility entry points.
+The local policy records the scoped freeze and compatibility routes plus
+a maintenance exception. Local scheduler metadata showed interval
+registrations for dispatcher and telemetry; it did not verify scheduler
+invocations or all external producers. The installed class limits and
+pilot state were not used as repository release defaults. Automated
+coverage below is for the isolated snapshot, not an attestation that
+every installed caller has migrated.
+
+## Freeze → drain → canary → rollback
+
+1. **Freeze new affected work at the source.** Identify a scoped owner
+   and retained prior implementation/configuration and schema readers.
+   Capture read-only baseline observations: daemon identity/version,
+   affected groups, queue and registry state, launch/lease/recovery
+   evidence, and the identity of manual stashes/unrelated jobs. Then
+   quiesce the affected producers. Apply only the documented scoped
+   freeze interfaces for the rehearsal. Read the resulting state back;
+   an unsafe or unreadable marker, failed durable freeze, or unresolved
+   ambiguity aborts. The freeze marker checks ownership, mode and file
+   identity, not marker contents. Do not pause a whole group or daemon
+   to simulate subset freeze.
+2. **Drain original work under its original owner.** Wait for known
+   accepted work to become terminal and for verified cleanup. Do not
+   cancel, move between groups, delete, enqueue or restart another
+   owner's job. Affected Queued, Running, Paused, unresolved lease,
+   ambiguous registered/dispatched records, or parked work without an
+   owner-approved disposition keep cutback on hold. A controlled
+   fixture may authorize one explicitly chosen deferred request later
+   as the canary, never the whole backlog. Manual stashes need not drain;
+   verify identity and state unchanged, and keep unrelated jobs under
+   their owners' controls. Choose a bounded observation window; expiry
+   means hold with evidence preserved, not schedule or replay.
+3. **Admit just one canary.** Only after fresh evidence, authorize one
+   harmless owned foreground fixture with a known identity in the
+   intended route; leave affected external producers paused. Match its
+   native job identity, authorization, launch evidence, and actual
+   terminal result. Require exactly one fixture execution, no unexpected
+   native adds, and unchanged protected/manual task identity and state.
+   Ambiguous enqueue or completion is a hold. Same-key lookup is only
+   status of the existing request, not authorization to run it again.
+   The rehearsal's one-tick release and marker archive are fixture
+   mechanics, not a public unfreeze command or a live procedure.
+4. **Cut back only when proven safe.** Reapply the relevant freeze and
+   verify it. Observe the affected route drained again, no unresolved
+   registering/dispatching state, terminal task identity and sufficient
+   evidence for the compatibility reader. Preserve the original
+   namespace and all registry/lease/receipt/retirement records; never
+   reload an old copy of live state or create another request to get
+   past a hold. Exercise the retained compatible route with a *new*
+   harmless fixture only after the prior one is known terminal. Record
+   stable same-key history, no duplicate execution, and unchanged
+   unrelated jobs/stashes. Do not unpause a real producer in the rehearsal.
+
+`resource-status` and `resource-status --json` provide observation, not
+authorization. `NO_FENCE_OBSERVED` does not mean process health or
+admission clearance; a missing/inconsistent sample is not proof of
+absence. Use the [supervision and recovery guide](supervision-recovery.md)
+for unresolved ownership, preserving operator fences. Do not use
+`resource-submit audit` as a read-only probe: it may reconcile leases.
+Exit 75, missing receipts, and unknown native history never permit retry
+of a possibly launched payload.
+
+## Rehearsal acceptance checklist
+
+Use the repository harness with verified matching Pueue 4.0.5 binaries;
+the harness owns its socket, configuration and HOME:
+
+```sh
+python3 -B tools/native-pueue-migration.py --pueue /path/to/pueue --pueued /path/to/pueued
+```
+
+- **Scoped freeze:** existing owned work stays on its original route;
+  unknown new keyed requests are refused during a healthy freeze; the
+  exact existing key remains observable. Record rather than disguise
+  unkeyed/explicit-park bypass of the freeze. Build fallback receives only
+  new affected registrations, never a rewritten old job.
+- **Hold:** known managed queued/running/paused or unresolved work,
+  conflicting or absent identity/receipt evidence, or an interrupted
+  registration prevents a switch. This is separate from a legitimate
+  unrelated manual stash, which remains untouched.
+- **Drain and canary:** original work reaches its authoritative terminal
+  state without re-enqueue; the one canary runs on its original native
+  identity once. Take a fresh observation before any rollback decision.
+- **Rollback rehearsal:** affected lane returns to a retained compatible
+  entry point, not an older binary. A separate new fixture succeeds after
+  drain; historical requests are not replayed. After private daemon
+  restart, prove retry/lookup of terminal history does not run either
+  fixture again. Before/after compare protected task identity and state.
+
+## Evidence and remaining release gates
+
+The [native Pueue checks](native-pueue-testing.md) cover queue transitions,
+daemon restart and no replay; the migration rehearsal additionally exercises
+the staged compatibility boundary. Record baseline and final native
+observations, the exact tested commit and Pueue version, affected route
+and frozen rejection, drain/hold outcomes, fixture execution count,
+compatibility results, and independent review. Preserve originals in the
+private fixture; the public report should use counts/outcomes only.
+
+A graceful restart of the **private Pueue daemon** does not verify
+restart of an installed dispatcher or a Mac reboot. Before any broader
+rollout the maintainer must separately approve and verify all real
+producers, actual workload canaries and host restart, deployment
+authorization, binary/configuration rollback with compatible state
+readers, and the remaining admission/fairness/release gates. A
+compatible-route rehearsal is not proof of safe in-place downgrade or
+a production rollout GO.

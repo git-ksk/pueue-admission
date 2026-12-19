@@ -30,6 +30,6 @@ Account for queued and starting reservations across classes as well as active le
 
 ## Dependencies and priority
 
-P0: #4 and #5 define the admission contract together; #6 builds on that contract. #7 and #8 validate and harden it, with #9 gating migration. Integration tests should begin alongside M1. P1: #10 and #11 establish the portable interface; #12 evaluates optional native features and may explicitly defer unsupported features. P2: #13 and #14 gate the initial release. Priority labels describe release work order, not vulnerability severity.
+P0: #4 and #5 define the admission contract together; #6 builds on that contract. #7 and #8 validate and harden it, with [staged migration acceptance](migration-acceptance.md) gating migration (#9). Integration tests should begin alongside M1. P1: #10 and #11 establish the portable interface; #12 evaluates optional native features and may explicitly defer unsupported features. P2: #13 and #14 gate the initial release. Priority labels describe release work order, not vulnerability severity.
 
 GitHub issues track acceptance evidence. Phase completion requires review of the exit criteria, not just closing issues. No target date has been committed.
