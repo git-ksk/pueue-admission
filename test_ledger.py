@@ -22,6 +22,46 @@ class LedgerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ledger.accept(self.rid,digest(['different']),uid())
 
+    def test_acceptance_resolution_requires_exact_evidence(self):
+        payload = {'fingerprint':self.fp}
+        new_request, new_op = uid(), uid()
+        self.assertEqual(self.ledger.resolve(new_request,new_op,-1,'accepted',payload), 'absent')
+        for prior, kind, invalid in [
+            (0, 'accepted', payload),
+            (-2, 'accepted', payload),
+            (-1, 'intent', {}),
+            (-1, 'accepted', {'fingerprint':'not-a-digest'}),
+            (-1, 'accepted', {'fingerprint':self.fp, 'extra':True}),
+            (-1, 'accepted', []),
+        ]:
+            with self.subTest(prior=prior, kind=kind, payload=invalid):
+                with self.assertRaises(ValueError):
+                    self.ledger.resolve(new_request,new_op,prior,kind,invalid)
+        # Well-formed but different evidence is unresolved, not invalid or absent.
+        with self.assertRaises(Held):
+            self.ledger.resolve(self.rid,self.op,-1,'accepted',{'fingerprint':digest(['other'])})
+        self.assertEqual(self.ledger.resolve(self.rid,self.op,-1,'accepted',payload), 'committed')
+
+    def test_transition_rejects_noncanonical_resolution_evidence(self):
+        op = uid()
+        self.ledger.transition(self.rid,op,0,'intent',{})
+        for rid, operation, prior, kind, payload in [
+            (self.rid, op, False, 'intent', {}),
+            (self.rid, op, 0.0, 'intent', {}),
+            (self.rid, op, 1<<63, 'intent', {}),
+            (self.rid, op, 0, 123, {}),
+            (self.rid, op, 0, '', {}),
+            (self.rid, op, 0, 'intent', {1:'bad'}),
+            ('not-a-uuid', op, 0, 'intent', {}),
+            (self.rid, True, 0, 'intent', {}),
+        ]:
+            with self.subTest(rid=rid, operation=operation, prior=prior, kind=kind):
+                with self.assertRaises(ValueError):
+                    self.ledger.transition(rid,operation,prior,kind,payload)
+                with self.assertRaises(ValueError):
+                    self.ledger.resolve(rid,operation,prior,kind,payload)
+        self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}), 'committed')
+
     def test_transition_resolution(self):
         op = uid()
         self.assertEqual(self.ledger.resolve(self.rid,op,0,'intent',{}), 'absent')
@@ -199,6 +239,60 @@ os._exit(92)
         self.ledger.fence_offline()
         with self.assertRaises(Held):
             self.ledger.status(self.rid)
+
+    def test_offline_fence_refuses_wrong_namespace_without_writing(self):
+        original = self.ledger.manifest.read_bytes()
+        names = set(self.ledger.root.iterdir())
+        with self.assertRaisesRegex(Held,'manifest namespace mismatch'):
+            Ledger(self.ledger.root,uid()).fence_offline()
+        self.assertEqual(self.ledger.manifest.read_bytes(), original)
+        self.assertEqual(set(self.ledger.root.iterdir()), names)
+        self.assertEqual(self.ledger.status(self.rid),(self.fp,))
+
+    def test_offline_fence_refuses_missing_or_malformed_authority(self):
+        import json
+        self.ledger.manifest.unlink()
+        with self.assertRaisesRegex(Held,'invalid authority manifest'):
+            self.ledger.fence_offline()
+        self.assertFalse(self.ledger.manifest.exists())
+        for contents in (
+            b'{',
+            json.dumps({'namespace':self.ledger.namespace, 'fenced':0}).encode(),
+            ('{"namespace":"'+self.ledger.namespace+'","fenced":true,"fenced":false}').encode(),
+        ):
+            with self.subTest(contents=contents):
+                self.ledger.manifest.write_bytes(contents)
+                names = set(self.ledger.root.iterdir())
+                with self.assertRaisesRegex(Held,'invalid authority manifest'):
+                    self.ledger.fence_offline()
+                self.assertEqual(self.ledger.manifest.read_bytes(), contents)
+                self.assertEqual(set(self.ledger.root.iterdir()), names)
+
+    def test_offline_fence_refuses_nonregular_authority(self):
+        target = self.ledger.root / 'other-manifest.json'
+        self.ledger.manifest.rename(target)
+        original = target.read_bytes()
+        self.ledger.manifest.symlink_to(target)
+        with self.assertRaisesRegex(Held,'invalid authority manifest'):
+            self.ledger.fence_offline()
+        self.assertTrue(self.ledger.manifest.is_symlink())
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_offline_fence_can_retire_namespace_even_when_db_is_missing(self):
+        import json
+        self.ledger.db.unlink()
+        self.ledger.fence_offline()
+        self.assertEqual(json.loads(self.ledger.manifest.read_bytes()),
+                         {'namespace':self.ledger.namespace,'fenced':True})
+        self.assertFalse(self.ledger.db.exists())
+
+    def test_offline_fence_refuses_while_authority_in_use(self):
+        from resource_ledger import Busy
+        original = self.ledger.manifest.read_bytes()
+        with self.ledger.connection():
+            with self.assertRaises(Busy):
+                self.ledger.fence_offline()
+        self.assertEqual(self.ledger.manifest.read_bytes(), original)
 
     def test_duplicate_manifest_keys(self):
         self.ledger.manifest.write_text('{"namespace":"'+self.ledger.namespace+'","fenced":true,"fenced":false}')

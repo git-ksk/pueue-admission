@@ -162,7 +162,10 @@ A consistent stale backup cannot be detected from its own contents. M1 does
 not support restoring an active namespace from backup. Keep a separately
 managed, non-restored namespace manifest with a durable dirty/restore fence;
 all supported restore operations must first stop intake and launch, drain or
-reconcile ownership and set that fence. Restored databases are inspection-only;
+reconcile ownership and set that fence. Offline fencing requires a valid retained
+manifest for the explicitly selected namespace; it can operate without the
+database but must not recreate or overwrite missing, invalid or mismatched
+authority evidence. Restored databases are inspection-only;
 no automatic reactivation or replay. Recovery requires operator reconciliation
 of every accepted identity against retained evidence, or permanent retirement
 of the namespace. Do not accept old IDs in a new namespace; require explicit
@@ -312,6 +315,9 @@ Each mutation has a unique operation UUID, expected prior generation,
 expected next generation, event type and canonical event digest. Commit event,
 inventory and projection together. On uncertain commit, reopen and verify
 integrity and exact operation/event/projection, not merely request existence.
+The initial acceptance event has generation 0 (prior -1) and carries only
+the request fingerprint. Other events require a nonnegative integer prior
+generation; malformed resolution evidence is not a retry or launch permission.
 If committed, adopt only matching transition; if definitively absent with
 unchanged prior generation, retry the database transition only, never a native
 action. Any other state holds. Before external action, durable intent must
