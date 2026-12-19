@@ -141,3 +141,161 @@ concurrent cancellation, missing receipts, storage failure, detached cleanup,
 payload exit 75, restart and no duplicate launch; #9 drain/rollback acceptance.
 No host reboot, exhaustive race coverage or production safety claim from
 current probes.
+
+## Normative review resolutions (override conflicting earlier wording)
+
+### H1/H2: authoritative ledger and restore
+Use a single SQLite database on local storage, with transactions, rollback
+journal, synchronous=EXTRA, foreign keys and integrity checks. This replaces
+the per-request atomic-file proposal above. Keep immutable accepted-ID rows
+and append-only transition events in the same transaction as projections;
+verify inventory/event/projection consistency before authoritative absence
+or new intake. Never delete accepted IDs. Missing rows, broken event sequence,
+schema mismatch, missing database or failed integrity checks globally fence
+intake and launch. Commit acceptance before output. An uncertain commit is
+resolved by reopening and checking the same ID, never by issuing native add.
+Initialize database and separate namespace manifest only by explicit offline
+operator action; fsync parent directories on creation. Existing runtime
+lease files require file and directory fsync for new-path transitions.
+
+A consistent stale backup cannot be detected from its own contents. M1 does
+not support restoring an active namespace from backup. Keep a separately
+managed, non-restored namespace manifest with a durable dirty/restore fence;
+all supported restore operations must first stop intake and launch, drain or
+reconcile ownership and set that fence. Restored databases are inspection-only;
+no automatic reactivation or replay. Recovery requires operator reconciliation
+of every accepted identity against retained evidence, or permanent retirement
+of the namespace. Do not accept old IDs in a new namespace; require explicit
+caller migration and proof that the requested work is genuinely new.
+Undetectable simultaneous rollback of all evidence is outside the cooperative
+trust model; no claim of protection against arbitrary filesystem rollback.
+Test missing individual rows, truncated events, interrupted commits, missing
+manifest and supported restore procedure. Uncertain storage errors prevent
+external actions until successful authoritative verification.
+
+### H3/H4: native authority and cancellation proof
+Use a dedicated daemon/config/socket/data directory and namespace UUID.
+Only the controller and its supervised worker protocol may mutate managed
+tasks. Operator maintenance must use the same controller fence; no direct
+native mutation, reset or restart during active mutation. Verify daemon PID,
+birth, socket identity and namespace manifest before and after mutation.
+Persist one namespace-wide mutation intent with operation, exact target
+identity, generation and daemon incarnation before invoking CLI. Timeout,
+controller death, daemon identity change or incomplete response retains
+the fence across restart. No further native mutation or maintenance until
+authoritative reconciliation; a timed-out CLI exiting does not prove the
+daemon has stopped processing. If quiescence cannot be proven, hold for
+operator reconciliation. Same-user bypass is unsupported, not prevented by
+a filesystem permission claim. Validate this dedicated namespace in isolation
+before enabling native automation; do not retrofit the live shared daemon.
+
+Initial implementation never removes a cancelled native stash. Retain it
+permanently unauthorized, with cancellation flag and verified stashed identity;
+worker must refuse launch even if externally enqueued. A request may be
+terminal cancelled only if no registration began, or a verified never-launched
+attempt is permanently unauthorized and no mutation is outstanding, or
+launched ownership is terminal and cleanup resolved. Otherwise expose
+cancel_requested plus held/reconciliation reason. Native absence is not
+cancellation proof. Destructive removal is out of scope until a separately
+reviewed removal-intent/evidence protocol exists. Never replace cancelled work.
+
+### H5: cancellation delivery
+Cancel updates the monotonic flag transactionally under the shared gate,
+without taking the attempt lock. The worker owns termination; poll the
+authoritative flag at most every 1s while supervising, and check under gate
+immediately before the irreversible launch boundary. Use a bounded 1s gate
+attempt for polling; failure or unavailable state triggers safe owned shutdown
+and reconciliation, not continued unbounded execution. Re-read generation
+and merge monotonic cancellation on every terminal update; stale writes fail.
+Cancellation after boundary cannot promise prevention of effects. Supervisor
+uses verified owned signaling only; ambiguous detached descendants remain
+fenced. No controller PID-only kill. Test cancellation before registration,
+during uncertain add, dispatch, boundary, supervision and terminal commit.
+
+### H6: ownership transfer
+Stable ownership key = (namespace UUID, request UUID, attempt token, generation).
+Persist reservation before enqueue; never clear it before durable running
+lease. Both records with matching key count once, conservatively using the
+larger resource estimate and union of conflict scopes. A mismatch or unknown
+lease globally fences launch. Worker excludes exactly its own reservation
+during final admission, never other reservations.
+
+| Durable state | Recovery/accounting |
+| --- | --- |
+| Reservation only | Count reservation; reconcile dispatch; no replay |
+| Reservation + launch boundary, no lease | Count reservation; hold uncertain launch |
+| Reservation + matching lease | Count once; lease ownership takes precedence |
+| Lease + converted registry ownership | Count once; verify generation |
+| Terminal result + lease | Count until cleanup proof committed |
+| Cleanup proof + lease | Count until verified lease archive/removal |
+| Cleanup proof + no lease | Release reservation transactionally |
+| Missing/mismatched evidence | Hold; no capacity release |
+
+Commit raw payload result (if observed), supervisor result and cleanup proof
+before lease removal. Archive lease durably, then commit reservation release;
+crash after archive reconciles from retained proof and archive identity.
+Do not infer cleanup from native Done or absence alone. Existing supervisor
+must be adapted to this ordering before new-path execution.
+
+### M1: operation-specific response matrix
+All new-interface parser failures emit one JSON response (including invalid
+UUID with null request_id). Help/version are explicitly non-operation output.
+Reason enums below are normative; no retry with a different ID after uncertainty.
+
+| Operation | Condition | Exit | Outcome / reason |
+| --- | --- | --- | --- |
+| request | committed or matching existing | 0 | current state / accepted or existing |
+| request | invalid input/class/auth/fingerprint/namespace | 2 | rejected / invalid_input, unsupported_class, unauthorized, fingerprint_conflict, namespace_conflict |
+| request | disabled intake or capacity exhausted, proven no commit | 2 | rejected / intake_disabled, capacity_exhausted |
+| status/cancel | healthy authoritative absence | 3 | unknown / unknown_id |
+| status | known identity | 0 | current state / existing |
+| cancel | flag committed | 0 | current state / cancel_requested |
+| cancel | already terminal | 0 | terminal or cancelled / already_terminal |
+| any | busy gate, unavailable authority, uncertain commit | 75 | uncertain / busy, unavailable, commit_uncertain |
+| any | invalid input or expired identity | 2 | rejected / invalid_input, expired_identity |
+
+Known held requests return 0 with held and a stable reason (registration_uncertain,
+dispatch_uncertain, cleanup_unresolved, blocked_by_cleanup, never_launched,
+identity_mismatch, namespace_fenced, storage_fenced). Transport loss remains
+uncertain regardless of exit. Retry rejected capacity/disabled only with the
+same ID after condition changes; invalid input must be corrected without
+changing any already accepted fingerprint.
+
+### M2: compatibility and canonicalization
+New interface identity is namespaced by explicit protocol version and daemon
+namespace, but identical textual IDs in legacy keyed registry are rejected
+on new intake; do not treat namespace separation as permission to duplicate
+work. Migration requires frozen legacy intake, inventory and durable mapping
+of old identities and terminal history; never submit both paths for one job.
+Unknown legacy inventory blocks migration. Canonical JSON UTF-8, compact
+separators, fixed ordered array, no NaN/Infinity; argv and label preserve exact
+Unicode code points, cwd resolved, integers for disk MiB, floor represented
+as integer MiB (reject nonrepresentable input), normalized defaults, explicit
+profile and versioned authorization context. SHA-256 digest; no secret fields.
+
+### M3: launch/result precedence
+Once launch_boundary is committed, even failure before Popen is permanently
+non-replayable uncertainty. Record raw child exit/signal only when observed,
+supervisor exit separately, and cleanup state independently. Unknown child
+result stays unknown; supervisor exit 75 never implies child exit 75.
+Never-launched receipt is permitted only before boundary and with proven
+absence of spawn. Hold-only remains incomplete for #4/#5.
+
+### M4: lock hierarchy and deadlines
+Controller singleton -> shared gate -> nonblocking attempt lock only.
+Worker attempt lock -> shared gate -> launch serialization -> health lock.
+No health-to-launch/gate acquisition; no blocking attempt acquisition under
+gate; cancellation takes gate only; terminal worker takes gate while retaining
+attempt lock, without health/launch locks held. Release inner locks first.
+Intake total deadline 30s, worker transition 10s, dispatcher/reconciliation
+tick 15s, native mutation <=3s within remaining deadline. Use monotonic
+remaining budget, no new external action when exhausted; persist uncertainty
+and release locks on timeout. Storage stalls are not guaranteed interruptible;
+watchdog fences namespace, never assumes rollback or forcibly releases live
+ownership. Reconciliation has its own periodic entrypoint independent of
+dispatch freeze and parked-record count; never clears operator fences.
+Validate actual existing lock acquisition paths before integration.
+
+These resolutions are review candidates, not implementation or rollout
+approval. #6 fairness parameters, legacy inventory, namespace enforcement
+and isolated fault acceptance remain gates. Automatic replacement remains off.
