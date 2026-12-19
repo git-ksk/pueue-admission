@@ -79,7 +79,7 @@ class Stash:
         argv = raw["argv"]
         if (type(argv) is not list or not argv or
                 any(type(arg) is not str for arg in argv) or
-                argv.count(raw["token"]) != 1 or raw["group"] != "default" or
+                argv.count(raw["token"]) != 1 or raw["group"] not in {"default", "unit"} or
                 not _ID.fullmatch(raw["native_id"])):
             raise Held("invalid stash identity")
         valid_uuid(raw["token"])
@@ -96,12 +96,14 @@ class Stash:
         """Require complete fixture queue data and return uniquely owned status."""
         if mode not in {"before", "after", "terminal"}:
             raise ValueError("invalid native observation purpose")
+        groups = {"default", self.group}
         if (type(snapshot) is not dict or type(snapshot["tasks"]) is not dict or
-                type(snapshot["groups"]) is not dict or set(snapshot["groups"]) != {"default"}):
+                type(snapshot["groups"]) is not dict or set(snapshot["groups"]) != groups):
             return None
-        capacity = snapshot["groups"]["default"]["parallel_tasks"]
-        if type(capacity) is not int or capacity != 1:
-            return None
+        for group in groups:
+            capacity = snapshot["groups"][group]["parallel_tasks"]
+            if type(capacity) is not int or capacity != 1:
+                return None
         candidates = []
         for ident, row in snapshot["tasks"].items():
             if (type(ident) is not str or not _ID.fullmatch(ident) or
@@ -109,6 +111,8 @@ class Stash:
                     any(type(row[key]) is not str for key in
                         ("command", "original_command", "path", "group", "created_at")) or
                     row["label"] is not None and type(row["label"]) is not str):
+                return None
+            if row["group"] not in groups:
                 return None
             timestamp(row["created_at"])
             status = row["status"]

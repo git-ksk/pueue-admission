@@ -186,3 +186,33 @@ production supervisor/lease/cleanup protocol (H5/H6), and no never-launched
 release, cross-incarnation recovery, host reboot, automatic scheduler service,
 or capacity policy for other classes is implemented. Keep the broader integration
 gates open; this is not production authorization or an exactly-once guarantee.
+
+### Isolated handoff through the existing supervisor and orphan recovery
+
+The supervised scenario uses the same owned fixture launcher as the native
+cancellation/recovery test. It imports the existing supervisor, lease writes,
+locks, process observations, and orphan recovery. Only the status adapter is
+bound to a private socket; all launcher and lease files are in the private
+configuration and HOME. Both requests use the fixture `unit` group, which has
+one native slot. Existing default-group and standalone recovery cases still run.
+
+After the first managed job launches, the harness observes its real supervisor
+and payload birth identities. A native cancel returns Killed without freeing
+the M1 reservation. The harness records the digest of the actual orphan bytes
+after confirming they belong to that worker, and the original orphan recovery
+archives those exact bytes. Another controller checks the original archive and
+the recovery audit under the real gate and slot lock, completes file and
+directory fsync, and compares the current native status and actual process
+absence against the archived checks. Missing audit or a wrong archived
+generation holds the second job in its original Stashed state. Only the exact
+archive allows a release; the next controller then starts the second supervised
+task once. A private daemon restart does not replay either task or affect an
+unrelated manual stash.
+
+This uses the existing cooperative supervisor in a separately wired test
+namespace, not an installed dispatcher or production release path. It covers an
+already-launched cancellation in the original daemon incarnation only. It does
+not establish safe release against an unknown incarnation, changed kernel
+boot, unobserved detached children, or the never-launched case, and it does not
+install timers, change resource policies, or connect the M1 ledger to live
+intake.

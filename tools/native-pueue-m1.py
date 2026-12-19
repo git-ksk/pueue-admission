@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 from datetime import datetime, timezone
 import json
 import os
@@ -15,16 +16,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[1]))
-from resource_ledger import Ledger, digest, sync_dir, unique_object
+from resource_ledger import Ledger, canonical, digest, sync_dir, unique_object
 from resource_m1_dispatch import dispatch_once, reconcile_terminal
 
 ROOT = Path("/tmp").resolve()
 BRIDGE = runpy.run_path(str(HERE.with_name("native-pueue-restart.py")))
 NativeQueue, require, executable = (BRIDGE[key] for key in ("NativeQueue", "require", "executable"))
+RECOVERY_HARNESS = runpy.run_path(str(HERE.with_name("native-pueue-cancel-recovery.py")))
 
 
 def uuid4():
@@ -130,13 +133,14 @@ def reopen_controller(q, namespace, rid, snapshot):
     return json.loads(result.stdout, object_pairs_hook=unique_object)
 
 
-def registration_intent(ledger, root, marker, *, payload=None):
+def registration_intent(ledger, root, marker, *, payload=None, group="default", command=None):
     rid, token = uuid4(), uuid4()
+    argv = [str(Path(sys.executable).resolve()), "-B", "-c",
+            payload or "import pathlib,sys; pathlib.Path(sys.argv[1]).open('ab').write(b'run\\n')",
+            str(marker), token] if command is None else command(token)
     intent = {
-        "token": token, "label": "fixture-m1-" + token, "cwd": str(root), "group": "default",
-        "argv": [str(Path(sys.executable).resolve()), "-B", "-c",
-                 payload or "import pathlib,sys; pathlib.Path(sys.argv[1]).open('ab').write(b'run\\n')",
-                 str(marker), token],
+        "token": token, "label": "fixture-m1-" + token, "cwd": str(root),
+        "group": group, "argv": argv,
         "started_at": now().isoformat(),
     }
     require(ledger.accept(rid, digest([intent[k] for k in ("cwd", "argv", "group", "label")]),
@@ -401,9 +405,238 @@ class ReservationAuthority(FixtureDispatchAuthority):
         return {"lease_digest": digest(live), "archive_digest": digest(archive)}
 
 
+def observed_file(path):
+    """Read and fsync one owner-only regular fixture receipt."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+                "invalid supervised fixture evidence file")
+        raw = stream.read(64 * 1024 + 1)
+        require(0 < len(raw) <= 64 * 1024, "supervised fixture evidence exceeds bounds")
+        os.fsync(stream.fileno())
+        final = path.lstat()
+        require((info.st_dev, info.st_ino) == (final.st_dev, final.st_ino),
+                "fixture evidence replaced on read")
+    return raw
+
+
+def write_observation(path, payload):
+    """Persist observed fixture evidence; never synthesize a recovery record."""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        stream.write(canonical(payload).encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_dir(path.parent)
+
+
+class SupervisedReservationAuthority(ReservationAuthority):
+    def terminal_cleanup(self, stash, incarnation):
+        q = self.queue
+        require(self.incarnation() == incarnation and stash.group == "unit",
+                "wrong supervised fixture incarnation or group")
+        RECOVERY_HARNESS["private_runtime"](q)
+        rt, recovery = (RECOVERY_HARNESS[k] for k in ("rt", "recovery"))
+        runtime_token = uuid.UUID(stash.token).hex
+        slot = "v2-" + runtime_token
+        live = rt.lease_path(slot)
+        # Locks and process probes are the actual runtime ones, scoped to the
+        # private supervisor directory and the explicit Pueue endpoint.
+        try:
+            with rt.Gate(wait=2), rt.lock(rt.S / ("resource-" + slot + ".lock")):
+                require(not rt.exists_strict(live), "live supervisor lease still present")
+                archives = sorted(rt.S.glob(
+                    f"resource-v2-lease-recovered-{stash.native_id}-{runtime_token}-*.json"))
+                original = [p for p in archives if not p.name.endswith("-evidence.json")]
+                require(len(original) == 1 and len(archives) == 2,
+                        "no unique preserved supervisor archive and recovery audit")
+                archive = original[0]
+                evidence = archive.with_name(archive.stem + "-evidence.json")
+                require(evidence in archives, "native archive/audit pair does not match")
+                original_raw = observed_file(archive)
+                check_digest = hashlib.sha256(original_raw).hexdigest()
+                expected = json.loads(observed_file(q.root / ("supervised-observed-" + stash.token)),
+                                      object_pairs_hook=unique_object)
+                require(expected == {"id": stash.native_id, "created_at": stash.created_at,
+                                     "token": runtime_token, "lease_digest": check_digest},
+                        "archive differs from the recorded original supervisor lease")
+                sync_dir(rt.S)
+                audit = json.loads(observed_file(evidence), object_pairs_hook=unique_object)
+                sample = recovery.check(live, original_raw, rt.state(), recovery.snapshot())
+                require(sample is not None and sample["task"] == stash.native_id
+                        and sample["token"] == runtime_token and sample["result"] == "Killed"
+                        and sample["created_at"] == stash.created_at
+                        and audit.get("archive") == str(archive)
+                        and canonical(audit.get("checks")) == canonical([sample, sample])
+                        and observed_file(archive) == original_raw
+                        and not rt.exists_strict(live),
+                        "current native terminal/absence check does not match durable recovery audit")
+                return {"lease_digest": expected["lease_digest"], "archive_digest": check_digest}
+        except rt.Deferred as exc:
+            raise RuntimeError("runtime cleanup still fenced") from exc
+
+
+def exercise_supervised_reservation(q):
+    q.verify_versions()
+    q.start()
+    require(q.tasks() == {}, "new isolated queue was not empty")
+    q.cli("parallel", "1")
+    q.cli("group", "add", "unit", "--parallel", "1")
+    before = Path.cwd()
+    os.chdir(q.root)
+    try:
+        RECOVERY_HARNESS["private_runtime"](q)
+        wrapper = RECOVERY_HARNESS["configure_fixture"](q)
+        rt, recovery, ad = (RECOVERY_HARNESS[k] for k in ("rt", "recovery", "ad"))
+        ns = uuid4()
+        ledger = Ledger.initialize(q.root / "ledger", ns)
+
+        def register(seconds):
+            def command(token):
+                return [str(wrapper), "v2-run", "--class", "unit", "--token", uuid.UUID(token).hex,
+                        "--disk-mib", "32", "--min-free-gib", "10", "--", token]
+            req, row, token = register_owned_stash(
+                q, ledger, None, group="unit", command=command)
+            native_token, jid = uuid.UUID(token).hex, str(row["id"])
+            require(ad.task_info(row) == ("unit", native_token, 32, 10),
+                    "managed fixture is not recognized by runtime recovery")
+            (q.root / (native_token + "-native-task.json")).write_text(json.dumps({
+                "id": jid, "token": native_token, "seconds": seconds,
+                "created_at": row["created_at"],
+            }), encoding="utf-8")
+            return req, row, token, native_token, jid
+
+        req_a, row_a, token_a, native_a, jid_a = register(10)
+        req_b, row_b, _, native_b, jid_b = register(0)
+        observed = q.root / ("supervised-observed-" + token_a)
+        slot_a = "v2-" + native_a
+        lease_a = rt.lease_path(slot_a)
+        ran_a = q.root / (native_a + "-launch-marker")
+        ran_b = q.root / (native_b + "-launch-marker")
+        manual = q.add("/usr/bin/true", options=("--stashed", "--group", "unit"))
+        manual_row = q.status(manual, "Stashed")
+
+        def b_held():
+            return (run_dispatcher(q, ns, req_b, "supervised-dispatch") ==
+                    ["hold", "dispatch_unproven", 0]
+                    and q.status(jid_b, "Stashed") == row_b
+                    and not ran_b.exists())
+
+        require(run_dispatcher(q, ns, req_a, "supervised-lose_ack") ==
+                ["hold", "dispatch_uncertain", 1], "A dispatch did not retain its durable intent")
+        q.status(jid_a, "Running")
+
+        def running_lease():
+            try:
+                doc = json.loads(lease_a.read_bytes())
+            except FileNotFoundError:
+                return None
+            return doc if doc["phase"] == "running" and doc.get("leader_birth") and ran_a.exists() else None
+
+        original_live = BRIDGE["wait_for"](running_lease, "actual runtime lease not observed")
+        require(original_live["task"] == jid_a and original_live["created_at"] == row_a["created_at"]
+                and rt.health_live(slot_a) and b_held(),
+                "A lease ownership or B native stash not established")
+        q.cli("kill", jid_a)
+        terminal_a = q.status(jid_a, "Done", "Killed")
+        require(run_dispatcher(q, ns, req_a, "supervised-reconcile") ==
+                ["hold", "terminal_unproven", 0] and b_held(),
+                "native cancellation alone released A reservation")
+
+        # Preserve the exact actual orphan (already recorded as running before
+        # the kill). Check eligibility under the original runtime gate and slot.
+        with rt.Gate(wait=2):
+            deadline = time.monotonic() + 12
+            while True:
+                try:
+                    with rt.lock(rt.S / ("resource-" + slot_a + ".lock")):
+                        raw = observed_file(lease_a)
+                        verified = recovery.check(lease_a, raw, rt.state(), recovery.snapshot())
+                        if verified:
+                            owned = json.loads(raw, object_pairs_hook=unique_object)
+                            require(verified["task"] == jid_a and verified["created_at"] == row_a["created_at"]
+                                    and all(owned[k] == original_live[k] for k in (
+                                        "pgid", "supervisor", "supervisor_birth", "leader_birth")),
+                                    "post-cancel orphan did not match observed worker ownership")
+                            write_observation(observed, {"id": jid_a, "created_at": row_a["created_at"],
+                                                         "token": native_a,
+                                                         "lease_digest": hashlib.sha256(raw).hexdigest()})
+                            break
+                except rt.LockBusy:
+                    pass
+                require(time.monotonic() < deadline, "actual supervised orphan never became recoverable")
+                time.sleep(0.15)
+            require(recovery.recover_locked() == [jid_a], "runtime did not archive the exact orphan")
+
+        leaves = sorted(rt.S.glob(f"resource-v2-lease-recovered-{jid_a}-{native_a}-*.json"))
+        require(len(leaves) == 2, "runtime archive and audit incomplete")
+        archive, audit = (next(p for p in leaves if p.name.endswith(("-evidence.json" if evidence else ".json"))
+                               and (evidence or not p.name.endswith("-evidence.json")))
+                          for evidence in (False, True))
+
+        # Negative neighbors are deliberate fixture-only removals/corruptions,
+        # restored without rewriting the real evidence from recovery.
+        def reject_without(path, wrong=None):
+            backup = path.with_name(path.name + ".fixture-backup")
+            path.rename(backup)
+            try:
+                if wrong is not None:
+                    write_observation(path, wrong)
+                require(run_dispatcher(q, ns, req_a, "supervised-reconcile") ==
+                        ["hold", "terminal_unproven", 0] and b_held(),
+                        "missing or mismatched runtime evidence released A")
+            finally:
+                if wrong is not None:
+                    path.unlink()
+                backup.rename(path)
+                sync_dir(path.parent)
+
+        reject_without(audit)
+        bad = json.loads(raw, object_pairs_hook=unique_object)
+        # Keep valid runtime-shaped fields, but change one instance identity.
+        # The real archive's raw digest and audit cannot authorize this copy.
+        bad["created_at"] = row_b["created_at"]
+        if bad["created_at"] == row_a["created_at"]:
+            bad["created_at"] = "2026-01-01T00:00:00+00:00"
+        # The true runtime lease includes a floating wall clock, not accepted
+        # by the M1 canonical value schema; encode only this deliberately bad
+        # test copy with ordinary JSON.
+        bad.pop("time", None)
+        reject_without(archive, bad)
+        require(run_dispatcher(q, ns, req_a, "supervised-reconcile") ==
+                ["released", "terminal_verified", 0], "exact actual supervisor archive did not authorize release")
+        require(run_dispatcher(q, ns, req_b, "supervised-dispatch") ==
+                ["observed", "reservation_retained", 1], "B did not start its original owned stash")
+        terminal_b = q.status(jid_b, "Done", "Success")
+        require(terminal_b["created_at"] == row_b["created_at"]
+                and ran_a.read_bytes() == b"run\n" and ran_b.read_bytes() == b"run\n"
+                and not rt.lease_path("v2-" + native_b).exists()
+                and q.status(manual, "Stashed") == manual_row,
+                "supervised B, A, or unrelated manual stash changed identity")
+        evidence = projection(ledger, req_a)[2]["archive"]
+        require(evidence["archive_digest"] == evidence["lease_digest"] ==
+                hashlib.sha256(raw).hexdigest(),
+                "reservation release did not persist the real archived lease digest")
+        q.stop()
+        q.start()
+        require(run_dispatcher(q, ns, req_a, "supervised-dispatch")[0] == "hold"
+                and run_dispatcher(q, ns, req_b, "supervised-reconcile")[0] == "hold"
+                and q.tasks() == {jid_a: terminal_a, jid_b: terminal_b, manual: manual_row}
+                and ran_a.read_bytes() == b"run\n" and ran_b.read_bytes() == b"run\n",
+                "private reboot replayed an owned task or changed the manual stash")
+        q.stop()
+    finally:
+        os.chdir(before)
+
+
 def dispatch_controller(root, namespace, rid, client, daemon_pid, starts, action):
     q = ControllerQueue(root, client, daemon_pid, starts)
-    authority = ReservationAuthority(q, lose_enqueue_reply=action == "lose_ack")
+    supervised = action.startswith("supervised-")
+    if supervised:
+        action = action.removeprefix("supervised-")
+    cls = SupervisedReservationAuthority if supervised else ReservationAuthority
+    authority = cls(q, lose_enqueue_reply=action == "lose_ack")
     ledger = Ledger(root / "ledger", namespace)
     if action == "reconcile":
         result = reconcile_terminal(ledger, rid, authority=authority)
@@ -417,12 +650,14 @@ def run_dispatcher(q, namespace, rid, action="dispatch"):
     child = subprocess.run(
         [sys.executable, "-B", str(HERE), "--dispatch-controller", namespace, rid,
          q.client, str(q.child.pid), str(q.starts), action],
-        cwd=q.root, env=q.env, capture_output=True, text=True, timeout=14, check=True)
+        cwd=q.root, env=q.env, capture_output=True, text=True, timeout=14, check=False)
+    require(child.returncode == 0, "private dispatcher exited: " + child.stderr.strip()[-1500:])
     return json.loads(child.stdout, object_pairs_hook=unique_object)
 
 
-def register_owned_stash(q, ledger, marker, *, payload=None):
-    rid, intent = registration_intent(ledger, q.root, marker, payload=payload)
+def register_owned_stash(q, ledger, marker, *, payload=None, group="default", command=None):
+    rid, intent = registration_intent(
+        ledger, q.root, marker, payload=payload, group=group, command=command)
     jid = q.add(*intent["argv"], options=("--stashed", "--group", intent["group"],
                                          "--label", intent["label"]))
     row = q.status(jid, "Stashed")
@@ -674,6 +909,9 @@ def main():
         (exercise_durable_capacity, "two fixture requests, fresh controllers, lost dispatch reply, "
          "native cancellation and archived fixture cleanup released only the original reservation; "
          "the next stash then executed once, with no replay after daemon restart."),
+        (exercise_supervised_reservation, "real supervisor cancellation held the next managed "
+         "stash until its exact fsynced lease archive and recovery audit were verified; "
+         "the next supervised task ran once and the unrelated manual stash was unchanged."),
     ):
         with tempfile.TemporaryDirectory(prefix="pueue-native-", dir=ROOT) as root:
             q = NativeQueue(Path(root).resolve(strict=True), client, daemon)
