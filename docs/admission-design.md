@@ -24,7 +24,7 @@ Count queued/starting reservations and active leases without double counting. Re
 
 ## Acceptance and rollout
 
-First implement and test typed outcomes and durable attempt transitions (#4), then unified intake/profile support (#5), then cross-class reservation and fairness (#6). Test crashes around every persistent intent and external action, cancellation races, native daemon restart, payload exit 75, missing receipts and no duplicate launch in isolated environments (#7/#8). Preserve existing safety thresholds and deploy authorization. No live activation before migration/rollback acceptance (#9).
+Jointly approve the #4/#5 contract (identity, outcomes, cancellation and compatibility), complete native feasibility evidence, and approve the reservation and recovery protocol before runtime implementation. Implement typed outcomes, unified intake/profile support, then cross-class reservation and fairness (#6). Test crashes around every persistent intent and external action, cancellation races, native daemon restart, payload exit 75, missing receipts and no duplicate launch in isolated environments (#7/#8). Preserve existing safety thresholds and deploy authorization. No live activation before migration/rollback acceptance (#9).
 
 ## Self-review refinements and open architecture gates
 
@@ -35,3 +35,27 @@ First implement and test typed outcomes and durable attempt transitions (#4), th
 - Bound repeated prelaunch deferrals with backoff and an explicit reconciliation threshold; never spin or silently discard accepted work. Define bounded bypass and retry policy before implementation.
 - Status must expose logical ID, current native attempt ID, previous attempts, deferral reason and reconciliation state. Native task history remains authoritative for execution; the registry tracks admission intent and identity, not a duplicate execution queue.
 - Complete isolated cancellation and restart transition evidence required by the roadmap before architecture approval. Existing probes do not establish all race guarantees. Treat automatic replacement and compatibility behavior as unresolved gates, not proven capabilities.
+
+## Independent review follow-up: proposed protocol and acceptance gates
+
+### Cleanup and independent reconciliation
+
+Separate payload result, cleanup state and admission outcome. An already-launched attempt with unresolved cleanup is cleanup_unresolved and never replayable. Other accepted requests blocked by that fence remain blocked_by_cleanup, durably stashed; do not report payload failure. A periodic reconciliation tick runs even when dispatch is frozen or no worker can launch, under the shared gate with nonblocking per-attempt locks. It may archive only verified resolved leases; it must not launch payloads, clear unknown ownership, or bypass an emergency fence. Reevaluate admission after reconciliation. Known detached descendants require independently verified signaling authority; numeric PID/PGID alone is insufficient. Unknown descendants remain fenced. Reproduce a detached log collector, unrelated accepted units, daemon restart, verified helper exit and subsequent admission, with zero unauthorized signals, lost requests or replay.
+
+### Versioned caller contract
+
+Proposed v2 opt-in: caller supplies a stable request ID; stdout is one JSON object containing schema_version, request_id, outcome and nullable attempt_id. Exit 0 means durable acceptance (including deferred), not payload success; nonzero distinguishes rejected from uncertain acknowledgment through the typed outcome when available. Transport loss requires lookup or resubmission with the same ID. Existing numeric-ID callers retain existing semantics and cannot opt into automatic replacement implicitly. Define exact exit-code mapping and migration inventory before approval. Fingerprint canonical argv, resolved cwd, class, profile, resource estimates, execution options and authorization context; never store secrets in argv. Missing native history requires reconciliation, never replay.
+
+### Durable attempt protocol
+
+Under the gate: durable request -> registration intent -> verified stashed identity -> reservation/dispatch intent -> queued/starting -> either durable never-launched receipt OR irreversible launch boundary -> payload result (if known) -> cleanup outcome. Cancellation is an independent monotonic flag. Replacement is a new attempt, not a reset of these states. Preserve launch evidence after terminal transitions. Bind records to request, attempt token, native ID/creation identity, generation, owner PID/birth and fingerprint. Reject stale owners. Atomic replace plus file/directory fsync precedes external actions; uncertain writes, spawn or acknowledgments fence the attempt. Never-launched receipts alone are insufficient: verify terminal result, cleanup and cancellation contract. Native cancellation races before/after receipt, during exit, registration and before launch require isolated evidence; automatic replacement remains disabled until proven safe.
+
+### Reservation accounting and fairness
+
+One reservation per attempt, created before enqueue; queued/starting and active lease are mutually exclusive accounting representations of the same ownership, converted under the gate. Include disk, class capacity, conflict scope and exclusive/profile rules. Unknown dispatch, unresolved cleanup and legacy/direct workloads remain conservatively accounted for. Release only after verified terminal/cancellation and cleanup; expiry initiates reconciliation. Generation checks prevent stale release.
+
+Proposed initial policy for isolated evaluation, not production defaults: after eight bypasses or five minutes of eligible-resource waiting, stop admitting younger conflicting work until the older request can run or is explicitly held for reconciliation. Permanent resource shortage must not block unrelated compatible work indefinitely. Preserve original age across attempts. Prelaunch retry backoff 30s doubling to 300s, hold for reconciliation after five consecutive failed attempts. Validate sustained arrivals, resource oscillation and exclusive drain; tune thresholds from evidence before approval.
+
+### Status, retention and native evidence
+
+Expose logical outcome, cancellation, current/prior native attempts, launch evidence, payload result, cleanup and blocking reason separately. Retain identity tombstones for the supported idempotency lifetime; define retention and explicit expiry semantics before release. Missing native history is not permission to recreate work. Publish reproducible isolated probes and traces for cancellation races, restart during registration/dispatch/replacement and unresolved cleanup. The initial transition probe is preliminary; these gates remain open.
