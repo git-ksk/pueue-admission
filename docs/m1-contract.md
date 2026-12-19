@@ -299,3 +299,99 @@ Validate actual existing lock acquisition paths before integration.
 These resolutions are review candidates, not implementation or rollout
 approval. #6 fairness parameters, legacy inventory, namespace enforcement
 and isolated fault acceptance remain gates. Automatic replacement remains off.
+
+## Re-review resolutions (normative over preceding sections)
+
+### Exact durable transitions (H1)
+Require SQLite journal_mode=DELETE, synchronous=EXTRA, foreign_keys=ON,
+fullfsync=ON on macOS; verify effective settings on every connection before
+use (foreign_keys and synchronous are connection-local). Use local supported
+filesystem with functioning fsync/F_FULLFSYNC; no network filesystem or
+claim of protection against dishonest storage. Test actual crash recovery.
+Each mutation has a unique operation UUID, expected prior generation,
+expected next generation, event type and canonical event digest. Commit event,
+inventory and projection together. On uncertain commit, reopen and verify
+integrity and exact operation/event/projection, not merely request existence.
+If committed, adopt only matching transition; if definitively absent with
+unchanged prior generation, retry the database transition only, never a native
+action. Any other state holds. Before external action, durable intent must
+already exist. If deadline or storage failure prevents recording uncertainty,
+that original intent remains outstanding and fences further mutation. No
+external action on uncertain commit. SQLite locks are innermost, bounded by
+remaining deadline; never acquire application locks or invoke native CLI
+inside a database transaction.
+
+### Cancellation and health ownership (H5/M4)
+Replace gate-based cancellation polling with a bounded read-only SQLite
+snapshot, without shared gate or attempt-lock acquisition. Read committed
+cancellation flag and matching generation/identity at nominal 1s intervals;
+close transaction before any other action. Ordinary busy/locked is not a
+cancellation signal: retry on next interval, with a 15s maximum continuous
+authoritative-read outage (isolated trial parameter). At expiry or verified
+identity mismatch/storage corruption, initiate owned shutdown and fence;
+no promise of hard real-time timing under OS/storage stalls. Final pre-spawn
+check remains under gate. Terminal updates merge cancellation monotonically.
+
+Health ownership is a lifetime liveness sentinel, not a transition mutex.
+For the new path, retain the sentinel from before spawn until durable cleanup
+or unresolved ownership is established; never drop it merely to poll or
+acquire the gate. Separate short-lived health transition synchronization
+from lifetime ownership. Other actors may only probe the lifetime sentinel
+nonblocking and must never wait on it while holding any lock. The worker
+may acquire gate or launch serialization while holding its lifetime sentinel,
+but never while holding a health transition mutex or SQLite transaction.
+Transition order remains attempt -> gate -> launch serialization -> health
+transition mutex -> SQLite transaction, with nonblocking reverse attempt
+probe for controller. No transaction may span external actions. Existing
+resource_runtime.py health_open/launch_serial/unhealthy/terminal paths need
+explicit integration redesign and lock graph tests before executable approval;
+this is not proof of a current production deadlock. Test 3s native mutation,
+busy database, supervisor death, cancellation during cleanup and concurrent
+launch. Preserve existing supervisor-death detection and emergency fences.
+
+### Reservation release (H6)
+Separate never-leased and previously-leased release paths. Never-leased
+requires durable never_launched receipt, exact native terminal evidence,
+no launch boundary, verified no ownership/lease ever acquired and no
+outstanding mutation; commit release and proof together. Otherwise hold.
+Previously-leased requires committed cleanup proof AND durable archive
+with matching ownership key, generation and lease digest; fsync archive
+file and affected directories before release. Missing live lease without
+matching archive is held even with cleanup proof. Archive must retain
+identity and evidence; no deletion-only release. Test every intermediate
+crash combination, including unexpected deletion and prelaunch refusal.
+
+### Response and identity precision (M1/M2)
+Cancellation is an independent boolean cancel_requested, present in every
+known-request response, never a request outcome. Outcome reflects current
+state; reason precedence: uncertainty of operation (exit 75), rejection or
+authoritative absence, held reason, already_terminal, cancel_requested
+(newly committed or repeated cancel), existing, accepted. For held cancel,
+return 0 with held reason and cancel_requested=true after verified commit.
+Never return exit 0 for an uncertain cancellation commit. Use explicit null
+for unavailable fields. Status reads do not mutate state.
+
+Isolated M1 tests use a distinct namespace with no legacy intake. Before any
+coexistence/migration, freeze legacy keyed intake and verify complete inventory
+under shared exclusion; keep frozen until a reviewed common identity authority
+exists. Never assume a text collision check alone prevents concurrent duplicate
+registration. Retired namespace manifests and accepted-ID inventory remain
+read-only and consulted before accepting migrated identities; incomplete
+inventory prohibits migration, not merely known collisions. No cross-namespace
+resubmission of old work. Require explicit operator/caller migration mapping.
+
+Fingerprint ordered JSON array: [protocol_version, resolved_cwd, class,
+argv, label, profile_or_null, disk_mib_integer, floor_mib_integer,
+execution_options, authorization_context]. Options and authorization context
+are versioned fixed-schema objects with lexicographically sorted keys;
+reject unknown keys, duplicate keys and nonfinite numbers; absent optional
+values explicit null, booleans distinct from integers, no floating point.
+UTF-8, ensure_ascii=false, compact separators, SHA-256. Define golden vectors
+for default equivalence, Unicode, argument boundaries, numeric conversion,
+profile and authorization changes before integration. No secret fields.
+
+All deadlines use monotonic remaining budget. On expiry release ordinary
+locks after safe local cleanup; never release lifetime ownership before
+durable cleanup/unresolved evidence. If persistence unavailable, retain
+existing durable intent/lease and fence; do not invent a successful result.
+No automatic replacement, caller migration or live activation authorized.
