@@ -60,6 +60,18 @@ class Release(unittest.TestCase):
             cfg.unlink()
             self.assertEqual(probe(home), 75)
 
+    def test_missing_module_cannot_be_activated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve() / "private"
+            install.manage("install", home)
+            version = (home / ".local/bin").resolve()
+            (version / "resource_recovery.py").unlink()
+            with self.assertRaises(ValueError):
+                install.manage("doctor", home)
+            with patch.object(install, "SOURCE", version), self.assertRaises(FileNotFoundError):
+                install.manage("install", home.parent / "incomplete")
+            self.assertFalse((home.parent / "incomplete/.local/bin").is_symlink())
+
     def test_foreign_changes_block_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve() / "private"
@@ -76,7 +88,9 @@ class Release(unittest.TestCase):
         with patch.object(rt, "compatible", side_effect=lambda x, y: x != y):
             for i in range(3, 11):
                 self.assertEqual(dispatch.choose(state, records, [("unit", 64, "/busy")], sample), "2")
-                records[str(i)] = {"created": i, "phase": "dispatched"}
+                task = dict(state["tasks"]["2"], created_at=str(i), status={"Done": {"result": "Success"}})
+                state["tasks"][str(i)] = task
+                records[str(i)] = {"created": i, "phase": "dispatched", "fingerprint": dispatch.fingerprint(task)}
             self.assertIsNone(dispatch.choose(state, records, [("unit", 64, "/busy")], sample))
             self.assertEqual(dispatch.choose(state, records, [], sample), "1")
 

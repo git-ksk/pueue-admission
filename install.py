@@ -16,6 +16,12 @@ COMMANDS = ("resource-submit", "resource-status", "resource-guard",
             "resource-telemetry", "resource-parallel")
 
 
+MODULES = ("resource_admission.py", "resource_cloud_run.py", "resource_config.py",
+           "resource_dispatch.py", "resource_ledger.py", "resource_m1_dispatch.py",
+           "resource_markers.py", "resource_park.py", "resource_platform.py",
+           "resource_recovery.py", "resource_runtime.py", "resource_waiting.py")
+
+
 def private(path):
     st = path.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
@@ -43,7 +49,7 @@ def verify(folder):
     if manifest.is_symlink() or not manifest.is_file():
         raise ValueError("missing manifest")
     files = inventory(folder)
-    if not set(COMMANDS) <= files.keys() or files != json.loads(manifest.read_text()):
+    if set(COMMANDS + MODULES) != files.keys() or files != json.loads(manifest.read_text()):
         raise ValueError("modified installation")
 
 
@@ -96,7 +102,8 @@ def manage(action, home, generation=None):
             version = packages / uuid.uuid4().hex
             version.mkdir(mode=0o700)
             (version / "__pycache__").mkdir(mode=0o700)
-            for source in [*(SOURCE / name for name in COMMANDS), *SOURCE.glob("resource_*.py")]:
+            for name in COMMANDS + MODULES:
+                source = SOURCE / name
                 dest = version / source.name
                 dest.write_bytes(source.read_bytes())
                 dest.chmod(0o700 if source.name in COMMANDS else 0o600)

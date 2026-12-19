@@ -34,6 +34,16 @@ def choose(s,records,active,sample,blocked_groups=()):
     opportunistic backfill, not a promised start time or starvation freedom.
     """
     if not ad.group_ok(s):raise rt.Deferred('queue topology mismatch')
+    # A lost enqueue acknowledgement is an unresolved reservation even
+    # if the snapshot still shows Stashed. Never release it by age.
+    for key,record in records.items():
+        if record.get('phase')=='dispatching':return None
+        if record.get('phase')=='dispatched':
+            task=s['tasks'].get(key)
+            if not task or record.get('fingerprint')!=fingerprint(task):return None
+            status=task.get('status')
+            if (not isinstance(status,dict) or len(status)!=1
+                    or not set(status)<= {'Queued','Running','Done'}):return None
     tasks=s['tasks']; counts={g:0 for g in ad.CAP}
     # A queued/starting job may start before the next scan: do not overbook slots.
     for t in tasks.values():
