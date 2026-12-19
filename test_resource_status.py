@@ -85,9 +85,15 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertNotIn('opaque fixture', obs.stdout + obs.stderr)
         self.assertTrue(archived.is_file())
 
-    def test_correlated_running_lease_is_not_itself_an_unresolved_lease(self):
+    def running_fixture(self):
         name, queue = self.native({'Running': {'start': '2026-12-18T00:00:00+00:00'}})
-        data = {'task': '88', 'created_at': 'fixture-creation', 'phase': 'running'}
+        return name, queue, {'task': '88', 'created_at': 'fixture-creation', 'phase': 'running',
+                             'supervisor': 123, 'supervisor_birth': 'fixture supervisor birth',
+                             'pgid': 456, 'leader_birth': 'fixture leader birth',
+                             'health_protocol': 1, 'time': 1766016000}
+
+    def test_correlated_running_lease_is_not_itself_an_unresolved_lease(self):
+        name, queue, data = self.running_fixture()
         self.private(name, data)
         result = self.invoke(queue=queue)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -99,6 +105,37 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         info = json.loads(self.invoke(queue=queue).stdout)
         self.assertEqual(info['jobs'][0]['state'], 'RECONCILE')
         self.assertEqual(info['recovery']['state'], 'HOLD')
+
+    def test_running_row_with_missing_or_invalid_ownership_evidence_holds(self):
+        name, queue, data = self.running_fixture()
+        for key, bad in (('supervisor', True), ('supervisor_birth', ''),
+                         ('pgid', '456'), ('pgid', data['supervisor']),
+                         ('leader_birth', None), ('health_protocol', True), ('time', False)):
+            with self.subTest(key=key, bad=bad):
+                original = {k: v for k, v in data.items() if k != key} if bad is None else {**data, key: bad}
+                self.private(name, original)
+                result = self.invoke(queue=queue)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                snapshot = json.loads(result.stdout)
+                self.assertEqual(snapshot['jobs'][0]['state'], 'RECONCILE')
+                self.assertEqual(snapshot['jobs'][0]['reason_code'], 'LEASE_UNVERIFIED')
+                self.assertEqual(snapshot['recovery']['state'], 'HOLD')
+                self.assertEqual(snapshot['recovery']['unmatched_lease_entries'], 1)
+
+    def test_running_row_does_not_trust_unsafe_mode_or_echo_unknown_phase(self):
+        name, queue, data = self.running_fixture()
+        path = self.private(name, data)
+        path.chmod(0o700)
+        snapshot = json.loads(self.invoke(queue=queue).stdout)
+        self.assertEqual(snapshot['jobs'][0]['state'], 'STARTING_OR_UNVERIFIED')
+        self.assertEqual(snapshot['recovery']['state'], 'HOLD')
+        self.assertEqual(snapshot['warnings'], [{'id': '88', 'code': 'OBSERVATION_UNAVAILABLE'}])
+        self.private(name, {**data, 'phase': 'fixture-internal-value'})
+        result = self.invoke(queue=queue)
+        snapshot = json.loads(result.stdout)
+        self.assertEqual(snapshot['jobs'][0]['reason_code'], 'LEASE_UNVERIFIED')
+        self.assertEqual(snapshot['recovery']['state'], 'HOLD')
+        self.assertNotIn('fixture-internal-value', result.stdout + result.stderr)
 
     def test_clean_state_reports_no_fence_observed_not_permission(self):
         obs = self.invoke()

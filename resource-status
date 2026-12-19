@@ -11,17 +11,49 @@ def epoch(v):
  except (ValueError,TypeError,OverflowError):return None
 def age(v,now):
  x=epoch(v);return max(0,int(now-x)) if x is not None else None
+RECORD_LIMIT=1024*1024
+LEASE_PHASE_CODES={'starting':'LEASE_STARTING','stopping':'LEASE_STOPPING','unresolved':'LEASE_UNRESOLVED'}
+def file_identity(st):
+ return (st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
 def record(p):
  try:
   fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
  except FileNotFoundError:return None
- with os.fdopen(fd,'r') as f:
-  st=os.fstat(f.fileno())
-  if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077 or st.st_size>1024*1024:raise ValueError('unsafe observation record')
-  obj=json.load(f)
+ with os.fdopen(fd,'rb') as f:
+  st=os.fstat(f.fileno());is_lease=p.name.endswith('-lease.json')
+  if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1
+      or st.st_mode&0o077 or st.st_size>RECORD_LIMIT
+      or (is_lease and stat.S_IMODE(st.st_mode) not in (0o400,0o600))):
+   raise ValueError('unsafe observation record')
+  raw=f.read(RECORD_LIMIT+1)
+  if len(raw)>RECORD_LIMIT:raise ValueError('observation record too large')
+  if is_lease and (file_identity(st)!=file_identity(os.fstat(f.fileno()))
+                   or file_identity(st)!=file_identity(p.lstat())):
+   raise ValueError('lease changed during observation')
+  obj=json.loads(raw.decode('utf-8'))
   if not isinstance(obj,dict):raise ValueError('invalid record')
   return obj
 def matches(rec,i,t):return bool(rec and str(rec.get('task'))==i and rec.get('created_at')==rt.identity(t))
+def running_lease(lease,i,t):
+ # The runtime stores the payload leader PID as pgid. Validate its evidence
+ # shape only: status neither probes the process table nor tests the health lock.
+ phases=t['status'];created=t.get('created_at')
+ if set(phases)!={'Running'} or not isinstance(phases['Running'],dict):return False
+ if (lease.get('phase')!='running' or type(lease.get('task')) is not str
+     or lease['task']!=i or not i.isascii() or not i.isdecimal()
+     or type(created) is not str or not created.strip()
+     or lease.get('created_at')!=created):
+  return False
+ supervisor=lease.get('supervisor');pgid=lease.get('pgid');protocol=lease.get('health_protocol')
+ if (type(supervisor) is not int or type(pgid) is not int or
+     min(supervisor,pgid)<=1 or supervisor==pgid or type(protocol) is not int or protocol!=1):
+  return False
+ if any(type(lease.get(key)) is not str or not lease[key].strip()
+        for key in ('supervisor_birth','leader_birth')):
+  return False
+ timestamp=lease.get('time')
+ observed=epoch(timestamp) if type(timestamp) in (int,float) else None
+ return observed is not None and observed>0
 def recovery_summary(running_names, queue_observed):
  # Enumerate the same fence names admission checks. Do not read emergency or
  # orphan records, expose their filenames, or infer absence from an I/O error.
@@ -42,14 +74,14 @@ def recovery_summary(running_names, queue_observed):
          'lease_entries':len(lease_names),'unmatched_lease_entries':unmatched,
          'emergency_entries':emergency_count}
 def observe(s,now,read=record):
- rows=[];warnings=[];leases={};receipts={};parked={};infos={};running_names=set()
+ rows=[];warnings=[];leases={};receipts={};parked={};infos={};running_names=set();running_ids=set()
  queue_observed=s is not None
  if not queue_observed:
   s={'tasks':{}}
   warnings.append({'code':'QUEUE_OBSERVATION_UNAVAILABLE'})
  def get(p,i):
   try:return read(p)
-  except (OSError,ValueError,TypeError):warnings.append({'id':i,'code':'OBSERVATION_UNAVAILABLE'});return None
+  except (OSError,ValueError,TypeError,RecursionError):warnings.append({'id':i,'code':'OBSERVATION_UNAVAILABLE'});return None
  tasks={str(i):t for i,t in s['tasks'].items()}
  for i,t in tasks.items():
   if not any(k in t['status'] for k in ('Running','Queued','Paused','Stashed')):continue
@@ -59,8 +91,8 @@ def observe(s,now,read=record):
    l=get(path,i);w=get(rt.S/'resource-waiting'/(info[1]+'.json'),i)
    if matches(l,i,t):
     leases[i]=l
-    if 'Running' in t['status'] and l.get('phase')=='running' and rt.identity(t):
-     running_names.add(path.name)
+    if running_lease(l,i,t):
+     running_names.add(path.name);running_ids.add(i)
    if matches(w,i,t) and w.get('token')==info[1]:receipts[i]=w
   if 'Stashed' in t['status']:
    p=get(rt.S/'resource-parked'/(i+'.json'),i)
@@ -72,12 +104,13 @@ def observe(s,now,read=record):
   if i not in infos:continue
   info=infos[i];g=t.get('group');kind=info[0] if info else None;status=t['status'];q=next(iter(status),'Unknown');meta=status[q] or {};w=receipts.get(i,{});l=leases.get(i,{});code=None;reason=None;elapsed=None;blockers=[];rank=None;interval=None;observed=None
   if q=='Running':
-   if l.get('phase')=='running':state='EXECUTING';elapsed=age(meta.get('start'),now)
-   elif l:state='RECONCILE';code='LEASE_'+str(l.get('phase','UNKNOWN')).upper()
+   if i in running_ids:state='EXECUTING';elapsed=age(meta.get('start'),now)
+   elif l:
+    state='RECONCILE';phase=l.get('phase');code=LEASE_PHASE_CODES.get(phase,'LEASE_UNVERIFIED') if type(phase) is str else 'LEASE_UNVERIFIED'
    elif w.get('phase')=='waiting':
     state='WAITING_ADMISSION';elapsed=age(w.get('first_wait'),now);observed=w.get('updated');reason=w.get('reason');code=REASONS.get(reason,'OTHER_ADMISSION');interval=30
     if age(observed,now) is None or age(observed,now)>90:code='STALE_WAIT_OBSERVATION'
-    elif code=='EXCLUSIVE_WORKLOAD':blockers=[j for j,ll in leases.items() if j!=i and ll.get('phase')=='running' and infos.get(j) and (kind in ad.EXCLUSIVE or infos[j][0] in ad.EXCLUSIVE)]
+    elif code=='EXCLUSIVE_WORKLOAD':blockers=[j for j in leases if j!=i and j in running_ids and infos.get(j) and (kind in ad.EXCLUSIVE or infos[j][0] in ad.EXCLUSIVE)]
    else:state='STARTING_OR_UNVERIFIED' if info else 'UNMANAGED_RUNNING';code='NO_CURRENT_LEASE';elapsed=age(meta.get('start'),now)
   elif q=='Queued':
    state='QUEUED';elapsed=age(meta.get('enqueued_at') or t.get('created_at'),now);cap=s.get('groups',{}).get(g,{}).get('parallel_tasks');occupants=[j for j,x in tasks.items() if j!=i and x.get('group')==g and any(k in x['status'] for k in ('Running','Paused'))]
@@ -93,7 +126,7 @@ def observe(s,now,read=record):
 def main():
  ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true');a=ap.parse_args();now=time.time()
  try:data=observe(rt.state(),now)
- except (OSError,ValueError,TypeError,KeyError,AttributeError,subprocess.SubprocessError,rt.Deferred):
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError,rt.Deferred):
   data=observe(None,now)
  recovery=data['recovery'];exit_code=int('unavailable' in (recovery['queue_observation'],recovery['state_observation']))
  if a.json:print(json.dumps(data,ensure_ascii=False,indent=2));return exit_code

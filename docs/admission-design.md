@@ -98,8 +98,9 @@ control boundary for processes running as the same account.
 Use resource-status (or resource-status --json) to check for recovery
 evidence even when the native queue no longer shows an active job. A HOLD is
 an observed emergency entry or a lease entry not correlated with an exact
-native Running job and a running lease. This includes terminal, missing,
-legacy or unreadable lease records. OBSERVATION_UNAVAILABLE means the queue
+native Running job and a stable private running lease with structurally
+complete supervisor and payload-leader identities. This includes terminal,
+missing, legacy, malformed or unreadable lease records. OBSERVATION_UNAVAILABLE means the queue
 or state could not be observed; unavailable counts are unknown, not zero.
 A known emergency entry still reports HOLD if the queue lookup fails. A
 lookup failure exits nonzero and retains the partial text/JSON evidence.
