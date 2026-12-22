@@ -14,7 +14,7 @@ The verified native CI target is macOS on Apple Silicon with Pueue 4.0.5 and Pyt
 
 Use positional submission with `--request-id` for durable non-deploy work. A periodic dispatcher releases eligible stashes after conflict and recovery checks. Unkeyed compatibility submissions and separately authorized deploys use direct registration. Post-enqueue resource changes can still cause worker-slot waiting. Uncertain execution requires reconciliation.
 
-See the [roadmap](docs/roadmap.md) and [milestone](https://github.com/git-ksk/pueue-admission/milestone/4).
+See the [release roadmap](docs/roadmap.md), [v0.1.0 release](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.0), and [upcoming milestones](https://github.com/git-ksk/pueue-admission/milestones).
 
 ## Development and CI
 
