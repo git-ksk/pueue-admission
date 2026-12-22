@@ -1,4 +1,23 @@
-# Roadmap to v0.1.0
+# Release roadmap
+
+v0.1.0 has been released. The following milestones are planned acceptance gates, not committed dates.
+
+| Release | Issues | Acceptance gate |
+| --- | --- | --- |
+| [v0.1.1](https://github.com/git-ksk/pueue-admission/milestone/5) — Operational stabilization | #42, #41, #40 | Safe orphan recovery, no credential-based execution blocking, and preservation of successful payload outcomes. |
+| [v0.2.0](https://github.com/git-ksk/pueue-admission/milestone/6) — Scheduling and operations | #39, #37, #43, #44, #38 | Structured outcomes, durable deferral and automatic resumption, bounded fairness, health diagnostics, and verifiable installation/upgrade. |
+| [v0.3.0](https://github.com/git-ksk/pueue-admission/milestone/7) — Long-term operation (provisional) | #45 | Bounded registry growth without weakening request identity or replay prevention. |
+
+## Dependencies and release gates
+
+- Prioritize #42, #41 and #40 for immediate stabilization. If #40 requires incompatible outcome changes from #39, move it to v0.2.0 and update the milestone explicitly.
+- Design #37 and #43 together; coordinate #39 with #40. Implement diagnostics (#44) early enough to verify scheduling behavior, and packaging (#38) before rollout acceptance.
+- Evaluate the existing experimental ledger before implementing #45. Do not remove identity or recovery evidence without a safe retention contract.
+- Require isolated regression and native integration evidence, independent review, and documented migration/rollback before release. Production rollout remains a separate decision.
+
+---
+
+## Historical roadmap to v0.1.0
 
 This is a development plan, not a release schedule. Roadmap phases are sequential acceptance gates; implementation and isolated testing may overlap. No production rollout is implied.
 
