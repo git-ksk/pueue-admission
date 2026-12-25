@@ -233,19 +233,25 @@ def reconciled_snapshot(records):
 
 def tick():
  with rt.lock(rt.S/'resource-park-controller.lock'),tick_budget():
-  # No expensive Pueue snapshot if registry has no work.
+  # Avoid a native snapshot or start-gate acquisition on idle, lease-free
+  # ticks. An orphan may remain even when there is no parked work to dispatch.
   if markers.present(FREEZE):return None
   if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
   if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
   records=read()
-  if not any(r['phase']=='parked' for r in records.values()):return None
+  if not any(r['phase']=='parked' for r in records.values()) and not rt.lease_names(v2_only=True):return None
   with rt.Gate(wait=1):
    rt.ensure_current_config()
    if markers.present(FREEZE):return None
    if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
+   if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
    records=read()
-   if sum(r['phase']=='parked' for r in records.values())>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
+   parked=sum(r['phase']=='parked' for r in records.values())
+   if parked>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
    recovery.recover_locked()
+   # With no registered work, do not reconcile the registry or enqueue a
+   # native task. Recovery remains the same bounded, cooperative check.
+   if not parked:return None
    s=reconciled_snapshot(records)
    eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
    if not eligible:return None

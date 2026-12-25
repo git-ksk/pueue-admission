@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve()
 HOST_TMP = Path("/tmp").resolve()
 sys.path.insert(0, str(HERE.parents[1]))
 import resource_admission as ad
+import resource_park as park
 import resource_recovery as recovery
 import resource_runtime as rt
 
@@ -61,6 +62,13 @@ def private_runtime(q):
     rt.S = Path(q.env["HOME"]) / ".local/state"
     rt.START = rt.S / "resource-start.lock"
     rt.state = lambda: json.loads(q.cli("status", "--json"))
+    # Idle recovery should never reach enqueue. Remove even the possibility
+    # of an accidental fallback to the default native client in this fixture.
+    park.P = str(q.root / "unexpected-dispatch-client")
+    park.ROOT = rt.S / "resource-parked"
+    park.REGISTRATION = rt.S / "resource-park-registration.json"
+    park.JOURNAL = rt.S / "resource-park-reconcile.json"
+    park.FREEZE = rt.S / "resource-park-dispatch-frozen"
 
 
 
@@ -207,8 +215,22 @@ def detached_scenario(q, wrapper):
         quit_parent.touch(exist_ok=True)
     wait_for(lambda: True if pid not in recovery.snapshot() else None,
              "cooperative helper did not exit")
-    require(run_recovery() == [task] and not lease.exists()
-            and marker.read_bytes() == b"run\n", "detached fixture did not archive once after ownership resolved")
+    raw = lease.read_bytes()
+    require(park.read() == {}, "idle tick must have no registered work")
+    require(park.tick() is None and not lease.exists() and not park.journal_exists(),
+            "detached fixture did not archive on the idle tick")
+    archives = list(rt.S.glob(f"resource-v2-lease-recovered-{task}-{token}-*.json"))
+    evidence = [item for item in archives if item.name.endswith("-evidence.json")]
+    originals = [item for item in archives if item not in evidence]
+    require(len(evidence) == len(originals) == 1 and originals[0].read_bytes() == raw,
+            "idle tick did not preserve the original lease and evidence")
+    checks = json.loads(evidence[0].read_text(encoding="utf-8"))["checks"]
+    require(len(checks) == 2 and checks[0] == checks[1]
+            and checks[0]["task"] == task and checks[0]["result"] == {"Failed": 75}
+            and checks[0]["created_at"] == original["created_at"],
+            "idle tick did not corroborate terminal identity twice")
+    require(park.tick() is None and park.read() == {} and marker.read_bytes() == b"run\n",
+            "idle tick adopted work or replayed the terminal attempt")
 
 
 def scenario(q):
@@ -340,7 +362,7 @@ def main():
             q.cleanup()
     print("Native cancellation/recovery PASS: live and mismatched leases held; "
           "proven cancelled lease archived once; next job ran; detached helper held "
-          "until cooperative shutdown; manual stash unchanged.", flush=True)
+          "until cooperative shutdown; idle tick recovered the lease; manual stash unchanged.", flush=True)
     return 0
 
 
