@@ -39,7 +39,7 @@ def setup(q):
 
 def restart(q):
     if q.child is not None:q.stop()
-    D["scan"](q,GEN_CANARIES)
+    D["scan"](q,(*GEN_CANARIES,ROTATED_REQUEST.encode()))
     q.start()
     orig = q.root / "worker-authority.json"
     current = json.loads(D["read_private"](orig, 4096))
@@ -94,8 +94,8 @@ def done(q, ident, created, count=1):
             and outcome["native_enqueued_at"]==row["status"]["Done"]["enqueued_at"]
             and outcome["task"]==ident and outcome["created_at"]==created
             and final_wait["result"]==0,"keyed #40 payload outcome/attempt mismatch")
-    D["absent_metadata"](POC["persisted"](q, ident, "Done"),GEN_CANARIES)
-    D["absent_metadata"](q.cli("status", "--json").encode(),GEN_CANARIES)
+    D["absent_metadata"](POC["persisted"](q, ident, "Done"),(*GEN_CANARIES,ROTATED_REQUEST.encode()))
+    D["absent_metadata"](q.cli("status", "--json").encode(),(*GEN_CANARIES,ROTATED_REQUEST.encode()))
     return outcome
 
 
@@ -148,7 +148,7 @@ def ordinary(q):
             and (q.root/"executions.txt").read_bytes()==b"executed\n",
             "missing continuity witness was recreated over older evidence")
     q.stop()
-    D["scan"](q,GEN_CANARIES)
+    D["scan"](q,(*GEN_CANARIES,ROTATED_REQUEST.encode()))
 
 
 def lost_add(q):
@@ -169,7 +169,7 @@ def lost_add(q):
     require(len(q.tasks()) == 1 and q.status(ident, "Stashed")
             and not (q.root / "executions.txt").exists(), "uncertain add replayed")
     q.stop()
-    D["scan"](q,GEN_CANARIES)
+    D["scan"](q,(*GEN_CANARIES,ROTATED_REQUEST.encode()))
 
 
 def lost_enqueue(q):
@@ -187,7 +187,7 @@ def lost_enqueue(q):
             and invoke(q, "--tick") == "", "uncertain enqueue replayed")
     require(done(q, ident, initial["created_at"])==original_outcome,"uncertain enqueue outcome changed after restart")
     q.stop()
-    D["scan"](q,GEN_CANARIES)
+    D["scan"](q,(*GEN_CANARIES,ROTATED_REQUEST.encode()))
 
 
 def unauthorized(q):
@@ -209,7 +209,7 @@ def unauthorized(q):
             "manually released task was not held by the existing reconciliation")
     require(not (q.root / "executions.txt").exists(), "held task executed")
     q.stop()
-    D["scan"](q,GEN_CANARIES)
+    D["scan"](q,(*GEN_CANARIES,ROTATED_REQUEST.encode()))
 
 
 ROTATED_REQUEST=REQUEST_ID+"-rotation-new"
@@ -268,7 +268,9 @@ def rotation(q,dispatch_fault=False):
         (vault/"test-key-v2").write_bytes(rotated)
         restart(q)
         invoke(q,"--tick",75)
-        invoke(q,"--submit",75,kind="unit",request_id=ROTATED_REQUEST)
+        require(invoke(q,"--submit",kind="unit",request_id=ROTATED_REQUEST)==new,
+                "existing ID status did not remain available")
+        invoke(q,"--submit",75,kind="unit",request_id=ROTATED_REQUEST+"-not-registered")
         require(q.tasks()==before and journal.read_bytes()==evidence
                 and not (q.root/"executions.txt").exists(),"uncertain reconciliation retried after key restore")
         q.stop();D["scan"](q,(*GEN_CANARIES,ROTATED_REQUEST.encode()))

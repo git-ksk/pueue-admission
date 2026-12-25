@@ -256,6 +256,12 @@ class RotationTests(unittest.TestCase):
         for entry in (manifest,witness,path):entry.unlink()
         with self.assertRaises(PayloadUnavailable):
             provider.current_encrypt_key()  # existing v2 intent prevents fallback
+        (self.root/(new.request_alias+".intent")).unlink()
+        with self.assertRaises(PayloadUnavailable):
+            provider.current_encrypt_key()  # surviving v2 bound, missing intent
+        (self.root/(native2.token+".bound")).unlink()
+        with self.assertRaises(PayloadUnavailable):
+            provider.current_encrypt_key()  # orphan encrypted/claim evidence
 
     def test_invocation_fsync_uncertainty_holds(self):
         from resource_payload import SourceFixture
@@ -281,3 +287,25 @@ class RotationTests(unittest.TestCase):
             self.assertFalse((self.root/(token+".attempt-observed")).exists())
             self.assertFalse((self.root/(token+".entered")).exists())
             self.assertFalse((self.root/(token+".claimed")).exists())
+
+    def test_legacy_history_requires_exact_remaining_record_pairs(self):
+        from resource_payload import IsolatedKeyProvider, SourceFixture
+        import os
+        vault=self.root.parent/"vault";vault.mkdir(mode=0o700)
+        key=vault/"test-key";key.write_bytes(self.key);key.chmod(0o600)
+        provider=IsolatedKeyProvider(SourceFixture.__new__(SourceFixture)._private,key,self.root)
+        lane=FixtureLane(self.root,self.key,provider)
+        self.assertEqual(provider.current_encrypt_key().version,1)
+        lane.reserve(self.context,self.native.token)
+        self.assertEqual(provider.current_encrypt_key().version,1)  # reserve-first
+        lane.bind_stashed(self.bound,self.payload)
+        self.assertEqual(provider.current_encrypt_key().version,1)
+        intent=self.root/(self.context.request_alias+".intent")
+        saved=intent.read_bytes();intent.unlink()
+        with self.assertRaises(PayloadUnavailable):provider.current_encrypt_key()
+        intent.write_bytes(saved);intent.chmod(0o600)
+        self.assertEqual(provider.current_encrypt_key().version,1)
+        with patch("os.listdir",side_effect=OSError("synthetic directory failure")):
+            with self.assertRaises(PayloadUnavailable):provider.current_encrypt_key()
+        unknown=self.root/"unknown-record";unknown.write_bytes(b"synthetic")
+        with self.assertRaises(PayloadUnavailable):provider.current_encrypt_key()

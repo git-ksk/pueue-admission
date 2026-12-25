@@ -594,6 +594,62 @@ class IsolatedKeyProvider:
         tag=hmac.new(_derive(anchor,b"rotation-continuity"),rotated,hashlib.sha256).hexdigest()
         return {"schema":1,"key_id":"isolated-rotated-key","version":2,"proof":tag}
 
+    def _assert_legacy_history(self):
+        """No v1 fallback over unknown, incomplete or v2 delivery history."""
+        if self.history is None:
+            raise reject()
+        try:
+            fd=os.open(self.history,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                st=os.fstat(fd)
+                if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700:
+                    raise reject()
+                names=set(os.listdir(fd))
+            finally:
+                os.close(fd)
+            intents={};bounds={};artifacts={}
+            for name in names:
+                if name==".key-continuity":
+                    continue
+                if re.fullmatch(r"[0-9a-f]{64}\.intent",name):
+                    saved=_strict_json(self.reader(self.history/name,4096))
+                    if (type(saved) is not dict or set(saved)!={"schema","token","context"}
+                            or type(saved["schema"]) is not int or saved["schema"]!=2
+                            or type(saved["token"]) is not str or not _TOKEN.fullmatch(saved["token"])):
+                        raise reject()
+                    ctx=Context(**saved["context"])
+                    ctx.record()
+                    if (ctx.key_version!=1 or ctx.request_alias+".intent"!=name
+                            or saved["token"] in intents):
+                        raise reject()
+                    intents[saved["token"]]=ctx
+                elif re.fullmatch(r"[0-9a-f]{32}\.bound",name):
+                    saved=_strict_json(self.reader(self.history/name,4096))
+                    if (type(saved) is not dict or set(saved)!={"schema","native","context"}
+                            or type(saved["schema"]) is not int or saved["schema"]!=2):
+                        raise reject()
+                    bound=BoundAttempt(Binding(**saved["native"]),Context(**saved["context"]))
+                    bound.aad()
+                    if bound.token+".bound"!=name or bound.context.key_version!=1:
+                        raise reject()
+                    bounds[bound.token]=bound.context
+                else:
+                    match=re.fullmatch(r"([0-9a-f]{32})\.(sealed|release|invoked|attempt-observed|entered|claimed)",name)
+                    if match is None:
+                        raise reject()
+                    artifacts.setdefault(match[1],set()).add(match[2])
+            for token,ctx in bounds.items():
+                if token not in intents or _json(ctx.record())!=_json(intents[token].record()) or "sealed" not in artifacts.get(token,()):
+                    raise reject()
+            if set(artifacts)-set(bounds):
+                raise reject()
+            # Reserve-first v1 intent without any payload/binding is the
+            # existing registration transaction (including uncertain add).
+            # It is not execution authority; the journal/reservation fence
+            # prevents duplicate registration and a missing bound holds.
+        except (OSError,ValueError,TypeError,KeyError,RecursionError):
+            raise reject() from None
+
     def _rotation(self):
         if self.history is None:
             return None
@@ -605,20 +661,10 @@ class IsolatedKeyProvider:
         if not os.path.lexists(witness) and not os.path.lexists(manifest):
             if os.path.lexists(self.path.parent/"test-key-v2"):
                 raise reject()
-            # Missing both rotation metadata files cannot silently adopt v1
-            # over an observed v2 intent. This is not rollback detection
-            # when all evidence itself has been deleted/restored together.
-            try:
-                for path in self.history.glob("*.intent"):
-                    saved=_strict_json(self.reader(path,4096))
-                    if type(saved) is not dict or saved.get("schema")!=2:
-                        raise reject()
-                    ctx=Context(**saved["context"])
-                    ctx.record()
-                    if ctx.key_version!=1:
-                        raise reject()
-            except (OSError,ValueError,TypeError,KeyError,RecursionError):
-                raise reject() from None
+            # Keep the pre-rotation lane only if all surviving delivery
+            # metadata can be interpreted as the exact v1 schema. A bound
+            # record with its intent missing is not unused space.
+            self._assert_legacy_history()
             return None
         try:
             observed=_strict_json(self.reader(witness,4096))
@@ -762,7 +808,7 @@ class SourceFixture:
         root=self.root/"envelopes"
         expected=self._key_record(key)
         try:
-            observed=json.loads(self._private(root/".key-continuity",4096))
+            observed=_strict_json(self._private(root/".key-continuity",4096))
         except FileNotFoundError:
             # Absence is not permission to adopt a different key generation
             # if durable envelope/registry/receipt evidence already exists.

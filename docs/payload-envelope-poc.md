@@ -409,8 +409,11 @@ key is unavailable, but the existing queue-wide authenticated projection
 may conservatively hold dispatch if any required row cannot resolve.
 The synthetic rotation is prepared with the disposable daemon stopped;
 there is no claim of atomic live key revocation or concurrent operator
-rotation. Missing paired metadata or observed v2 history cannot silently
-revert to v1. Coordinated same-UID deletion/rollback of all evidence and
+rotation. Missing paired metadata or surviving v2 intent/bound history cannot
+silently revert to v1. Unknown records, orphan delivery artifacts, missing
+bound-to-intent identity, and directory observation failure conservatively
+hold. A reserve-first v1 intent without any bound or payload is allowed
+only as an existing registration transaction/unknown add, not launch authority. Coordinated same-UID deletion/rollback of all evidence and
 key material remains outside the fixture's guarantee.
 
 For a validated private worker invocation a separate denial-only
@@ -434,7 +437,8 @@ Run the same isolated direct, park and route probes above; the park probe
 now exercises old/new generation jobs, same ID and changed parameters,
 graceful restart, exact outcomes, key metadata failures, denial of
 retirement, and a failed dispatcher reconciliation that stays held after
-key restoration. The route probe includes interruption before invocation
+key restoration (the same-ID read-only result remains available, but new
+intake and dispatch do not resume). The route probe includes interruption before invocation
 fsync and loss of the native observation after invocation fsync.
 
 Packaging/custody remains a release gate (#38): the opt-in lab uses pinned
