@@ -88,7 +88,10 @@ Clock changes, stale generations, direct traffic or persistent resource
 shortages preclude a wall-time guarantee. Queued and starting parked
 workers reserve dispatch until leased or terminal. Running leases fence
 conflicts. No time-based ownership expiry. A tick checks terminal orphans
-twice before archiving. A late pressure change after enqueue may still
+twice before archiving, including when a v2 lease remains but no work is
+parked. An idle tick without either does not query the native queue. Freeze
+and uncertain registration or reconciliation still prevent the pass. An
+idle recovery pass never enqueues or adopts a task. A late pressure change after enqueue may still
 make a running wrapper wait in its native slot. Pueue cannot re-stash a
 running task. Never replace that attempt. See [native cancellation](native-cancellation-recovery.md).
 
