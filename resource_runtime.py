@@ -80,7 +80,10 @@ def lock(path):
         yield fd
     finally:os.close(fd)
 def state(*,env=None,timeout=10):
-    if SOURCE_DELIVERY is not None:return SOURCE_DELIVERY.snapshot()
+    if SOURCE_DELIVERY is not None:
+        try:return SOURCE_DELIVERY.snapshot()
+        except (RuntimeError,OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
+            raise Deferred('protected queue observation unavailable') from None
     result=json.loads(subprocess.check_output([P,'status','-j'],env=env,text=True,timeout=timeout))
     if not isinstance(result,dict) or not isinstance(result.get('tasks'),dict):
         raise Deferred('invalid native queue snapshot')

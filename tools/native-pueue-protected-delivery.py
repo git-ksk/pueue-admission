@@ -18,7 +18,7 @@ import traceback
 HERE=Path(__file__).resolve();REPO=HERE.parents[1]
 sys.path.insert(0,str(REPO))
 from resource_payload import CustodyScope,ManagedLane,ManagedBinding,ManagedAttempt,decode_managed_context
-from resource_payload_fixture import MockCustody
+from resource_payload_fixture import MockCustody,LEGACY_PRIMARY_CODE
 from resource_delivery import NATIVE_LABEL
 from resource_diagnostics import DiagnosticWriter,_MAGIC
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -126,14 +126,24 @@ def diagnostic_data(q,scope,provider,ident,token):
     observed=json.loads((history/(token+".attempt-observed")).read_text())
     attempt=(observed["native_enqueued_at"],observed["native_start"])
     writer=DiagnosticWriter(q.root/"diagnostics",lambda:ManagedLane(history,scope,provider),bound,attempt)
-    key=writer._key()
-    for stream in ("stdout","stderr"):
-        raw=(q.root/"diagnostics"/(token+".diagnostic-"+stream)).read_bytes()
+    key=writer._key();hashes={};statuses={};expires=set()
+    from resource_diagnostics import PREFIX
+    def decode(channel):
+        raw=(q.root/"diagnostics"/(token+".diagnostic-"+channel)).read_bytes()
         require(raw.startswith(_MAGIC),"protected diagnostics not encrypted envelope")
-        start=len(_MAGIC);rec=json.loads(AESGCM(key).decrypt(raw[start:start+12],raw[start+12:],writer._aad(stream)))
-        prefix=base64.b64decode(rec["prefix"],validate=True)
-        require(prefix.startswith(POC[stream.upper()]),"actual child output not retained in encrypted prefix")
-    require((q.root/"diagnostics"/(token+".diagnostic-index")).is_file(),"encrypted index incomplete")
+        start=len(_MAGIC)
+        rec=json.loads(AESGCM(key).decrypt(raw[start:start+12],raw[start+12:],writer._aad(channel)))
+        return raw,rec
+    for stream,fill in (("stdout",b"o"),("stderr",b"e")):
+        raw,rec=decode(stream)
+        prefix=base64.b64decode(rec["prefix"],validate=True);expected=POC[stream.upper()]+b"\0\xff"
+        require(prefix==expected+fill*(PREFIX-len(expected)) and rec["observed_bytes"]==PREFIX+12*65536
+                and rec["channel"]==stream and rec["schema"]==4 and rec["sequence"]==0
+                and rec["status"] in ("truncated","incomplete"),"protected bounded output mismatch")
+        hashes[stream]=hashlib.sha256(raw).hexdigest();statuses[stream]=rec["status"];expires.add(rec["expires"])
+    _,index=decode("index")
+    require(index["schema"]==4 and index["sequence"]==0 and index["hashes"]==hashes
+            and index["statuses"]==statuses and expires=={index["expires"]},"encrypted output index mismatch")
 
 
 def scan(q,manifest=None):
@@ -293,7 +303,7 @@ def legacy_wrappers(q):
 def parallel(q,primary_ends=False,same_repo=False):
     provider,scope,_=setup(q)
     worker=legacy_wrappers(q)
-    legacy=q.root/("legacy-work" if not same_repo else GEN_CWD)
+    legacy=q.root/"legacy-work" if not same_repo else q.root
     if not legacy.exists():legacy.mkdir(mode=0o700)
     done_review=q.add(str(worker),"review-run","--token",secrets.token_hex(16),"--min-free-gib","15","--","/usr/bin/true",
                      options=("--group","default","--label","legacy-review","--working-directory",str(legacy)))
@@ -303,8 +313,7 @@ def parallel(q,primary_ends=False,same_repo=False):
     require(q.tasks()=={done_review:old_done},"invalid terminal primary admitted")
     # Existing real legacy heavy supervisor; only the owned synthetic
     # child waits for its explicit marker. It uses the actual Guard.
-    code="from pathlib import Path;import time;Path('primary-started').write_text('started');end=time.monotonic()+55\nwhile not Path('primary-release').exists() and time.monotonic()<end:time.sleep(.05)"
-    primary=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib","15","--",PYTHON,"-B","-c",code,
+    primary=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib","15","--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
                   options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(legacy)))
     primary_row=q.status(primary,"Running")
     heavy_lease=q.root/"home/.local/state/resource-heavy-lease.json"
@@ -352,12 +361,12 @@ def parallel(q,primary_ends=False,same_repo=False):
 
 
 
-def legacy_register():
+def legacy_register(denied=False):
     import resource_runtime as rt,resource_admission as ad,resource_park as park
     rt.activate_protected_fixture_observer()
     require(rt.SOURCE_DELIVERY is not None,"private legacy fixture endpoint unavailable")
     with rt.Gate(wait=10),park.tick_budget(seconds=15):
-        snap=rt.state();i=park.register_locked("unit","legacy-fixture-park",512,15.0,["/usr/bin/true"],
+        snap=rt.state();i=park.register_locked("unit","legacy-fixture-park",512,15.0,["/usr/bin/touch",str(Path.cwd()/"forbidden-marker")] if denied else ["/usr/bin/true"],
                        Path.cwd(),snap,park.read(),request_id="legacy-fixture-id")
     print(i,flush=True)
 
@@ -384,6 +393,153 @@ def legacy_collision(q):
     scan(q)
 
 
+
+def collisions(q):
+    setup(q);worker=legacy_wrappers(q)
+    cwd=q.root/"legacy-work";cwd.mkdir(mode=0o700)
+    token="91"*16
+    raw=q.add(str(worker),"v2-run","--class","unit","--token",token,"--disk-mib","512",
+              "--min-free-gib","15.0","--","/usr/bin/true",
+              options=("--group","unit","--stashed","--label","legacy-manual","--working-directory",str(cwd)))
+    old=q.status(raw,"Stashed")
+    forced=q.root/"fixture-force-token";private_file(forced,token.encode())
+    generic(q,expected=75);generic(q,request=REQUEST,expected=75)
+    state=q.root/"home/.local/state"
+    require(q.tasks()=={raw:old} and not (state/"resource-park-registration.json").exists(),
+            "raw native token collision changed queue/registration")
+    forced.unlink()
+    # Existing waiting/outcome identity names are not free tokens even if
+    # no native row is present. Synthetic malformed receipt is a hold.
+    waiting=state/"resource-waiting";waiting.mkdir(mode=0o700,exist_ok=True)
+    token="92"*16;path=waiting/(token+".json");private_file(path,b"{}")
+    private_file(forced,token.encode())
+    generic(q,request=REQUEST,expected=75)
+    require(q.tasks()=={raw:old} and not (state/"resource-park-registration.json").exists(),"waiting token collision registered")
+    forced.unlink();path.unlink()
+    out=state/"resource-outcomes";out.mkdir(mode=0o700,exist_ok=True)
+    token="93"*16;path=out/(token+"-exit.json");private_file(path,b"{}")
+    private_file(forced,token.encode());generic(q,expected=75)
+    require(q.tasks()=={raw:old},"outcome token collision registered")
+    forced.unlink();path.unlink()
+    # Late duplicate raw native incarnation cannot authorize the protected
+    # token even if the genuine protected row has an exact release.
+    q.cli("pause","--group","unit","--wait")
+    ident=generic(q);row=q.status(ident,"Queued");token=native_token(row)
+    conflict=q.add(str(worker),"v2-run","--class","unit","--token",token,"--disk-mib","512","--min-free-gib","15.0",
+                   "--","/usr/bin/true",options=("--group","unit","--stashed","--label","legacy-conflict","--working-directory",str(cwd)))
+    conflict_row=q.status(conflict,"Stashed")
+    q.cli("start","--group","unit");q.status(ident,"Done",{"Failed":75})
+    require(q.tasks()[raw]==old and q.tasks()[conflict]==conflict_row and not (q.root/"executions.txt").exists()
+            and not (q.root/"envelopes"/(token+".claimed")).exists(),"duplicate native token acquired authority")
+    scan(q)
+
+
+def identity_loss(q):
+    provider,scope,_=setup(q)
+    ident=generic(q,request=REQUEST);require(tick(q)==ident,"identity fixture dispatch failed")
+    token,result=terminal(q,ident)
+    manager=q.root/"home/.local/state/resource-payload-delivery-identity.json"
+    original=manager.read_bytes()
+    manager.unlink();generic(q,request=REQUEST,expected=75)
+    private_file(manager,original)
+    corrupted=json.loads(original);corrupted["tag"]="0"*64;manager.write_text(json.dumps(corrupted))
+    generic(q,request=REQUEST,expected=75);manager.write_bytes(original)
+    require(generic(q,request=REQUEST)==ident and len(q.tasks())==1,"restored exact identity changed accepted ID")
+    # Protected native row removed, envelope and key material lost, but
+    # independent manager identity/token and stock outcome remain.
+    q.cli("remove",ident)
+    require(not q.tasks(),"owned native fixture removal failed")
+    history=q.root/"envelopes"
+    for path in history.iterdir():
+        require(path.is_file() and not path.is_symlink(),"unexpected fixture history entry")
+        path.unlink()
+    for name in ("mock-identity","mock-key1"):
+        (q.root/"vault"/name).unlink()
+    provider.create(scope)
+    generic(q,request=REQUEST,expected=75)
+    require(not q.tasks(),"lost identity adopted new alias and registered")
+    scan(q)
+
+
+def raw_guard(q):
+    setup(q);worker=legacy_wrappers(q)
+    cwd=q.root/"legacy-work";cwd.mkdir(mode=0o700)
+    marker=cwd/"forbidden-marker"
+    ident=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib","15",
+                "--","/usr/bin/touch",str(marker),options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(cwd)))
+    q.status(ident,"Done",{"Failed":75})
+    require(not marker.exists(),"unsupported source raw worker executed")
+    # Arbitrary source raw park registration is rejected before native
+    # submission/journal even when its ordinary raw wrapper is recognizable.
+    denied=subprocess.run([PYTHON,"-B",str(HERE),"--legacy-register-denied"],cwd=cwd,env=q.env,
+                         capture_output=True,timeout=15)
+    require(denied.returncode==75 and len(q.tasks())==1 and not marker.exists()
+            and not (q.root/"home/.local/state/resource-park-registration.json").exists(),
+            "unsupported source raw park registered")
+    scan(q)
+
+
+def diagnostic_fault(q,case):
+    _,_,_=setup(q)
+    if case=="partial":private_file(q.root/"fixture-protected-diagnostic-partial",b"fail\n")
+    else:private_file(q.root/"fixture-diagnostic-wait",b"wait\n")
+    ident=generic(q,diagnostics=True);token=native_token(q.tasks()[ident])
+    key=q.root/"vault/mock-key1";saved=None
+    if case=="key":
+        POC["wait_for"](lambda:True if (q.root/"fixture-diagnostic-output-drained").exists() else None,
+                        "diagnostic fixture did not drain")
+        saved=key.read_bytes();key.unlink()
+        (q.root/"fixture-diagnostic-wait").unlink()
+    token,result=terminal(q,ident)
+    if saved is not None:private_file(key,saved)
+    root=q.root/"diagnostics"
+    require(not (root/(token+".diagnostic-index")).exists()
+            and (root/(token+".diagnostic-stdout")).exists()==(case=="partial")
+            and not (root/(token+".diagnostic-stderr")).exists(),"incomplete diagnostic marked complete")
+    log=q.root/"data/task_logs"/(ident+".log")
+    require(b"DIAGNOSTICS unavailable" in log.read_bytes(),"diagnostic failure not represented")
+    observe(q,ident,0,"unit");scan(q)
+
+
+def interrupted(q,case):
+    setup(q)
+    if case=="invoke":
+        q.cli("pause","--group","unit","--wait")
+        flag=q.root/"fixture-stop-after-invocation-create";private_file(flag,b"stop\n")
+        ident=generic(q);q.status(ident,"Queued");q.cli("start","--group","unit")
+    else:
+        flag=q.root/"fixture-stop-after-claim";private_file(flag,b"stop\n")
+        ident=generic(q)
+    row=q.status(ident,"Done",{"Failed":75});token=native_token(row)
+    history=q.root/"envelopes";state=q.root/"home/.local/state"
+    require(not (q.root/"executions.txt").exists() and not (state/"resource-outcomes"/(token+"-exit.json")).exists(),
+            "interrupted protected attempt executed")
+    if case=="invoke":
+        files=[history/(token+".invoked")]
+        require(files[0].read_bytes()==b"" and not (history/(token+".attempt-observed")).exists()
+                and not (history/(token+".claimed")).exists(),"partial invocation not held")
+    else:
+        files=[history/(token+".claimed"),state/("resource-v2-"+token+"-lease.json"),
+               state/"resource-outcomes"/(token+"-launch.json"),state/"resource-waiting"/(token+".json")]
+        require(json.loads(files[1].read_text())["phase"]=="starting","protected claim lost starting lease")
+    before=[f.read_bytes() for f in files]
+    if case=="claim":
+        tick(q)
+        require([f.read_bytes() for f in files]==before,"idle recovery changed protected starting fence")
+    flag.unlink()
+    q.cli("restart","--in-place","--stashed",ident);q.status(ident,"Stashed")
+    q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
+    require([f.read_bytes() for f in files]==before and not (q.root/"executions.txt").exists(),"interrupted attempt replayed")
+    scan(q)
+
+
+def nonref_deploy(q):
+    setup(q)
+    ident=generic(q,"deploy")
+    token,result=terminal(q,ident,kind="deploy")
+    replay(q,ident,token,result);scan(q)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
     a=p.parse_args()
@@ -392,7 +548,10 @@ def main():
                ("readonly",readonly),("deploy success",lambda q:deploy(q,"success")),
                ("deploy failure",lambda q:deploy(q,"failure")),("deploy drift",lambda q:deploy(q,"drift")),
                ("parallel success",parallel),("parallel primary ending",lambda q:parallel(q,True)),
-               ("parallel same repository",lambda q:parallel(q,same_repo=True)))
+               ("parallel same repository",lambda q:parallel(q,same_repo=True)),
+               ("raw/native token collision",collisions),("identity continuity loss",identity_loss),("source raw guard",raw_guard),
+               ("diagnostic partial",lambda q:diagnostic_fault(q,"partial")),("diagnostic key loss",lambda q:diagnostic_fault(q,"key")),
+               ("partial invocation",lambda q:interrupted(q,"invoke")),("claim crash",lambda q:interrupted(q,"claim")),("nonref deploy",nonref_deploy))
     for name,scenario in scenarios:
         with POC["queue"](POC["executable"](a.pueue),POC["executable"](a.pueued)) as q:scenario(q)
         print("Genuine protected native PASS: "+name,flush=True)
@@ -400,7 +559,7 @@ def main():
 
 if __name__=="__main__":
     try:
-        if sys.argv[1:]==["--legacy-register"]:legacy_register()
+        if sys.argv[1:] in (["--legacy-register"],["--legacy-register-denied"]):legacy_register(sys.argv[1]=="--legacy-register-denied")
         else:main()
     except Exception as err:
         where=":".join(f"{Path(f.filename).name}/{f.lineno}" for f in traceback.extract_tb(err.__traceback__))

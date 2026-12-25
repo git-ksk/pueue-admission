@@ -28,6 +28,8 @@ _ROUTES=frozenset(("direct","park","readonly","deploy","cloud-run","parallel"))
 _TOKEN=re.compile(r"[0-9a-f]{32}",re.ASCII)
 _REQUEST=re.compile(r"[A-Za-z0-9._-]{1,128}",re.ASCII)
 _NATIVE_PHASES=("Stashed","Queued","Running","Paused","Done")
+_MANAGER_IDENTITY="resource-payload-delivery-identity.json"
+_MANAGER_TOKEN=re.compile(r"resource-payload-token-([0-9a-f]{32})\.json",re.ASCII)
 
 
 class TransportAuthority:
@@ -66,14 +68,23 @@ class NativeDelivery:
         if (fresh.key_id,fresh.version)!=(self._identity_pin.key_id,self._identity_pin.version) or not hmac.compare_digest(fresh.key,self._identity_pin.key):
             raise reject()
         lane=ManagedLane(self.history,self.scope,self.provider,self.authority)
-        if initialize:
-            # Missing local continuity plus native opaque evidence is not
-            # a new installation. No implicit repair or migration.
-            if not os.path.lexists(self.history/".identity-v4"):
-                if any(self.candidate(row) for row in self.raw()["tasks"].values()) or list(self.diagnostic_root.iterdir()):
-                    raise reject()
+        manager=PrivateRecords(self.rt.S)
+        local=os.path.lexists(self.history/".identity-v4")
+        remote=os.path.lexists(self.rt.S/_MANAGER_IDENTITY)
+        expected={"schema":4,"scope":self.scope.record(),"identity":lane._identity_ref.record()}
+        if initialize and not local and not remote:
+            if list(self.history.iterdir()) or list(self.diagnostic_root.iterdir()):raise reject()
+            self.initial_history_is_raw()
+            with manager._directory() as fd:
+                manager._publish_record(fd,_MANAGER_IDENTITY,lane._encode_record(_MANAGER_IDENTITY,expected))
             lane.initialize()
+        elif not local or not remote:
+            # Either durable half missing is an uncertain installation,
+            # never permission to adopt a new identity key or alias.
+            raise reject()
         else:lane._continuity()
+        if _json(self.manager_read(lane,_MANAGER_IDENTITY))!=_json(expected):raise reject()
+        self.manager_proofs(lane)
         with PrivateRecords(self.diagnostic_root)._directory() as fd:
             names=os.listdir(fd)
         for name in names:
@@ -84,6 +95,126 @@ class NativeDelivery:
             if native.token!=match[1]:raise reject()
             lane.bound_attempt(native)
         return lane
+
+    def manager_read(self,lane,name):
+        if name!=_MANAGER_IDENTITY and not _MANAGER_TOKEN.fullmatch(name):raise reject()
+        return lane._decode_record(name,self.endpoint.private(self.rt.S/name,4096))
+
+    def manager_proof(self,lane,ctx,token):
+        return {"schema":4,"token":token,"alias":ctx.request_alias,"contract":lane.request_digest(ctx)}
+
+    def manager_proofs(self,lane):
+        manager=PrivateRecords(self.rt.S)
+        with manager._directory() as fd:names=os.listdir(fd)
+        with lane.store._directory() as fd:history=os.listdir(fd)
+        observed={}
+        for name in names:
+            if not name.startswith("resource-payload-token-"):continue
+            match=_MANAGER_TOKEN.fullmatch(name)
+            if not match:raise reject()
+            token=match[1];value=self.manager_read(lane,name)
+            if (type(value) is not dict or set(value)!={"schema","token","alias","contract"}
+                    or type(value["schema"]) is not int or value["schema"]!=4 or value["token"]!=token
+                    or not all(type(value[k]) is str and re.fullmatch(r"[0-9a-f]{64}",value[k]) for k in ("alias","contract"))):
+                raise reject()
+            observed[token]=value
+        expected={}
+        for name in history:
+            if not re.fullmatch(r"[0-9a-f]{64}\.intent",name):continue
+            record=lane._read_record(name);ctx=lane.decode_context(record["context"]);token=record["token"]
+            if name!=ctx.request_alias+".intent" or not _TOKEN.fullmatch(token) or token in expected:raise reject()
+            expected[token]=self.manager_proof(lane,ctx,token)
+        if _json(observed)!=_json(expected):
+            # Dict iteration order isn't part of the identity.
+            if set(observed)!=set(expected) or any(_json(observed[t])!=_json(expected[t]) for t in expected):raise reject()
+
+    def raw_token(self,row):
+        words=shlex.split(row["command"])
+        if not words:return None
+        exe=words[0]
+        submit=exe==str(self.rt.B/"resource-submit")
+        parallel=exe==str(self.rt.B/"resource-parallel")
+        if not (submit and len(words)>1 and words[1] in ("v2-run","heavy-run","review-run") or parallel):
+            return None
+        # Only manager wrapper options, not an arbitrary manual command's
+        # payload arguments, can establish an old native token.
+        if "--" not in words:return None
+        opts=words[2:words.index("--")] if submit else words[1:words.index("--")]
+        if "--token" not in opts:return None
+        if opts.count("--token")!=1 or opts.index("--token")+1>=len(opts):raise reject()
+        token=opts[opts.index("--token")+1]
+        if not _TOKEN.fullmatch(token):raise reject()
+        return token
+
+    def token_inventory(self,raw):
+        result={}
+        for ident,row in raw["tasks"].items():
+            if type(row.get("id")) is not int or str(row["id"])!=ident:raise reject()
+            protected=self.candidate(row)
+            token=self.binding(ident,row)[0].token if protected else self.raw_token(row)
+            if token is None:continue
+            result.setdefault(token,[]).append((ident,row.get("created_at"),protected))
+        for items in result.values():
+            if any(item[2] for item in items) and len(items)!=1:raise reject()
+        return result
+
+    def initial_history_is_raw(self):
+        import resource_park as park
+        import resource_waiting as waiting
+        if any(name.startswith("resource-payload-token-") for name in os.listdir(self.rt.S)):
+            raise reject()
+        if os.path.lexists(park.REGISTRATION) or os.path.lexists(park.JOURNAL):raise reject()
+        raw=self.raw();inventory=self.token_inventory(raw)
+        if any(self.candidate(row) for row in raw["tasks"].values()):raise reject()
+        for entry in park.read().values():
+            if inventory.get(entry["token"])!=[(entry["id"],entry["task_created_at"],False)]:raise reject()
+        if any(name.endswith("-emergency.json") for name in self.rt.state_names()):raise reject()
+        for name in self.rt.lease_names():
+            record=waiting._read(self.rt.S/name,waiting.LEASE_LIMIT)
+            if (type(record) is not dict or not any(items==[(record.get("task"),record.get("created_at"),False)]
+                        for items in inventory.values())):raise reject()
+        for name,pattern in (
+            ("resource-waiting",r"([0-9a-f]{32})\.json"),
+            ("resource-outcomes",r"([0-9a-f]{32})-(launch|exit)\.json")):
+            root=self.rt.S/name
+            if not os.path.lexists(root):continue
+            with PrivateRecords(root)._directory() as fd:entries=os.listdir(fd)
+            for basename in entries:
+                match=re.fullmatch(pattern,basename)
+                if not match:raise reject()
+                value=waiting._read(root/basename,waiting.LEASE_LIMIT)
+                if (type(value) is not dict or value.get("token")!=match[1]
+                        or inventory.get(match[1])!=[(value.get("task"),value.get("created_at"),False)]):raise reject()
+
+    def new_token(self):
+        return secrets.token_hex(16)
+
+    def preflight_token(self,token,*,own_registration=False):
+        import resource_park as park
+        if type(token) is not str or not _TOKEN.fullmatch(token):raise reject()
+        if token in self.token_inventory(self.raw()) or any(rec.get("token")==token for rec in park.read().values()):
+            raise reject()
+        if os.path.lexists(self.rt.S/("resource-payload-token-"+token+".json")):raise reject()
+        for root,names in (
+            (self.rt.S/"resource-waiting",(token+".json",)),
+            (self.rt.S/"resource-outcomes",tuple(token+x for x in ("-launch.json","-pending.json","-exit.json")))):
+            if os.path.lexists(root):
+                with PrivateRecords(root)._directory() as fd:
+                    if any(name in os.listdir(fd) for name in names):raise reject()
+        if any(os.path.lexists(self.rt.S/name) for name in (
+            "resource-v2-"+token+"-lease.json","resource-v2-"+token+"-emergency.json",
+            "resource-v2-"+token+"-recovery-emergency.json")):raise reject()
+        if os.path.lexists(park.REGISTRATION):
+            if not own_registration or self.ctx is None or self.ctx.route!="park":raise reject()
+            from resource_payload import _strict_json
+            record=_strict_json(self.endpoint.private(park.REGISTRATION,4096))
+            expected={"phase":"registering","token":token,"class":self.ctx.kind,"group":self.ctx.native_group,
+                      "payload_hash":self.lane().request_digest(self.ctx),"request_id":self.ctx.request_alias}
+            if type(record) is not dict or any(type(record.get(k)) is not type(v) or record[k]!=v for k,v in expected.items()):
+                raise reject()
+
+    def legacy_preflight(self,kind,label,cmd,cwd):
+        self.endpoint.legacy_preflight(kind,label,cmd,cwd)
 
     def policy_digest(self):
         import resource_config as rc
@@ -241,11 +372,25 @@ class NativeDelivery:
 
     def snapshot(self,raw=None):
         raw=self.raw() if raw is None else raw;rows={}
+        self.token_inventory(raw)
+        known={}
+        if (os.path.lexists(self.rt.S/_MANAGER_IDENTITY) or list(self.history.iterdir())
+                or any(name.startswith("resource-payload-token-") for name in os.listdir(self.rt.S))):
+            lane=self.lane()
+            with lane.store._directory() as fd:entries=os.listdir(fd)
+            for name in entries:
+                if re.fullmatch(r"[0-9a-f]{32}\.bound",name):
+                    data=lane._read_record(name);native=ManagedBinding(**data["native"])
+                    bound=lane.bound_attempt(native)
+                    identity=(native.task_id,native.created_at)
+                    if identity in known:raise reject()
+                    known[identity]=bound.token
         for ident,row in raw["tasks"].items():
             if (type(row.get("id")) is not int or str(row["id"])!=ident or "_source_opaque" in row
                     or "_protected_delivery" in row or type(row.get("status")) is not dict or len(row["status"])!=1):
                 raise reject()
             if not self.candidate(row):
+                if (ident,row.get("created_at")) in known:raise reject()
                 rows[ident]=row;continue
             bound,payload=self.inspect_row(ident,row)
             projected=shlex.join(self.virtual(bound.token,bound.context,payload))
@@ -257,6 +402,7 @@ class NativeDelivery:
 
     def native(self,raw,token,ctx,phase):
         matches=[]
+        self.token_inventory(raw)
         lane=self.lane()
         for ident,row in raw["tasks"].items():
             if not self.candidate(row):continue
@@ -293,13 +439,31 @@ class NativeDelivery:
         return self.lane().request_digest(self.ctx)
 
     def before_register(self,token,ctx):
-        # The common lane independently fences aliases and native tokens.
-        self.lane().reserve(ctx,token)
+        self.preflight_token(token,own_registration=ctx.route=="park")
+        lane=self.lane()
+        name="resource-payload-token-"+token+".json"
+        store=PrivateRecords(self.rt.S)
+        # Independent state witness precedes envelope reservation/native add.
+        # Lost/partial publication on either side is a permanent HOLD.
+        with store._directory() as fd:
+            store._publish_record(fd,name,lane._encode_record(name,self.manager_proof(lane,ctx,token)))
+        lane.reserve(ctx,token)
 
     def add(self,token,ctx,payload):
         self.rt.ensure_current_config()
         # All payload/route/size/approval claims are checked before native add.
         self.validate_payload(payload,ctx)
+        lane=self.lane();self.validate_context(ctx,{"group":ctx.native_group},lane)
+        if not hmac.compare_digest(ctx.payload_proof,lane._proof(payload)):raise reject()
+        snap=self.snapshot()
+        if ctx.route=="parallel":
+            if ctx.native_group!="opportunistic" or not self.rt.valid(snap):raise reject()
+            p,c=self.primary_proof(lane,payload,snap,token,ctx.disk_mib)
+            if (p,c)!=(ctx.primary_binding,ctx.child_binding):raise reject()
+        else:
+            if not self.ad.group_ok(snap):raise reject()
+            group=self.ad.GROUP[ctx.kind] if ctx.route=="park" else self.ad.submit_group(ctx.kind,snap)
+            if ctx.native_group!=group:raise reject()
         self.before_register(token,ctx)
         before=datetime.now().astimezone()
         ident=self.endpoint.call(["add","--stashed","--group",ctx.native_group,"--label",NATIVE_LABEL,
@@ -357,6 +521,16 @@ class NativeDelivery:
         snapshot=self.snapshot();row=snapshot["tasks"][ident]
         raw=self.raw()["tasks"][ident]
         if not row.get("_protected_delivery"):
+            import resource_dispatch as dispatch
+            record=park.read().get(ident)
+            info=self.ad.task_info(raw)
+            if (row!=raw or not record or record.get("phase")!="dispatching"
+                    or record.get("authorized") is not True or not info
+                    or record.get("id")!=ident or record.get("token")!=info[1]
+                    or record.get("task_created_at")!=self.rt.identity(raw)
+                    or dispatch.record_state({**record,"phase":"parked"},raw)!="eligible"):
+                raise reject()
+            self.endpoint.raw_enqueue_allowed(raw)
             self.endpoint.call(["enqueue",ident]);return
         bound,payload=self.inspect_row(ident,raw)
         self.park_record(park.read()[ident],bound,row,("dispatching",))
@@ -376,7 +550,8 @@ class NativeDelivery:
                 store._write_private(handle,_json(identity));os.fsync(fd)
             self.after_invocation()
             found=[]
-            for i,row in self.raw()["tasks"].items():
+            raw=self.raw();self.token_inventory(raw)
+            for i,row in raw["tasks"].items():
                 if not self.candidate(row):continue
                 native,words=self.binding(i,row)
                 if native.token!=token:continue
@@ -449,7 +624,7 @@ class NativeDelivery:
                  or not _REQUEST.fullmatch(request_id) or re.search(r"(?i)^(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|ASIA)",request_id)):
             raise reject()
         payload=Payload(tuple(map(os.fsencode,cmd)),os.fsencode(cwd),env,os.fsencode(label),parallel_options)
-        token=secrets.token_hex(16)
+        token=self.new_token()
         self.spec(token,route,kind,disk,floor)
         self.endpoint.preflight_payload(payload,route,review_profile,cloud_refs)
         ref=self.reference_digest(payload) if cloud_refs else ""
@@ -654,6 +829,12 @@ class ConfiguredEndpoint:
             stdin=self.subprocess.DEVNULL,capture_output=True,timeout=4)
         if result.returncode:raise reject()
         return result.stdout
+
+    def legacy_preflight(self,kind,label,cmd,cwd):
+        pass
+
+    def raw_enqueue_allowed(self,row):
+        pass
 
     def legacy_add(self,kind,label,argv,cwd):
         # Explicitly old raw route; using this is not protected activation.

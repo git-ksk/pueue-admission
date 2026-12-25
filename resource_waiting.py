@@ -269,6 +269,27 @@ def read_waiting_for_outcome(state, token):
     return _read(root / (token + ".json"))
 
 
+def extra_fence_relation(live,task,created):
+    """Only a complete, distinct native lease identity is unrelated.
+
+    Unreadable, missing or malformed records are not clearance. The
+    exit receipt remains an independent observation from cleanup status.
+    """
+    if (type(live) is not dict or type(live.get("task")) is not str or not TASK.fullmatch(live["task"])
+            or not _timestamp(live.get("created_at")) or live.get("phase") not in ("starting","running","stopping","unresolved")
+            or type(live.get("supervisor")) is not int or live["supervisor"]<=1
+            or type(live.get("supervisor_birth")) is not str or not live["supervisor_birth"].strip()
+            or type(live.get("health_protocol")) is not int or live["health_protocol"]!=1
+            or type(live.get("time")) not in (int,float) or not math.isfinite(live["time"]) or live["time"]<=0
+            or ("launch_id" in live and (type(live["launch_id"]) is not str or not TOKEN.fullmatch(live["launch_id"])))):
+        return "unknown"
+    if live["phase"]!="starting" or "pgid" in live:
+        if (type(live.get("pgid")) is not int or live["pgid"]<=1 or live["pgid"]==live["supervisor"]
+                or type(live.get("leader_birth")) is not str or not live["leader_birth"].strip()):
+            return "unknown"
+    return "same" if (live["task"],live["created_at"])==(task,created) else "other"
+
+
 def observe_payload_exit(state, receipt, *, task, created, token, kind, native):
     """Return only an exit code bound to the native task, never raw receipts."""
     if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
@@ -295,10 +316,10 @@ def observe_payload_exit(state, receipt, *, task, created, token, kind, native):
         live = _read(lease, LEASE_LIMIT)
         # The extra slot can contain another independently bound task;
         # never attribute that new lease to a historical protected child.
-        if (kind=="parallel" and isinstance(live,dict) and type(live.get("task")) is str
-                and type(live.get("created_at")) is str
-                and (live["task"],live["created_at"])!=(task,created)):
-            live=None
+        if kind=="parallel":
+            relation=extra_fence_relation(live,task,created)
+            if relation=="unknown":raise ValueError("extra lease identity unavailable")
+            if relation=="other":live=None
         if live is not None and (not isinstance(live, dict) or live.get("task") != task
                 or live.get("created_at") != created or live.get("launch_id") != launch["launch_id"]
                 or live.get("supervisor") != launch["owner_pid"]

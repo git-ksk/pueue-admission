@@ -271,3 +271,61 @@ class PayloadOutcome(unittest.TestCase):
             self.assertLess(child.returncode,0)
         finally:
             if child.poll() is None:child.kill();child.wait(timeout=3)
+
+class ParallelFenceObservation(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.state=Path(temp.name);self.token="bd"*16;self.task="19"
+        self.created=CREATED
+        self.row={"id":int(self.task),"created_at":self.created,"group":"opportunistic",
+                  "_protected_delivery":self.token,"_protected_route":"parallel",
+                  "_protected_info":("parallel",self.token,128,15.0),
+                  "status":{"Running":{"enqueued_at":CREATED,"start":CREATED}}}
+        self.receipt=waiting.identity(self.task,self.row,"parallel",self.token)
+        waiting.mark(self.receipt,"launch-boundary",None)
+        attempt=waiting.begin_outcome(self.state,self.receipt,"synthetic-owner-birth",slot="extra",
+                    task=self.task,created=CREATED,protected_parallel=True)
+        waiting.record_payload_exit(self.state,attempt,os.getpid()+10,0)
+        waiting.mark(self.receipt,"terminal",None,result=0)
+        self.row["status"]={"Done":{"enqueued_at":CREATED,"start":CREATED,"end":CREATED,"result":"Success"}}
+        self.lease=self.state/"resource-extra-lease.json"
+        self.emergency=self.state/"resource-extra-emergency.json"
+        stack=contextlib.ExitStack();self.addCleanup(stack.close)
+        stack.enter_context(patch.multiple(rt,S=self.state,SOURCE_DELIVERY=object()))
+
+    def status(self):
+        return runpy.run_path(str(Path(__file__).with_name("resource-status")))["payload_observation"](
+            {"tasks":{self.task:self.row}},self.task)
+
+    def other(self):
+        return {"task":"20","created_at":CREATED,"phase":"running","supervisor":101,
+                "supervisor_birth":"other-owner","pgid":102,"leader_birth":"other-child",
+                "health_protocol":1,"time":1.0}
+
+    def test_distinct_valid_extra_lease_not_attributed_to_old_child(self):
+        rt.write_lease(self.lease,self.other())
+        status=self.status()
+        self.assertEqual((status["payload_state"],status["payload_exit_code"],status["cleanup_fence"]),
+                         ("EXIT_OBSERVED",0,"NO_FENCE_OBSERVED"))
+
+    def test_unknown_extra_identity_does_not_infer_clean_or_exit(self):
+        for malformed in ({},{"task":"garbage","created_at":"garbage"},
+                          {"task":"20","created_at":CREATED},
+                          {**self.other(),"supervisor_birth":""},{**self.other(),"health_protocol":True}):
+            rt.write_lease(self.lease,malformed)
+            status=self.status()
+            self.assertEqual((status["payload_state"],status["cleanup_fence"]),("UNKNOWN","UNKNOWN"))
+
+    def test_malformed_or_disappeared_emergency_cleanup_unknown_independent_exit(self):
+        rt.write_lease(self.emergency,{})
+        status=self.status()
+        self.assertEqual((status["payload_state"],status["cleanup_fence"]),("EXIT_OBSERVED","UNKNOWN"))
+        original=waiting._read
+        def disappear(path,*a,**kw):
+            if path==self.emergency:
+                path.unlink()
+                raise FileNotFoundError
+            return original(path,*a,**kw)
+        with patch.object(waiting,"_read",side_effect=disappear):
+            status=self.status()
+        self.assertEqual((status["payload_state"],status["cleanup_fence"]),("EXIT_OBSERVED","UNKNOWN"))

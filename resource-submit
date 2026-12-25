@@ -222,10 +222,11 @@ def main(_opaque=None):
             try:
                 from resource_payload_fixture import protected_fixture_observer
                 protected_fixture_observer(rt,ad)
-            except (RuntimeError,ValueError,OSError,TypeError,KeyError,ImportError):
+                if a.kind not in ("audit","v2-run",*RUN_KINDS.values()):
+                    return block('explicit protected submission required in fixture')
+                if a.kind!="audit":rt.SOURCE_DELIVERY.endpoint.raw_worker_allowed(a,cmd)
+            except (RuntimeError,ValueError,OSError,TypeError,KeyError,AttributeError,IndexError,ImportError):
                 return block('protected observation held')
-            if a.kind not in ("audit","v2-run",*RUN_KINDS.values()):
-                return block('explicit protected submission required in fixture')
     worker=a.kind=='v2-run' or a.kind in RUN_KINDS.values()
     if ((worker and (a.config_digest!=rt.config_digest()
                      or not rt.config_options_current(argv[:split])))

@@ -166,8 +166,13 @@ def payload_observation(s,task):
   if kind=='parallel':
    # Legacy extra slot is reused by different attempts. Attribute only
    # exact task/birth fences to this protected child.
-   found=[record(rt.S/name) for name in fences.intersection(names)]
-   result['cleanup_fence']='FENCE_OBSERVED' if any(matches(f,task,t) for f in found) else 'NO_FENCE_OBSERVED'
+   relations=[]
+   for name in fences.intersection(names):
+    try:found=outcome._read(rt.S/name,outcome.LEASE_LIMIT)
+    except (OSError,ValueError,TypeError,RecursionError):found=None
+    relations.append(outcome.extra_fence_relation(found,task,created))
+   result['cleanup_fence']=('FENCE_OBSERVED' if 'same' in relations else
+                            'UNKNOWN' if 'unknown' in relations else 'NO_FENCE_OBSERVED')
   else:
    result['cleanup_fence']='FENCE_OBSERVED' if fences.intersection(names) else 'NO_FENCE_OBSERVED'
   receipt=outcome.read_waiting_for_outcome(rt.S,token)

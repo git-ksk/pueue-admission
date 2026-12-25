@@ -600,18 +600,27 @@ actual owner-authorized custody/endpoint, installation and live
 maintenance are accepted. Default raw CLI and credential rejection
 remain unchanged. No configuration or activation was performed live.
 
-The transport seals actual input bytes before native add; native rows
-contain only a neutral worker stub, token and non-sensitive admission
+The transport validates actual bytes, bounded encoding, admission/approval
+proof and durable reservation before native add. Only after the native
+stash identity is observed does it seal the exact input against that
+identity, before release. Native rows contain only a neutral worker stub, token and non-sensitive admission
 metadata. Release is durable before enqueue. First invocation publishes
 a denial fence before native observation; real launch rechecks native
 task/birth/enqueue/start, configuration, approval, existing admission,
 lease and health fences before consuming the bound payload once.
 Unknown direct enqueue acknowledgments retain an immutable missing-ack
-hold; no new direct job is registered through that uncertainty. Keyed
+hold; no new direct job is registered through that uncertainty. Independent
+manager-state identity and per-token witnesses match the envelope identity
+and intent; a lost half or unexplained protected or historical manager state
+cannot adopt a replacement identity. Native raw and protected token
+incarnations plus old registration/wait/outcome evidence are checked before
+journal/native registration and before worker launch. Keyed
 registration uses the existing journal and dispatcher. Existing legacy
 raw request IDs are checked with their original contract before deriving
 a protected alias; exact existing requests return the old ID, and changed
-inputs hold. Existing native raw rows are never converted or replayed.
+inputs hold. Existing native raw rows are never converted or replayed. The isolated
+adapter permits only exact approved harmless legacy worker/registration/
+enqueue inputs; other manual raw rows are read-only references.
 Historical source v3 test codecs remain distinct; new parallel-only
 encrypted options extend the previously unshipped managed v4 fixture
 format, preserving the existing direct/keyed encoding when absent.
@@ -645,4 +654,6 @@ is explicitly excluded from synthetic leakage scanning; native state,
 logs, telemetry, manager history, encrypted payload/diagnostics and
 captured CLI output are checked. Synthetic captures do not prove arbitrary
 same-UID hostile access, complete namespace rollback, actual Keychain ACL
-or live service/application acceptance. The candidate is not a release.
+or live service/application acceptance. Actual SDK identity across worker
+processes and the live endpoint/configuration are separately unaccepted.
+The candidate is not a release.

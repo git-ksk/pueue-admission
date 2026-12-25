@@ -1231,6 +1231,9 @@ class SourceFixture:
 # resource sample/fault injection are test-specific.
 from resource_delivery import NativeDelivery,ConfiguredEndpoint
 
+LEGACY_PRIMARY_CODE="from pathlib import Path;import time;Path('primary-started').write_text('started');end=time.monotonic()+55\nwhile not Path('primary-release').exists() and time.monotonic()<end:time.sleep(.05)"
+
+
 class ProtectedFixtureEndpoint(ConfiguredEndpoint):
     def __init__(self,rt,ad):
         import subprocess,sys
@@ -1243,6 +1246,57 @@ class ProtectedFixtureEndpoint(ConfiguredEndpoint):
         f._check_root()
         if f._private(root/"fixture-protected-v4",64)!=b"protected-v4\n":raise reject()
         super().__init__(rt,ad,root,(f.python,"-B",str(f.source/"resource-submit")),("--fixture-protected",))
+
+    def legacy_cwd(self,cwd):
+        path=Path(cwd)
+        if path not in (self.root,self.root/"legacy-work"):
+            raise reject()
+        st=path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o700 or st.st_uid!=os.geteuid() or path.resolve()!=path:
+            raise reject()
+
+    def legacy_preflight(self,kind,label,cmd,cwd):
+        self.legacy_cwd(cwd)
+        if (kind!="unit" or label!="legacy-fixture-park" or cmd!=["/usr/bin/true"]
+                or Path(cwd)!=self.root/"legacy-work"):raise reject()
+
+    def raw_enqueue_allowed(self,row):
+        words=shlex.split(row["command"])
+        self.legacy_preflight("unit",row.get("label"),words[words.index("--")+1:],row.get("path"))
+        if words[:2]!=[str(self.rt.B/"resource-submit"),"v2-run"] or "--parked" not in words[:words.index("--")]:
+            raise reject()
+
+    def legacy_add(self,kind,label,argv,cwd):
+        self.legacy_preflight(kind,label,argv[argv.index("--")+1:],cwd)
+        return super().legacy_add(kind,label,argv,cwd)
+
+    def raw_worker_allowed(self,args,cmd):
+        self.legacy_cwd(Path.cwd())
+        raw=json.loads(self.call(["status","--json"]))
+        if (not args.token or not _TOKEN.fullmatch(args.token) or args.min_free_gib!=15.0
+                or args.request_id or args.alongside or args.memory_mib is not None or args.reason):raise reject()
+        matches=[]
+        for ident,row in raw["tasks"].items():
+            words=shlex.split(row["command"])
+            if words[:2]!=[str(self.rt.B/"resource-submit"),args.kind] or "--" not in words:continue
+            opts=words[2:words.index("--")]
+            if opts.count("--token")!=1 or opts[opts.index("--token")+1:opts.index("--token")+2]!=[args.token]:continue
+            if (set(row["status"])!={"Running"} or row["path"]!=str(Path.cwd())
+                    or row["command"]!=row["original_command"] or words[words.index("--")+1:]!=cmd):
+                raise reject()
+            matches.append(row)
+        if len(matches)!=1:raise reject()
+        row=matches[0]
+        if args.kind=="v2-run":
+            self.legacy_preflight(args.job_class,row["label"],cmd,Path.cwd())
+            if args.parked!="v2" or args.disk_mib!=512 or row["group"]!="unit" or args.review_profile or args.cloud_run_ref_digest:
+                raise reject()
+        elif args.kind=="review-run":
+            if row["group"]!="default" or row["label"]!="legacy-review" or cmd!=["/usr/bin/true"]:raise reject()
+        elif args.kind=="heavy-run":
+            if (row["group"]!="heavy" or row["label"]!="legacy-heavy-primary"
+                    or cmd!=[self.fixture.python,"-B","-c",LEGACY_PRIMARY_CODE]):raise reject()
+        else:raise reject()
 
     def native_env(self):
         env=super().native_env()
@@ -1295,6 +1349,29 @@ class ProtectedSourceTransport(NativeDelivery):
         import resource_park
         rt.P=resource_park.P=str(endpoint.root/"intentionally-unavailable-native-client")
         rt.activate_source_delivery(self)
+
+    def new_token(self):
+        marker=self.endpoint.root/"fixture-force-token"
+        if os.path.lexists(marker):
+            token=self.endpoint.private(marker,32).decode("ascii")
+            if not _TOKEN.fullmatch(token):raise reject()
+            return token
+        return super().new_token()
+
+    def diagnostics(self):
+        capture=super().diagnostics()
+        if (self.endpoint.root/"fixture-protected-diagnostic-partial").exists():
+            from unittest.mock import patch
+            original=capture.vault.publish
+            publish=PrivateRecords._publish_record
+            def fault(store,fd,name,value):
+                if name.endswith(".diagnostic-stderr"):raise OSError("synthetic diagnostic publication loss")
+                return publish(store,fd,name,value)
+            def partial(records):
+                with patch.object(PrivateRecords,"_publish_record",fault):
+                    return original(records)
+            capture.vault.publish=partial
+        return capture
 
     def payload_environment(self,cloud_refs=False):
         return self.endpoint.environment(cloud_refs)
