@@ -268,6 +268,15 @@ def scenario(q):
             and allowed_marker.read_bytes() == b"run\n"
             and b"RESULT COMPLETED child_exit=0" in log(allowed),
             "same configuration did not launch when fixture surpassed the tightened floor")
+    import resource_waiting as waiting
+    allowed_done = q.status(allowed, "Done", "Success")
+    allowed_token = option(options(allowed_done, configured_worker, "deploy", allowed_marker), "--token")
+    floor_token = option(floor_argv, "--token")
+    require(waiting.observe_payload_exit(state, waiting.read_waiting_for_outcome(state, allowed_token),
+                task=allowed, created=allowed_done["created_at"], token=allowed_token, kind="deploy") == 0
+            and not (state / "resource-outcomes" / (floor_token + "-launch.json")).exists(),
+            "deploy payload success evidence or pre-launch deferral distinction missing")
+
 
     stale_marker = q.root / "configured-direct-drift.launched"
     q.cli("pause", "--group", "heavy", "--wait")

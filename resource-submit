@@ -255,7 +255,7 @@ def main():
                             # No retry around supervise: once launched, even exit 75 is final.
                             filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
-                            result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,**filters)
+                            result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,**filters)
                             if receipt is not None:
                                 try:waiting.mark(receipt,'terminal',None,result=result)
                                 except (OSError,ValueError,rt.Deferred) as e:print('WAIT RECEIPT RECONCILIATION REQUIRED: '+type(e).__name__,file=sys.stderr,flush=True)

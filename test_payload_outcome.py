@@ -1,0 +1,179 @@
+"""Payload evidence tests in owned state only. No production Pueue client."""
+import contextlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import resource_runtime as rt
+import resource_waiting as waiting
+
+CREATED = "2026-12-25T19:00:00+09:00"
+TOKEN = "ac" * 16
+TASK = "88"
+
+
+class PayloadOutcome(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.bin = self.root / "bin"
+        self.bin.mkdir(mode=0o700)
+        self.slot = "v2-" + TOKEN
+        self.row = {"id": int(TASK), "created_at": CREATED, "group": "heavy",
+                    "path": str(self.root),
+                    "command": shlex.join([str(self.bin / "resource-submit"), "v2-run",
+                                           "--class", "deploy", "--token", TOKEN,
+                                           "--disk-mib", "3072", "--min-free-gib", "15", "--", "/usr/bin/true"]),
+                    "status": {"Running": {"start": CREATED}}}
+        self.receipt = waiting.identity(TASK,self.row,"deploy",TOKEN)
+        stack=contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.multiple(rt,S=self.state,START=self.state/"start.lock",B=self.bin))
+        waiting.mark(self.receipt,"launch-boundary",None)
+
+    def attempt(self):
+        return waiting.begin_outcome(self.state,self.receipt,"fixture-birth",
+                                     slot=self.slot,task=TASK,created=CREATED)
+
+    def observe(self):
+        rec=waiting.read_waiting_for_outcome(self.state,TOKEN)
+        return waiting.observe_payload_exit(self.state,rec,task=TASK,created=CREATED,token=TOKEN,kind="deploy")
+
+    def done(self, code=0):
+        self.row["status"]={"Done":{"enqueued_at":CREATED,"start":CREATED,"end":CREATED,
+                                       "result":"Success" if code==0 else {"Failed":code}}}
+
+    def status(self):
+        observation=runpy.run_path(str(Path(__file__).with_name("resource-status")))["payload_observation"]
+        return observation({"tasks":{TASK:self.row}},TASK)
+
+    def supervise(self, code, **kwargs):
+        marker=self.root/"payload-marker"
+        command=[sys.executable,"-B","-c",
+                 "import pathlib,sys; pathlib.Path(sys.argv[1]).open('ab').write(b'run\\n'); sys.exit(int(sys.argv[2]))",
+                 str(marker),str(code)]
+        with rt.lock(self.state / ("resource-"+self.slot+".lock")) as fd, rt.Gate() as gate:
+            result=rt.supervise(command,self.slot,fd,gate,task=TASK,created=CREATED,
+                                payload_identity=self.receipt,**kwargs)
+        self.assertEqual(marker.read_bytes(),b"run\n")
+        waiting.mark(self.receipt,"terminal",None,result=result)
+        return result
+
+    def test_normal_and_wrapper_exit_independent(self):
+        self.assertEqual(self.supervise(0),0)
+        self.done()
+        self.assertEqual(self.observe(),0)
+        self.assertEqual(self.status(),{"task_id":TASK,"pueue_state":"Done","wrapper_result":"Success",
+                         "payload_state":"EXIT_OBSERVED","payload_exit_code":0,"cleanup_fence":"NO_FENCE_OBSERVED"})
+        self.assertFalse(rt.lease_path(self.slot).exists())
+
+    def test_actual_payload_75_is_not_admission_or_replay(self):
+        self.assertEqual(self.supervise(75),75)
+        self.done(75)
+        result=self.status()
+        self.assertEqual((result["payload_exit_code"],result["wrapper_result"],result["cleanup_fence"]),
+                         (75,{"Failed":75},"NO_FENCE_OBSERVED"))
+        with self.assertRaises(rt.Deferred):
+            waiting.previous(self.receipt)
+
+    def test_success_saved_before_uncertain_final_cleanup(self):
+        def failure():
+            self.assertEqual(self.observe(),0)
+            raise OSError("fixture cleanup transaction failed")
+        self.assertEqual(self.supervise(0,final_check=failure),75)
+        self.done(75)
+        result=self.status()
+        self.assertEqual((result["payload_exit_code"],result["wrapper_result"],result["cleanup_fence"]),
+                         (0,{"Failed":75},"FENCE_OBSERVED"))
+        self.assertTrue(rt.lease_path(self.slot).exists())
+        self.assertFalse(rt.health_live(self.slot))
+        self.assertEqual(waiting.read_waiting_for_outcome(self.state,TOKEN)["result"],75)
+        with rt.Gate() as gate,patch.object(rt.subprocess,"Popen",side_effect=AssertionError("never replay")):
+            with self.assertRaises(rt.Deferred):
+                rt.supervise(["/usr/bin/true"],self.slot,0,gate)
+
+    def test_payload_fsync_failure_retains_existing_fence_and_unknown(self):
+        original=waiting._sync_dir
+        def sync(path):
+            # Inject after the exit link is visible, before its directory
+            # fsync. The prior pending marker must prevent observed success.
+            if (path/(TOKEN+"-exit.json")).exists():raise OSError("fixture fsync failure")
+            return original(path)
+        with patch.object(waiting,"_sync_dir",side_effect=sync):
+            self.assertEqual(self.supervise(0),75)
+        self.done(75)
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        self.assertEqual(self.status()["cleanup_fence"],"FENCE_OBSERVED")
+        self.assertTrue(rt.lease_path(self.slot).exists())
+
+    def test_missing_exit_and_native_success_are_unknown(self):
+        attempt=self.attempt(); self.done()
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        waiting.record_payload_exit(self.state,attempt,123,0)
+        self.assertEqual(self.observe(),0)
+        waiting.record_payload_exit(self.state,attempt,123,0)
+        with self.assertRaises(ValueError):
+            waiting.record_payload_exit(self.state,attempt,123,75)
+        self.assertEqual(self.observe(),0)
+
+    def test_wrong_identity_corrupt_mode_and_pending_never_report_success(self):
+        attempt=self.attempt()
+        waiting.record_payload_exit(self.state,attempt,123,0)
+        self.done()
+        exitfile=self.state/"resource-outcomes"/(TOKEN+"-exit.json")
+        raw=exitfile.read_bytes()
+        for record in ({**attempt,"child_pid":123,"exit_code":True},
+                       {**attempt,"launch_id":"de"*16,"child_pid":123,"exit_code":0},
+                       {**attempt,"token":"bb"*16,"child_pid":123,"exit_code":0}):
+            with self.subTest(record=record):
+                exitfile.write_text(json.dumps(record))
+                self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        exitfile.write_bytes(raw);exitfile.chmod(0o644)
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        exitfile.chmod(0o600)
+        pending=exitfile.with_name(TOKEN+"-pending.json")
+        pending.touch(mode=0o600)
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        pending.unlink()
+        self.assertEqual(self.status()["payload_exit_code"],0)
+        self.row["created_at"]="2026-12-25T19:01:00+09:00"
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+
+    def test_file_fsync_failure_before_exit_publish(self):
+        attempt=self.attempt()
+        real=waiting.os.fsync
+        count=0
+        def sync(fd):
+            nonlocal count
+            count+=1
+            if count==3:raise OSError("file fsync failed before exit publish")
+            real(fd)
+        with patch.object(waiting.os,"fsync",side_effect=sync):
+            with self.assertRaises(OSError):
+                waiting.record_payload_exit(self.state,attempt,123,0)
+        self.done()
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        self.assertFalse((self.state/"resource-outcomes"/(TOKEN+"-exit.json")).exists())
+
+    def test_cleanup_poll_records_direct_child_once(self):
+        # A real self-terminating direct child and the existing bounded cleanup
+        # path: raw negative signal status is evidence, not wrapper success.
+        seen=[]
+        child=subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)"],start_new_session=True)
+        try:
+            self.assertTrue(rt.cleanup_owned(child,{},set(),on_reap=seen.append))
+            self.assertTrue(seen)
+            self.assertTrue(all(code==child.returncode for code in seen))
+            self.assertLess(child.returncode,0)
+        finally:
+            if child.poll() is None:child.kill();child.wait(timeout=3)

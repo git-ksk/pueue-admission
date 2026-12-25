@@ -20,6 +20,7 @@ sys.path.insert(0, str(HERE.parents[1]))
 import resource_admission as ad
 import resource_recovery as recovery
 import resource_runtime as rt
+import resource_waiting as waiting
 
 HARNESS = runpy.run_path(str(HERE.with_name("native-pueue-restart.py")))
 NativeQueue, executable, require, wait_for = (
@@ -113,8 +114,13 @@ def fixture_worker(root, worker_args):
                    DETACHED_HELPER]
     slot = "v2-" + token
     with rt.lock(rt.S / ("resource-" + slot + ".lock")) as fd, rt.Gate() as gate:
-        return rt.supervise(command, slot, fd, gate, task=meta["id"],
-                            created=meta["created_at"], admitted_leases=set())
+        receipt = waiting.identity(meta["id"], meta, GROUP, token)
+        waiting.mark(receipt, "launch-boundary", None)
+        result = rt.supervise(command, slot, fd, gate, task=meta["id"],
+                              created=meta["created_at"], admitted_leases=set(),
+                              payload_identity=receipt)
+        waiting.mark(receipt, "terminal", None, result=result)
+        return result
 
 
 def run_recovery():
@@ -175,6 +181,12 @@ def detached_scenario(q, wrapper):
         require(terminal and terminal["created_at"] == original["created_at"]
                 and terminal["status"]["Done"]["result"] == {"Failed":75}
                 and not rt.health_live(slot), "detached helper must leave a terminal hold, not success")
+        observe_payload = runpy.run_path(str(HERE.parents[1] / "resource-status"))["payload_observation"]
+        observed = observe_payload(rt.state(), task)
+        require(observed["payload_exit_code"] == 0
+                and observed["wrapper_result"] == {"Failed":75}
+                and observed["cleanup_fence"] == "FENCE_OBSERVED",
+                "success evidence was lost behind terminal cleanup hold")
         # Exercise the CLI parser and fixed safe JSON output, using the
         # same already-bound private native adapter and actual process sample.
         output = io.StringIO()
@@ -209,6 +221,12 @@ def detached_scenario(q, wrapper):
              "cooperative helper did not exit")
     require(run_recovery() == [task] and not lease.exists()
             and marker.read_bytes() == b"run\n", "detached fixture did not archive once after ownership resolved")
+    after = observe_payload(rt.state(), task)
+    require(after["payload_exit_code"] == 0
+            and after["wrapper_result"] == {"Failed":75}
+            and after["cleanup_fence"] == "NO_FENCE_OBSERVED"
+            and run_recovery() == [] and marker.read_bytes() == b"run\n",
+            "recovery changed durable payload exit, native result, or launch count")
 
 
 def scenario(q):
