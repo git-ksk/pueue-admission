@@ -126,6 +126,7 @@ class DirectLaneTests(unittest.TestCase):
         from types import SimpleNamespace
         import hashlib
         fixture=SourceFixture.__new__(SourceFixture)
+        fixture.managed=False
         fixture.root=self.root.parent
         vault=fixture.root/"vault";vault.mkdir(mode=0o700)
         keyfile=vault/"test-key";keyfile.write_bytes(self.key);keyfile.chmod(0o600)

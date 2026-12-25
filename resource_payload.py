@@ -136,7 +136,15 @@ class PrivateRecords:
             os.close(fd)
 
     @staticmethod
+    def _basename(name):
+        if (type(name) is not str or name in ("",".","..") or len(name)>255
+                or "/" in name or "\\" in name or "\x00" in name):
+            raise _fail()
+        return name
+
+    @staticmethod
     def _open_new(fd, name):
+        PrivateRecords._basename(name)
         return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                        0o600, dir_fd=fd)
 
@@ -149,6 +157,7 @@ class PrivateRecords:
             os.fsync(stream.fileno())
 
     def _publish_record(self, fd, name, contents):
+        self._basename(name)
         temp = ".pending-" + secrets.token_hex(16)
         file_fd = self._open_new(fd, temp)
         try:
@@ -173,6 +182,7 @@ class Store(PrivateRecords):
     def seal(self, binding, payload):
         try:
             aad = binding.aad()
+            if type(binding.token) is not str or not _HEX32.fullmatch(binding.token): raise _fail()
             encoded = _encode_payload(payload)
             nonce = os.urandom(NONCE_SIZE)
             record = self.magic + nonce + self._cipher.encrypt(nonce, encoded, aad)
@@ -184,6 +194,7 @@ class Store(PrivateRecords):
             raise _fail() from None
 
     def _read(self, fd, token):
+        if type(token) is not str or not _HEX32.fullmatch(token): raise _fail()
         record_fd = os.open(token + ".sealed", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                             dir_fd=fd)
         with os.fdopen(record_fd, "rb") as stream:
@@ -248,8 +259,9 @@ def derive_key(master,name,*,domain=b"pueue-admission/managed-envelope-v4/"):
 
 def attempt_record(native,attempt):
     native.aad()
+    pattern=_MANAGED_TIMESTAMP if type(native) is ManagedBinding else _TIMESTAMP
     if (type(attempt) is not tuple or len(attempt)!=2
-            or any(type(x) is not str or not _TIMESTAMP.fullmatch(x) for x in attempt)):
+            or any(type(x) is not str or not pattern.fullmatch(x) for x in attempt)):
         raise reject()
     try:
         if any(datetime.fromisoformat(x).utcoffset() is None for x in attempt):
@@ -354,7 +366,7 @@ class EnvelopeLane:
         return hmac.new(self._native_key, _json(identity), hashlib.sha256).hexdigest()
 
     def _read_record(self, name, maximum=4096):
-        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.(?:bound|release|attempt-observed|entered)|\.generation-[1-9][0-9]{0,9})", name):
+        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.(?:bound|release|attempt-observed|entered|reserved)|\.generation-[1-9][0-9]{0,9})", name):
             raise reject()
         try:
             with self.store._directory() as fd:
@@ -445,7 +457,9 @@ class EnvelopeLane:
     def _entry_record(self,bound,attempt):
         self.verify_release(bound)
         record=attempt_record(bound.native,attempt)
-        if self._read_record(bound.token+".attempt-observed")!=record:
+        observed=self._read_record(bound.token+".attempt-observed")
+        if (type(observed) is not dict or set(observed)!=set(record)
+                or any(type(observed[k]) is not type(v) or observed[k]!=v for k,v in record.items())):
             raise reject()
         tag=hmac.new(self._entry_key,bound.aad()+b"\0"+_json(record),hashlib.sha256).hexdigest()
         return {**record,"tag":tag}
@@ -491,6 +505,7 @@ _KEY_ID=re.compile(r"[0-9a-f]{32}",re.ASCII)
 _GROUPS={"build":("heavy","build"),"heavy":("heavy",),"unit":("unit",),
          "review":("cloud-review",),"emulator":("heavy",),"simulator":("heavy",),"deploy":("heavy",)}
 _ROUTES=frozenset(("direct","park","legacy","readonly","parallel","deploy","cloud-run"))
+_MANAGED_TIMESTAMP=re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})",re.ASCII)
 _APP="pueue-admission"
 
 
@@ -565,7 +580,7 @@ class ManagedBinding:
 
     def aad(self):
         fields=((self.queue,_HEX32),(self.token,_HEX32),(self.task_id,_ID),
-                (self.created_at,_TIMESTAMP),(self.config_digest,_HEX64))
+                (self.created_at,_MANAGED_TIMESTAMP),(self.config_digest,_HEX64))
         if not all(type(v) is str and pattern.fullmatch(v) for v,pattern in fields):
             raise reject()
         try:
@@ -616,9 +631,9 @@ class ManagedContext:
                 or type(self.review_profile) is not str or type(self.cloud_ref_digest) is not str
                 or type(self.primary_binding) is not str or type(self.child_binding) is not str):
             raise reject()
-        if (self.route=="readonly")!=(self.kind=="review" and bool(self.review_profile)):
-            raise reject()
-        if self.review_profile and self.review_profile!="astra-readonly":
+        if self.route=="readonly":
+            if self.kind!="review" or self.review_profile!="astra-readonly": raise reject()
+        elif self.review_profile:
             raise reject()
         if (self.kind=="deploy")!=(self.route in ("deploy","cloud-run")):
             raise reject()
@@ -776,6 +791,9 @@ class ManagedLane(EnvelopeLane):
     def _decrypt(self,ctx):
         self._validate_scope(ctx)
         ref=KeyRef(ctx.key_id,ctx.key_version)
+        # Exact historic decryption is allowed only while the current
+        # provider generation is consistent with surviving lineage.
+        self._current()
         try:
             key=self.custody.decrypt_key(self.scope,ref)
             if not hmac.compare_digest(ctx.key_proof,self._commitment(ref,key)):
@@ -784,7 +802,7 @@ class ManagedLane(EnvelopeLane):
         except (OSError,ValueError,TypeError,KeyError,AttributeError):
             raise reject() from None
 
-    def _generation_history(self,current):
+    def _generation_history(self,current,proposed_token=None):
         """Never silently select an older or different generation.
 
         Surviving authenticated registration or generation evidence is
@@ -796,7 +814,7 @@ class ManagedLane(EnvelopeLane):
         try:
             with self.store._directory() as fd:
                 names=os.listdir(fd)
-            seen={};intents={};bounds={};artifacts={}
+            seen={};intents={};bounds={};artifacts={};reservations={}
             for name in names:
                 if name==".identity-v4": continue
                 if name.startswith(".generation-"):
@@ -826,6 +844,15 @@ class ManagedLane(EnvelopeLane):
                         bounds[bind.token]=ctx
                     observed=KeyRef(ctx.key_id,ctx.key_version)
                     actual=ctx.key_proof
+                elif re.fullmatch(r"[0-9a-f]{32}\.reserved",name):
+                    raw=self._read_record(name)
+                    if (type(raw) is not dict or set(raw)!={"schema","token","request_alias","contract"}
+                            or type(raw["schema"]) is not int or raw["schema"]!=4
+                            or type(raw["token"]) is not str or name!=raw["token"]+".reserved"
+                            or not all(type(raw[k]) is str and _SHA.fullmatch(raw[k]) for k in ("request_alias","contract"))):
+                        raise reject()
+                    reservations[raw["token"]]=raw
+                    continue
                 elif re.fullmatch(r"[0-9a-f]{32}\.(?:sealed|release|invoked|attempt-observed|entered|claimed)",name):
                     token,ext=name.split(".",1)
                     artifacts.setdefault(token,set()).add(ext)
@@ -836,6 +863,12 @@ class ManagedLane(EnvelopeLane):
                 if (previous!=(observed.key_id,actual) or observed.version>ref.version
                         or observed.version==ref.version and previous!=(ref.key_id,proof)):
                     raise reject()
+            if set(intents)!=set(reservations):
+                raise reject() # interrupted token/alias transaction, never self-repair
+            for token,ctx in intents.items():
+                if _json(reservations[token])!=_json(self._reservation(ctx,token)): raise reject()
+            if proposed_token is not None and proposed_token in set(intents)|set(bounds)|set(artifacts)|set(reservations):
+                raise reject()
             for token,ctx in bounds.items():
                 if token not in intents or _json(ctx.record())!=_json(intents[token].record()) or "sealed" not in artifacts.get(token,()):
                     raise reject()
@@ -858,6 +891,12 @@ class ManagedLane(EnvelopeLane):
             return key
         except (OSError,ValueError,TypeError,AttributeError,KeyError):
             raise reject() from None
+
+    def _proof(self,payload):
+        encoded=_encode_payload(payload)
+        if len(encoded)>MAX_RECORD-len(MAGIC)-NONCE_SIZE-16:
+            raise reject()
+        return hmac.new(self._payload_key,encoded,hashlib.sha256).hexdigest()
 
     def _payload_store(self,bound):
         if type(bound) is not ManagedAttempt:
@@ -910,6 +949,9 @@ class ManagedLane(EnvelopeLane):
                 primary_binding,child_binding)
         return self.select_key(ctx)
 
+    def _reservation(self,ctx,token):
+        return {"schema":4,"token":token,"request_alias":ctx.request_alias,"contract":self.request_digest(ctx)}
+
     def reserve(self,ctx,token):
         if type(token) is not str or not _TOKEN.fullmatch(token): raise reject()
         self._decrypt(ctx)
@@ -918,15 +960,26 @@ class ManagedLane(EnvelopeLane):
         current=self._current()
         if self.select_key(ctx)!=ctx or self._attach_key(ctx,current)!=ctx:
             raise reject()
-        generation=self._generation_history(current)
+        generation=self._generation_history(current,proposed_token=token)
         name=".generation-"+str(current.version)
+        reservation=token+".reserved"
         try:
             with self.store._directory() as fd:
+                try:
+                    os.stat(ctx.request_alias+".intent",dir_fd=fd,follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise reject()
                 try:
                     os.stat(name,dir_fd=fd,follow_symlinks=False)
                 except FileNotFoundError:
                     self.store._publish_record(fd,name,self._encode_record(name,generation))
             if _json(self._read_record(name))!=_json(generation): raise reject()
+            with self.store._directory() as fd:
+                self.store._publish_record(fd,reservation,self._encode_record(reservation,self._reservation(ctx,token)))
+            # If publication of the alias fails after token reservation
+            # it is a durable uncertainty, never a new native add.
         except OSError:
             raise reject() from None
         return super().reserve(ctx,token)
@@ -934,7 +987,9 @@ class ManagedLane(EnvelopeLane):
     def check_intent(self,bound):
         if type(bound) is not ManagedAttempt or bound.native.queue!=self.scope.deployment: raise reject()
         self._validate_scope(bound.context)
-        return super().check_intent(bound)
+        super().check_intent(bound)
+        if _json(self._read_record(bound.token+".reserved"))!=_json(self._reservation(bound.context,bound.token)):
+            raise reject()
 
     def bound_attempt(self,native):
         if type(native) is not ManagedBinding or native.queue!=self.scope.deployment: raise reject()

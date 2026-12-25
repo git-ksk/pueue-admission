@@ -178,7 +178,7 @@ class ManagedTests(unittest.TestCase):
         for bad in (dict(route="unknown"),dict(route="park",kind="deploy",group="heavy"),
                     dict(route="parallel",primary_binding="d"*64,child_binding="d"*64),
                     dict(route="readonly",kind="review",group="cloud-review",review_profile="arbitrary-user-value"),
-                    dict(route="cloud-run",kind="deploy",group="heavy"),dict(floor=float("nan"))):
+                    dict(route="cloud-run",kind="deploy",group="heavy"),dict(review_profile="astra-readonly"),dict(floor=float("nan"))):
             with self.assertRaises(PayloadUnavailable): self.context(**bad)
 
     def test_legacy_codec_not_managed_authority(self):
@@ -196,5 +196,82 @@ class ManagedTests(unittest.TestCase):
             b"synthetic-request",self.payload,"a"*64,"b"*64,approval_context=b"accepted fixture approval",
             route="direct",kind="unit",disk=512,floor=15.0,group="unit")
         self.assertFalse((self.history/(old.token+".claimed")).exists())
+
+
+    def test_duplicate_native_token_and_partial_reservation(self):
+        from unittest.mock import patch
+        original=self.register()
+        before={p.name:p.read_bytes() for p in self.history.iterdir()}
+        new=self.context(b"other-alias")
+        with self.assertRaises(PayloadUnavailable): self.lane.reserve(new,original.token)
+        self.assertEqual({p.name:p.read_bytes() for p in self.history.iterdir()},before)
+        token="b"*32
+        publish=PrivateRecords._publish_record
+        def interrupt(store,fd,name,value):
+            if name==new.request_alias+".intent": raise OSError("synthetic lost publication")
+            return publish(store,fd,name,value)
+        with patch.object(PrivateRecords,"_publish_record",interrupt):
+            with self.assertRaises(PayloadUnavailable): self.lane.reserve(new,token)
+        self.assertTrue((self.history/(token+".reserved")).exists())
+        self.assertFalse((self.history/(new.request_alias+".intent")).exists())
+        after={p.name:p.read_bytes() for p in self.history.iterdir()}
+        with self.assertRaises(PayloadUnavailable): self.lane.reserve(new,token)
+        with self.assertRaises(PayloadUnavailable): self.lane.inspect(original)
+        self.assertEqual({p.name:p.read_bytes() for p in self.history.iterdir()},after)
+
+    def test_old_generation_not_authorized_on_provider_fallback(self):
+        old=self.register()
+        old_claim=self.register(self.context(b"old-entry"),self.binding("b"*32,"2"))
+        self.lane.authorize_release(old_claim)
+        self.observe(old_claim);self.lane.enter(old_claim,self.attempt)
+        self.writer.rotate(self.scope)
+        new=self.register(self.context(b"new-v2"),self.binding("c"*32,"3"))
+        self.assertEqual(new.context.key_version,2)
+        self.assertEqual(self.lane.inspect(old_claim),self.payload)
+        (self.vault/"mock-key2").unlink();(self.vault/"mock-rotation").unlink()
+        for fn in (lambda:self.reopen().inspect(old),
+                   lambda:self.reopen().authorize_release(old),
+                   lambda:self.reopen().consume(old_claim,self.payload,self.attempt)):
+            with self.assertRaises(PayloadUnavailable):fn()
+        self.assertFalse((self.history/(old.token+".release")).exists())
+        self.assertFalse((self.history/(old_claim.token+".claimed")).exists())
+
+    def test_strict_managed_timestamps_and_observation_types(self):
+        for value in ("20261225T120000Z","2026-12-25T12:00:00","2026-12-25T12:00:00+0000",
+                      "2026-12-25T12:00:00.1234567890Z","2026-02-31T12:00:00Z"):
+            with self.assertRaises(PayloadUnavailable):replace(self.binding(),created_at=value).aad()
+            with self.assertRaises(PayloadUnavailable):attempt_record(self.binding(),(value,self.attempt[1]))
+        self.assertTrue(replace(self.binding(),created_at="2026-12-25T12:00:00.123456789+09:00").aad())
+        bound=self.register()
+        self.lane.authorize_release(bound)
+        record=attempt_record(bound.native,self.attempt);record["schema"]=True
+        store=PrivateRecords(self.history)
+        with store._directory() as fd:store._publish_record(fd,bound.token+".attempt-observed",_json(record))
+        with self.assertRaises(PayloadUnavailable):self.lane.enter(bound,self.attempt)
+        self.assertFalse((self.history/(bound.token+".entered")).exists())
+        self.assertFalse((self.history/(bound.token+".claimed")).exists())
+
+    def test_managed_wire_bound_before_any_intent(self):
+        from resource_payload import MAGIC,MAX_RECORD,NONCE_SIZE,_encode_payload
+        empty=replace(self.payload,label=b"")
+        overhead=len(_encode_payload(empty))
+        cap=MAX_RECORD-len(MAGIC)-NONCE_SIZE-16
+        approximate=(cap-overhead)*3//4
+        boundary=None
+        for size in range(max(0,approximate-8),approximate+12):
+            candidate=replace(empty,label=b"x"*size)
+            try:n=len(_encode_payload(candidate))
+            except PayloadUnavailable:continue
+            if n>cap:
+                boundary=candidate;break
+        self.assertIsNotNone(boundary)
+        before={p.name:p.read_bytes() for p in self.history.iterdir()}
+        with self.assertRaises(PayloadUnavailable):self.context(payload=boundary)
+        self.assertEqual({p.name:p.read_bytes() for p in self.history.iterdir()},before)
+        legacy=self.root/"legacy";legacy.mkdir(mode=0o700)
+        binding=Binding("a"*32,"b"*32,"1","2026-12-25T12:00:00Z","c"*64)
+        store=LegacyStore(legacy,b"k"*32)
+        store.seal(binding,boundary)
+        self.assertEqual(store.claim(binding),boundary)
 
 if __name__=="__main__": unittest.main()

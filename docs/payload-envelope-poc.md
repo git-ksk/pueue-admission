@@ -552,8 +552,10 @@ registration, authorization, telemetry and metadata-authentication keys.
 The encryption generation key must be distinct from the identity key by
 both identity and bytes. AEAD uses a separate scoped domain, and the v4
 header and AAD cannot be read as v3. The owner-only metadata has authenticated
-name/context records, immutable intent, bound, release and entry receipts,
-durable generation witnesses, and a one-shot claim. Old accepted requests
+name/context records, independent immutable token reservation and alias
+intent, bound, release and entry receipts, durable generation witnesses,
+and a one-shot claim. Partial token/alias registration is HOLD; duplicate
+token or alias may not create another native row. Old accepted requests
 retain their original encryption generation under rotation; new requests
 use the current one. A lost or replaced generation, missing continuity,
 unknown metadata, uncertain reservation or an old native attempt must hold
@@ -573,7 +575,9 @@ old/new generation selection after isolated daemon restart, exact native
 outcome and lease state, no replay and observed native/manager canaries.
 The common codec tests cover all typed route contexts, but actual v4
 legacy/readonly/deploy/Cloud Run/parallel transport is **not** accepted by
-these tests. The v4 seam still uses the narrow harmless direct/park source
+these tests. The placeholder route enum does not yet authorize actual legacy
+review-run/default or opportunistic parallel group semantics; route-specific
+schema and native transport authority must be established in the next stage. The v4 seam still uses the narrow harmless direct/park source
 adapter. Its diagnostics are the earlier isolated bounded capture, not an
 authorized production viewer or retention policy. Whole-directory rollback,
 malicious same-UID changes, atomic revocation and real OS key ACLs remain
