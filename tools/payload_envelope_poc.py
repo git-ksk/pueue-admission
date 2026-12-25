@@ -6,6 +6,7 @@ managed fixture key. The native queue must never see Payload fields.
 import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import os
 import re
@@ -51,6 +52,12 @@ class Binding:
         ]
         if not all(isinstance(v, str) and pattern.fullmatch(v) for v, pattern in values):
             raise _fail()
+        try:
+            stamp = datetime.fromisoformat(self.created_at)
+            if stamp.utcoffset() is None:
+                raise ValueError
+        except ValueError:
+            raise _fail() from None
         # Schema/route are deliberately distinct from any future production
         # wire format. Keep actual argv, env and cwd out of unencrypted AAD.
         return MAGIC + _json(["native-fixture", *(v for v, _ in values)])
@@ -185,6 +192,18 @@ class Store:
                     or after.st_nlink != 1 or not value.startswith(MAGIC)):
                 raise _fail()
         return value
+
+    def inspect(self, binding):
+        """Authenticated preflight only; no authority to launch."""
+        try:
+            aad = binding.aad()
+            with self._directory() as fd:
+                record = self._read(fd, binding.token)
+                start = len(MAGIC)
+                end = start + NONCE_SIZE
+                return _decode_payload(self._cipher.decrypt(record[start:end], record[end:], aad))
+        except (OSError, InvalidTag, ValueError, TypeError, AttributeError, OverflowError):
+            raise _fail() from None
 
     def claim(self, binding):
         """Authenticate and consume once before launch, even if launch later fails.

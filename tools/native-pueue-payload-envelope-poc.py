@@ -110,13 +110,22 @@ def fixture_worker(token):
         cwd=root, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=4,
     )
     rows = json.loads(status.stdout)["tasks"]
+    for ident, row in rows.items():
+        require(type(row["id"]) is int and str(row["id"]) == ident
+                and isinstance(row["status"], dict) and len(row["status"]) == 1,
+                "invalid isolated native row identity or status")
     matches = [(ident, row) for ident, row in rows.items()
                if "Running" in row["status"] and row["label"] == GENERIC_LABEL
                and native_identity(row, root, token)]
     require(len(matches) == 1, "could not match one running isolated task")
     task_id, row = matches[0]
+    require(type(row["id"]) is int and str(row["id"]) == task_id,
+            "isolated native task key mismatch")
     binding = Binding(bootstrap["queue"], token, task_id, row["created_at"], digest)
     payload = Store(root / "envelopes", read_private(root / "vault" / "test-key", 32)).claim(binding)
+    expected = Payload(tuple(map(os.fsencode, [PYTHON, "-B", str(HERE), "--payload"])) + ARGS,
+                       os.fsencode(root / CWD), ENV)
+    require(payload == expected, "isolated fixture permits only the fixed synthetic payload")
     # This fixture's logging policy is drop, not regex-redact. Do not attach a
     # child's untrusted output or exception text to the native queue log.
     child = subprocess.run(payload.argv, cwd=payload.cwd, env=payload.env, timeout=8,
@@ -268,7 +277,9 @@ def protected_scenario(q):
         token = secrets.token_hex(16)
         task = q.add(*wire(token), options=("--stashed", "--label", GENERIC_LABEL))
         stashed = q.status(task, "Stashed")
-        require(native_identity(stashed, root, token), "unexpected native stub identity")
+        require(type(stashed["id"]) is int and str(stashed["id"]) == task
+                and stashed["status"] == {"Stashed": {"enqueue_at": None}}
+                and native_identity(stashed, root, token), "unexpected native stub identity")
         absent(persisted(q, task, "Stashed"))
         binding = Binding(queue_id, token, task, stashed["created_at"], config_digest(root))
         if case == "wrong-binding":
@@ -326,7 +337,7 @@ def protected_scenario(q):
     scan(root)
     print("Opaque native PASS: same task after restart; exact argv/env/cwd; "
           "stashed, missing, wrong, tampered and replay paths held; "
-          "no canaries in native status, saved state, backups or task/daemon logs.", flush=True)
+          "no canaries in native status or present saved state, backup and task/daemon logs.", flush=True)
 
 
 def main():

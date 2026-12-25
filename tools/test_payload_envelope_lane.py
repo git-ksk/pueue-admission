@@ -1,0 +1,75 @@
+"""Opt-in synthetic tests for the versioned direct envelope lane."""
+from dataclasses import replace
+import tempfile
+from pathlib import Path
+import unittest
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from payload_envelope_poc import Binding, Payload, PayloadUnavailable
+from payload_envelope_lane import BoundAttempt, FixtureLane
+
+
+class DirectLaneTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "envelopes"
+        self.root.mkdir(mode=0o700)
+        self.key = AESGCM.generate_key(bit_length=256)
+        self.lane = FixtureLane(self.root, self.key)
+        self.payload = Payload((b"/usr/bin/true", b"--token=synthetic-not-a-secret"), b"/fixture",
+                               {b"KEY": b"value"})
+        self.context = self.lane.context(b"test-request", self.payload, "a"*64, "b"*64)
+        self.native = Binding("c"*32, "d"*32, "1", "2026-12-25T11:00:00+00:00", "e"*64)
+        self.bound = BoundAttempt(self.native, self.context)
+
+    def test_intent_precedes_binding_and_same_alias_holds(self):
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.bind_stashed(self.bound, self.payload)
+        self.lane.reserve(self.context, self.native.token)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.reserve(self.context, "f"*32)
+        self.lane.bind_stashed(self.bound, self.payload)
+        reopened = FixtureLane(self.root, self.key)
+        self.assertEqual(reopened.bound_attempt(self.native), self.bound)
+        self.assertEqual(reopened.inspect(self.bound), self.payload)
+        self.assertEqual(reopened.consume(self.bound, self.payload), self.payload)
+        with self.assertRaises(PayloadUnavailable):
+            reopened.consume(self.bound, self.payload)
+
+    def test_payload_and_context_do_not_cross_bindings(self):
+        self.lane.reserve(self.context, self.native.token)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.bind_stashed(self.bound, replace(self.payload, argv=(b"/bin/false",)))
+        self.lane.bind_stashed(self.bound, self.payload)
+        different_ctx = replace(self.context, manager_config="0"*64)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.inspect(BoundAttempt(self.native, different_ctx))
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.bound_attempt(replace(self.native, task_id="2"))
+        self.assertEqual(self.lane.inspect(self.bound), self.payload)
+
+    def test_alias_stable_but_separate_key_domains_and_payload_changes(self):
+        ctx = self.lane.context(b"test-request", replace(self.payload, cwd=b"/other"), "a"*64, "b"*64)
+        self.assertEqual(ctx.request_alias, self.context.request_alias)
+        self.assertNotEqual(ctx.payload_proof, self.context.payload_proof)
+        self.assertNotEqual(ctx.payload_proof, self.context.request_alias)
+        self.lane.reserve(self.context, self.native.token)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.reserve(ctx, "f"*32)
+
+    def test_missing_release_or_invalidated_key_holds(self):
+        self.lane.reserve(self.context, self.native.token)
+        self.lane.bind_stashed(self.bound, self.payload)
+        (self.root / (self.native.token + ".bound")).unlink()
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.consume(self.bound, self.payload)
+        other = FixtureLane(self.root, AESGCM.generate_key(bit_length=256))
+        with self.assertRaises(PayloadUnavailable):
+            other.inspect(self.bound)
+
+    def test_fixture_scope_not_deploy_or_review_profile(self):
+        for changed in ({"kind": "deploy"}, {"approval": "production"}, {"floor_gib": 5}):
+            with self.subTest(), self.assertRaises(PayloadUnavailable):
+                self.lane.reserve(replace(self.context, **changed), self.native.token)
+        self.assertEqual(list(self.root.iterdir()), [])

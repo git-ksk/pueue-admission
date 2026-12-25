@@ -44,6 +44,10 @@ Pueue 4.0.5 daemon and a private test key.
    them; the child's harmless marker is a count, not a payload log.
 6. The test scans actual status and persisted state (including gzip state
    and any fixture backup/log files present) for its synthetic canaries.
+   The scan is confined to generated native data/state/envelope files and
+   fixture daemon logs (also manager receipts and audit logs for the second
+   slice), not every file on the host. Backup absence is not evidence of
+   hypothetical backup protection.
    It tests normal release, daemon restarts, and a deliberately repeated
    launch in the disposable queue. It does not infer concealment for an
    unobserved surface from a UI-only check.
@@ -104,3 +108,48 @@ live key, keychain, network SDK, or deployment is involved in the fixture.
   rejected, interrupted and restarted jobs in isolated native environments.
   Keep request ID, deploy scope, #37, #39 and the existing production
   install/version gates separate.
+
+## Second slice: direct build lane seam
+
+The separate opt-in tool `tools/native-pueue-envelope-direct-lane.py`
+uses a v2-specific, authenticated context: native task identity, keyed
+request alias, keyed payload proof, actual resource configuration and
+policy digests, fixed class/estimates and fixed synthetic approval scope.
+HKDF separates the encryption, request-alias and payload-proof keys.
+A durable alias reservation precedes the native stashed add, and a
+non-overwriting sealed/bound record must exist before release. A duplicate
+reservation holds, including after an uncertain native add; the fixture is
+not an operational registration reconciliation or key provider.
+
+In the isolated build-only lane, the worker verifies the actual opaque
+native row, inspects the bound payload, and projects that authenticated
+one row into the existing worker's expected in-memory format. The normal
+`resource-submit v2-run` Python entrypoint, admission, recovery, pre-launch
+receipt, lease, and supervisor are then used. The projection itself is
+not passed back to Pueue; the existing supervisor gets the real argv and
+cwd, exact synthetic env, and dropped child output after a one-shot
+claim. The test key provider accepts only a private disposable fixture
+Home. No normal installed command or default route is modified.
+
+The direct lane proves only one opaque build task (not concurrent opaque
+peers or parked/deploy and not privileged readonly review overlap). It
+retains unknown-peer rejection and does not grant any new worker
+classification in production. Host probes in the disposable daemon use
+deterministic test values, while outer managed tests retain real admission.
+A low-resource fixture is held by existing v2 admission before launch;
+the same native job can continue when the synthetic headroom changes.
+
+    /absolute/path/to/venv/bin/python -B -m unittest discover -s tools -p test_payload_envelope_lane.py -v
+    /absolute/path/to/venv/bin/python -B tools/native-pueue-envelope-direct-lane.py \
+      --pueue /absolute/path/to/pueue --pueued /absolute/path/to/pueued
+
+This does not establish production-safe request reconciliation, concurrent
+opaque cwd resolution, key storage/custody, installed distribution,
+readonly-profile integration, free-text label retrieval, legacy route /
+parked route migration, full output-handling policy or all-route
+acceptance. In particular, same-UID deletion of claim markers, directory/
+backup rollback and loss of all durable state are outside the fixture's
+replay guarantee. It checks raw and individual Base64 synthetic canaries
+within present fixture artifacts and actual native state and logs, not all
+arbitrary transformations, storage media, host or third-party output.
+Neither #41 nor any rollout gate is closed by this test.
