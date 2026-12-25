@@ -85,8 +85,18 @@ def done(q, ident, created):
     require(json.loads(waiting.read_text())["phase"] == "terminal"
             and not (q.root / "home/.local/state" / ("resource-v2-" + token + "-lease.json")).exists(),
             "existing receipt/lease lifecycle did not complete")
+    state_root=q.root/"home/.local/state"
+    outcome=json.loads((state_root/"resource-outcomes"/(token+"-exit.json")).read_text())
+    launch=json.loads((state_root/"resource-outcomes"/(token+"-launch.json")).read_text())
+    final_wait=json.loads(waiting.read_text())
+    require(outcome["exit_code"]==0 and all(outcome[k]==v for k,v in launch.items())
+            and outcome["native_start"]==row["status"]["Done"]["start"]
+            and outcome["native_enqueued_at"]==row["status"]["Done"]["enqueued_at"]
+            and outcome["task"]==ident and outcome["created_at"]==created
+            and final_wait["result"]==0,"keyed #40 payload outcome/attempt mismatch")
     D["absent_metadata"](POC["persisted"](q, ident, "Done"),GEN_CANARIES)
     D["absent_metadata"](q.cli("status", "--json").encode(),GEN_CANARIES)
+    return outcome
 
 
 def ordinary(q):
@@ -108,7 +118,7 @@ def ordinary(q):
             "resource hold lost after daemon restart")
     marker.unlink()
     require(invoke(q, "--tick") == ident, "existing dispatcher did not release")
-    done(q, ident, initial["created_at"])
+    original_outcome=done(q, ident, initial["created_at"])
     require(rec(q, ident)["phase"] == "dispatched", "dispatch not made durable")
     restart(q)
     require(invoke(q, "--submit",kind="unit") == ident and len(q.tasks()) == 1
@@ -117,7 +127,11 @@ def ordinary(q):
     q.status(ident, "Stashed")
     q.cli("enqueue", ident)
     q.status(ident, "Done", {"Failed": 75})
-    require((q.root / "executions.txt").read_bytes() == b"executed\n", "native replay executed")
+    token=task_token(initial)
+    state_root=q.root/"home/.local/state"
+    require((q.root / "executions.txt").read_bytes() == b"executed\n"
+            and json.loads((state_root/"resource-outcomes"/(token+"-exit.json")).read_text())==original_outcome,
+            "native replay executed or changed original outcome")
     q.cli("remove",ident)
     require(not q.tasks(),"terminal fixture could not be removed for key-history test")
     restart(q)
@@ -128,6 +142,11 @@ def ordinary(q):
     invoke(q,"--submit",75,kind="unit")
     require(not q.tasks() and (q.root/"executions.txt").read_bytes()==b"executed\n",
             "replacement key with missing native history allowed duplicate registration")
+    (q.root/"envelopes"/".key-continuity").unlink()
+    invoke(q,"--submit",75,kind="unit")
+    require(not q.tasks() and not (q.root/"envelopes"/".key-continuity").exists()
+            and (q.root/"executions.txt").read_bytes()==b"executed\n",
+            "missing continuity witness was recreated over older evidence")
     q.stop()
     D["scan"](q,GEN_CANARIES)
 
@@ -160,13 +179,13 @@ def lost_enqueue(q):
     marker = q.root / "fixture-drop-enqueue-ack"
     private_file(marker, b"drop\n")
     invoke(q, "--tick", 75)
-    done(q, ident, initial["created_at"])
+    original_outcome=done(q, ident, initial["created_at"])
     require(rec(q, ident)["phase"] == "dispatching", "unknown enqueue not retained")
     restart(q)
     marker.unlink()
     require(invoke(q, "--submit") == ident and len(q.tasks()) == 1
             and invoke(q, "--tick") == "", "uncertain enqueue replayed")
-    done(q, ident, initial["created_at"])
+    require(done(q, ident, initial["created_at"])==original_outcome,"uncertain enqueue outcome changed after restart")
     q.stop()
     D["scan"](q,GEN_CANARIES)
 

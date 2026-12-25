@@ -299,3 +299,11 @@ manifest/index and crypto distribution (#38), approved bounded
 encrypted diagnostic retention, and complete real-environment acceptance
 are still required. No installed/default behavior or credential filter
 is changed by the opt-in feature path; this is not production GO.
+
+The keyed native acceptance also checks the exact #40 launch/exit records
+against native enqueue/start times and the waiting result, and ensures
+restarts cannot change the first exit evidence. The abrupt-claim fixture
+checks #49 idle tick preserves the starting lease and launch receipt;
+missing key-continuity evidence is not reinitialized over old history.
+The parked claim rechecks the keyed request contract and original registry
+fingerprint/phase immediately before consumption.

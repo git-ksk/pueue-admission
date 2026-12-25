@@ -171,10 +171,26 @@ def scenario(q, wrong_key=False, no_release=False, cancelled=False, claim_crash=
                 and not (q.root/"executions.txt").exists() and (q.root/"envelopes"/(token+".claimed")).exists()
                 and not (q.root/"home/.local/state/resource-outcomes"/(token+"-exit.json")).exists(),
                 "claim-boundary interruption not held")
+        state_root=q.root/"home/.local/state"
+        lease=state_root/("resource-v2-"+token+"-lease.json")
+        launch=state_root/"resource-outcomes"/(token+"-launch.json")
+        original=[p.read_bytes() for p in (lease,launch,waiting)]
+        lease_rec,launch_rec,wait_rec=map(json.loads,original)
+        require(lease_rec["phase"]=="starting" and wait_rec["phase"]=="launch-boundary"
+                and lease_rec["launch_id"]==launch_rec["launch_id"]
+                and launch_rec["task"]==ident,"claim crash lost starting fence or launch evidence")
+        tick=subprocess.run([PYTHON,"-B",str(REPO/"resource-submit"),"audit","--fixture-opaque-tick"],
+                            cwd=q.root,env=env,capture_output=True,timeout=10)
+        absent_metadata(tick.stdout+tick.stderr)
+        require(tick.returncode==0 and tick.stdout==b"" and [p.read_bytes() for p in (lease,launch,waiting)]==original,
+                "#49 idle tick incorrectly released or changed starting fence")
+        require(not list(state_root.glob("resource-v2-lease-recovered-*")),"unexpected recovery archive")
         (q.root/"fixture-stop-after-claim").unlink()
         q.cli("restart","--in-place","--stashed",ident);q.status(ident,"Stashed")
         q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
-        require(not (q.root/"executions.txt").exists(),"claimed attempt replayed")
+        require(not (q.root/"executions.txt").exists() and [p.read_bytes() for p in (lease,launch,waiting)]==original
+                and not (state_root/"resource-outcomes"/(token+"-exit.json")).exists(),
+                "claimed attempt replayed or changed original evidence")
         scan(q);q.stop();scan(q)
         print("Source direct abrupt claim-boundary exit PASS: no replay or payload",flush=True)
         return

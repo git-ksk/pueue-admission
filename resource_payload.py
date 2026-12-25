@@ -799,19 +799,24 @@ class SourceFixture:
         if (self.root/"fixture-drop-enqueue-ack").exists():
             raise self.subprocess.TimeoutExpired("isolated enqueue",3)
 
+    def _verify_park_record(self,rec,bound,row,phases):
+        ctx=bound.context
+        current=self._current_lane()
+        if (ctx.approval!=PARK_APPROVAL or rec.get("phase") not in phases
+                or rec.get("authorized") is not True or rec.get("token")!=bound.token
+                or rec.get("id")!=bound.native.task_id or rec.get("task_created_at")!=bound.native.created_at
+                or rec.get("request_id")!=ctx.request_alias or rec.get("request_hash")!=current.request_digest(ctx)
+                or rec.get("fingerprint")!=current.fingerprint(row)):
+            raise reject()
+
     def enqueue_parked(self,ident):
         import resource_park as park
         snap=self.snapshot();row=snap["tasks"][ident]
         rec=park.read()[ident]
         raw=self._raw()["tasks"][ident]
         bound,payload=self._inspect_row(ident,raw)
-        ctx=bound.context
-        if (ctx.approval!=PARK_APPROVAL or rec["phase"]!="dispatching"
-                or rec.get("authorized") is not True or rec.get("token")!=bound.token
-                or rec.get("request_id")!=ctx.request_alias or rec.get("request_hash")!=self._current_lane().request_digest(ctx)
-                or rec.get("fingerprint")!=self.fingerprint(row)):
-            raise reject()
-        self._release(bound.native,ctx)
+        self._verify_park_record(rec,bound,row,("dispatching",))
+        self._release(bound.native,bound.context)
 
     def submit(self,kind,label,cmd,disk,floor,request_id=None):
         import resource_park as park
@@ -902,6 +907,8 @@ class SourceFixture:
             import resource_park as park
             park.worker_authorized(self.bound.native.task_id,row,list(map(os.fsdecode,self.prepared.argv)),
                                    self.ctx.kind,self.bound.token)
+            self._verify_park_record(park.read()[self.bound.native.task_id],self.bound,row,
+                                     ("dispatching","dispatched"))
         current=self._current_lane()
         current.verify_release(self.bound)
         actual=current.consume(self.bound,self.prepared)
