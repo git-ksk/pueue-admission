@@ -268,6 +268,37 @@ def scenario(q):
             and allowed_marker.read_bytes() == b"run\n"
             and b"RESULT COMPLETED child_exit=0" in log(allowed),
             "same configuration did not launch when fixture surpassed the tightened floor")
+    import resource_waiting as waiting
+    allowed_done = q.status(allowed, "Done", "Success")
+    allowed_token = option(options(allowed_done, configured_worker, "deploy", allowed_marker), "--token")
+    floor_token = option(floor_argv, "--token")
+    require(waiting.observe_payload_exit(state, waiting.read_waiting_for_outcome(state, allowed_token),
+                task=allowed, created=allowed_done["created_at"], token=allowed_token, kind="deploy",native=waiting.native_attempt(allowed_done["status"])) == 0
+            and not (state / "resource-outcomes" / (floor_token + "-launch.json")).exists(),
+            "deploy payload success evidence or pre-launch deferral distinction missing")
+
+    # Force only the owned harmless task through native restart --in-place.
+    # The existing launch receipt must prevent actual replay and the old
+    # exit record must not bind to the changed native start attempt.
+    old_attempt=waiting.native_attempt(allowed_done["status"])
+    q.cli("restart","--in-place",allowed)
+    restarted=HARNESS["wait_for"](
+        lambda: (row if "Done" in (row:=q.tasks().get(allowed,{})).get("status",{})
+                 and waiting.native_attempt(row["status"])!=old_attempt else None),
+        "native restart did not produce a different attempt")
+    require(same_native_identity(allowed_done,restarted)
+            and restarted["status"]["Done"]["result"]=={"Failed":75}
+            and allowed_marker.read_bytes()==b"run\n",
+            "restarted native task was replayed or lost its identity")
+    try:
+        waiting.observe_payload_exit(state,waiting.read_waiting_for_outcome(state,allowed_token),
+                task=allowed,created=restarted["created_at"],token=allowed_token,kind="deploy",
+                native=waiting.native_attempt(restarted["status"]))
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("old exit was attributed to a different native attempt")
+
 
     stale_marker = q.root / "configured-direct-drift.launched"
     q.cli("pause", "--group", "heavy", "--wait")
