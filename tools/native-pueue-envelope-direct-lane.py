@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Non-installed synthetic direct-route seam around the existing v2-run CLI."""
 import argparse
+import base64
 from datetime import datetime
 import hashlib
 import json
@@ -16,7 +17,7 @@ import traceback
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from payload_envelope_poc import Binding, Payload
-from payload_envelope_lane import FixtureLane, BoundAttempt, KIND, DISK, FLOOR, reject
+from payload_envelope_lane import FixtureLane, BoundAttempt, KIND, DISK, FLOOR, APPROVAL, PARK_APPROVAL, reject
 
 HERE = Path(__file__).resolve()
 REPO = HERE.parents[1]
@@ -98,11 +99,11 @@ def cli(root, args):
     return result.stdout
 
 
-def wire(token):
-    return [PYTHON, "-B", str(HERE), "--worker", token]
+def wire(token, parked=False):
+    return [PYTHON, "-B", str(HERE), "--park-worker" if parked else "--worker", token]
 
 
-def native(root, token, phase, snapshot):
+def native(root, token, phase, snapshot, parked=False):
     matches = []
     for ident, row in snapshot["tasks"].items():
         require(type(row["id"]) is int and str(row["id"]) == ident, "native key mismatch")
@@ -111,7 +112,7 @@ def native(root, token, phase, snapshot):
         words = shlex.split(row["command"])
         if token not in words:
             continue
-        require(words == wire(token) and row["command"] == row["original_command"]
+        require(words == wire(token, parked) and row["command"] == row["original_command"]
                 and row["group"] == "heavy" and row["path"] == str(root)
                 and row["label"] == GENERIC and phase in row["status"], "native stub identity mismatch")
         if phase == "Stashed":
@@ -166,15 +167,16 @@ def submit(args):
     return 0
 
 
-def worker(token):
+def worker(token, parked=False):
     root = Path.cwd()
     allowed_root(root)
     rt, ad = runtime(root)
     raw = json.loads(cli(root, ["status", "--json"]))
-    native_binding, _ = native(root, token, "Running", raw)
+    native_binding, _ = native(root, token, "Running", raw, parked)
     lane = IsolatedTestKeyProvider(root).open()
     bound = lane.bound_attempt(native_binding)
-    require(bound.context.manager_config == rt.CONFIG.identity_digest
+    require(bound.context.approval == (PARK_APPROVAL if parked else APPROVAL)
+            and bound.context.manager_config == rt.CONFIG.identity_digest
             and bound.context.policy == policy_digest(rt.CONFIG), "configuration/policy changed")
     prepared = lane.inspect(bound)
     require(prepared == expected(root), "only the fixed synthetic input may execute")
@@ -183,14 +185,17 @@ def worker(token):
     require(ad.valid_estimates(KIND, DISK, FLOOR), "resource estimate invalid")
     virtual_argv = [str(rt.B / "resource-submit"), "v2-run", "--class", KIND, "--token", token,
                     "--disk-mib", str(DISK), "--min-free-gib", str(FLOOR),
-                    "--", *list(map(os.fsdecode, prepared.argv))]
+                    *(["--parked", "v2"] if parked else []), "--", *list(map(os.fsdecode, prepared.argv))]
+    if parked:
+        import resource_dispatch as dispatch
+        dispatch.fingerprint = lane.fingerprint
     original_supervise = rt.supervise
     # Adapt only the private native observation seam for the authenticated
     # own row. A second opaque peer is not interpreted; the existing
     # active_jobs and admission code fail closed on unknown peers.
     def projected_state(*, env=None, timeout=10):
         observed = json.loads(cli(root, ["status", "--json"]))
-        current, row = native(root, token, "Running", observed)
+        current, row = native(root, token, "Running", observed, parked)
         if current != native_binding:
             raise rt.Deferred("fixture identity changed")
         projected = {**row, "command": shlex.join(virtual_argv),
@@ -242,8 +247,16 @@ def setup(q):
             q.cli("group", "add", group, "--parallel", str(cap))
 
 
+def absent_metadata(raw):
+    POC["absent"](raw)
+    require(all(v not in raw and base64.b64encode(v) not in raw for v in (LABEL.encode(), REQUEST_ID.encode())),
+            "raw label or request identity persisted")
+
+
 def scan(q):
     POC["scan"](q.root)
+    for p in q.root.glob("daemon-*.log"):
+        absent_metadata(p.read_bytes())
     for directory in ("data", "state", "home/.local/state", "home/Library/Logs", "envelopes"):
         for p in (q.root / directory).rglob("*"):
             if not p.is_file() or p.is_symlink():
@@ -252,9 +265,7 @@ def scan(q):
             if raw.startswith(b"\x1f\x8b"):
                 import gzip
                 raw = gzip.decompress(raw)
-            POC["absent"](raw)
-            require(LABEL.encode() not in raw and REQUEST_ID.encode() not in raw,
-                    "raw label or request identity persisted")
+            absent_metadata(raw)
 
 
 def scenario(q):
@@ -304,9 +315,7 @@ def scenario(q):
             "existing receipt/lease lifecycle not completed")
     POC["persisted"](q, ident, "Done")
     visible = q.cli("status", "--json").encode("utf-8")
-    POC["absent"](visible)
-    require(LABEL.encode() not in visible and REQUEST_ID.encode() not in visible,
-            "raw metadata in native status")
+    absent_metadata(visible)
     scan(q)
     q.stop()
     scan(q)
@@ -329,8 +338,8 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) >= 2 and sys.argv[1] == "--submit":
             sys.exit(submit(sys.argv[2:]))
-        if len(sys.argv) == 3 and sys.argv[1] == "--worker":
-            sys.exit(worker(sys.argv[2]))
+        if len(sys.argv) == 3 and sys.argv[1] in ("--worker", "--park-worker"):
+            sys.exit(worker(sys.argv[2], parked=sys.argv[1] == "--park-worker"))
         sys.exit(main())
     except Exception as err:
         # Test diagnostics only: no exception message, payload or raw output.

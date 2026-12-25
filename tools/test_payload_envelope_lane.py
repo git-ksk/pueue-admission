@@ -3,6 +3,7 @@ from dataclasses import replace
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from payload_envelope_poc import Binding, Payload, PayloadUnavailable
@@ -73,3 +74,24 @@ class DirectLaneTests(unittest.TestCase):
             with self.subTest(), self.assertRaises(PayloadUnavailable):
                 self.lane.reserve(replace(self.context, **changed), self.native.token)
         self.assertEqual(list(self.root.iterdir()), [])
+
+
+    def test_malformed_alias_never_reaches_storage(self):
+        bound = replace(self.bound, context=replace(self.context, request_alias="../outside"))
+        with patch.object(self.lane, "_read_record") as read:
+            with self.assertRaises(PayloadUnavailable):
+                self.lane.check_intent(bound)
+            read.assert_not_called()
+        with patch("os.open") as open_file:
+            with self.assertRaises(PayloadUnavailable):
+                self.lane._read_record("../outside.intent")
+            open_file.assert_not_called()
+
+    def test_park_context_is_not_direct_authority(self):
+        from payload_envelope_lane import PARK_APPROVAL
+        ctx = self.lane.context(b"test-request", self.payload, "a"*64, "b"*64, approval=PARK_APPROVAL)
+        self.assertNotEqual(ctx, self.context)
+        self.lane.reserve(ctx, self.native.token)
+        self.lane.bind_stashed(BoundAttempt(self.native, ctx), self.payload)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.inspect(self.bound)

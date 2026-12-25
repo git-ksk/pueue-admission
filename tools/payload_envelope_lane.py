@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from payload_envelope_poc import Binding, PayloadUnavailable, Store, _encode_payload, _json
 
 APPROVAL = "isolated-synthetic-direct-build-v1"
+PARK_APPROVAL = "isolated-synthetic-keyed-park-build-v1"
 KIND = "build"
 DISK = 512
 FLOOR = 15
@@ -39,7 +40,7 @@ class Context:
                 self.request_alias, self.payload_proof, self.manager_config, self.policy))
                 or self.kind != KIND or type(self.disk_mib) is not int or self.disk_mib != DISK
                 or type(self.floor_gib) is not int or self.floor_gib != FLOOR
-                or self.approval != APPROVAL):
+                or self.approval not in (APPROVAL, PARK_APPROVAL)):
             raise reject()
         return asdict(self)
 
@@ -71,15 +72,16 @@ class FixtureLane:
         self.store = Store(path, _derive(fixture_key, b"envelope"))
         self._alias_key = _derive(fixture_key, b"request-alias")
         self._payload_key = _derive(fixture_key, b"payload-proof")
+        self._native_key = _derive(fixture_key, b"park-fingerprint")
 
     def _proof(self, payload):
         return hmac.new(self._payload_key, _encode_payload(payload), hashlib.sha256).hexdigest()
 
-    def context(self, request_id, payload, config_digest, policy_digest):
+    def context(self, request_id, payload, config_digest, policy_digest, *, approval=APPROVAL):
         if type(request_id) is not bytes or not request_id or len(request_id) > 256:
             raise reject()
         alias = hmac.new(self._alias_key, request_id, hashlib.sha256).hexdigest()
-        ctx = Context(alias, self._proof(payload), config_digest, policy_digest)
+        ctx = Context(alias, self._proof(payload), config_digest, policy_digest, approval=approval)
         ctx.record()
         return ctx
 
@@ -94,7 +96,16 @@ class FixtureLane:
         except OSError:
             raise reject() from None
 
+    def fingerprint(self, virtual_row):
+        # The old park registry fingerprint would expose an unkeyed digest
+        # of the actual command/path. Retain its identity fields, but use a
+        # separate fixture-specific, keyed digest.
+        identity = [virtual_row.get(k) for k in ("created_at", "group", "path", "command")]
+        return hmac.new(self._native_key, _json(identity), hashlib.sha256).hexdigest()
+
     def _read_record(self, name, maximum=4096):
+        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.bound)", name):
+            raise reject()
         try:
             with self.store._directory() as fd:
                 handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -116,6 +127,7 @@ class FixtureLane:
 
     def check_intent(self, bound):
         ctx = bound.context
+        bound.aad()  # validate both context and native identity before any path access
         recorded = self._read_record(ctx.request_alias + ".intent")
         if recorded != {"schema": 2, "token": bound.token, "context": ctx.record()}:
             raise reject()

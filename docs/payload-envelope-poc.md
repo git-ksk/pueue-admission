@@ -153,3 +153,44 @@ replay guarantee. It checks raw and individual Base64 synthetic canaries
 within present fixture artifacts and actual native state and logs, not all
 arbitrary transformations, storage media, host or third-party output.
 Neither #41 nor any rollout gate is closed by this test.
+
+## Third slice: keyed park and restart seam (not rollout-ready)
+
+The opt-in single-build fixture adds the actual existing
+`resource_park.auto_intake`, `register_locked`, `tick`,
+`resource_dispatch.dispatch_once`, and worker authorization path to the
+direct worker experiment. Its explicit in-process adapter replaces the
+native add/enqueue/state surface, persists a keyed request alias and
+payload proof rather than a raw request ID or unkeyed raw-input hash, and
+uses a separately derived HMAC fingerprint for the legacy registry's
+identity fields. Only the opaque worker stub with a generic label and
+private non-payload cwd/env crosses the native queue boundary. The
+actual argv/env/cwd are authenticated, the synthetic direct and parked
+approval scopes differ, and only the fixed synthetic input is allowed.
+This is source checkout behavior, not the installed registry/index path.
+
+The fixture is designed to check low-headroom park, daemon restart while
+stashed, same-request retrieval rather than re-registration, denial of
+changed synthetic arguments, automatic release via the existing dispatcher
+tick on restored headroom, actual worker/receipt/lease completion, and
+a replay attempt in the disposable native queue. Independent disposable
+queues inject a lost add acknowledgement after binding (journal retained, no new add)
+and lost enqueue acknowledgement (dispatch intent retained, no second
+enqueue). A separate unapproved native release exercises the original
+worker authorization boundary; no claim or payload execution is allowed,
+and the existing reconciliation holds the changed row. These are application-level lost-response simulations, not a
+claim that OS crash / disk rollback or real production recovery has been
+accepted. A different request, multiple simultaneous opaque jobs, the
+production request-index and #40 changes, install/migration, deploy,
+privileged readonly profile, cancellation/recovery of uncertain outcomes,
+and real key custody are not covered by this slice. It never automatically
+reconciles a lost response or launches an uncertain new attempt.
+
+    /absolute/path/to/venv/bin/python -B tools/native-pueue-envelope-park-lane.py \
+      --pueue /absolute/path/to/pueue --pueued /absolute/path/to/pueued
+
+Canary scans use raw and individually Base64-encoded synthetic data,
+label and request ID in the observed native data/log/backup/status and
+manager registry/receipt surfaces. The source fixture remains an
+experiment only. Remove redundant experiment code or replace it with
+the final installed integration's actual acceptance paths before release.
