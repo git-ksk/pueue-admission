@@ -263,8 +263,18 @@ def crash_after_reap(q,wrapper):
     wait_for(lambda:(q.root/(token+"-reaped")).exists(),"durable reap rendezvous not reached")
     observe_payload=runpy.run_path(str(HERE.parents[1]/"resource-status"))["payload_observation"]
     before=observe_payload(rt.state(),task)
-    require(before["payload_exit_code"]==0 and before["cleanup_fence"]=="FENCE_OBSERVED",
-            "exit must be observable before owned supervisor is stopped")
+    if before["payload_exit_code"]!=0 or before["cleanup_fence"]!="FENCE_OBSERVED":
+        native=q.tasks()[task]
+        details={"observation":before,"native_state":list(native["status"]),
+                 "native_attempt":waiting.native_attempt(native["status"]),"info":ad.task_info(native) is not None,
+                 "id_type":type(native.get("id")).__name__}
+        try:
+            details["direct_exit"]=waiting.observe_payload_exit(rt.S,waiting.read_waiting_for_outcome(rt.S,token),
+                task=task,created=native["created_at"],token=token,kind=GROUP,native=waiting.native_attempt(native["status"]))
+        except (ValueError,OSError,TypeError,KeyError,RecursionError) as exc:
+            details["direct_error"]=str(exc)
+        raise RuntimeError("owned crash fixture pre-stop observation mismatch: "+json.dumps(details))
+
     q.cli("kill",task)
     terminal=q.status(task,"Done","Killed")
     q.stop()
