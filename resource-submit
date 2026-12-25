@@ -191,7 +191,7 @@ def main(_opaque=None):
             import resource_payload as payload
             fixture=payload.SourceFixture(rt,ad)
             return fixture.submit(a.label,cmd,a.disk_mib,a.min_free_gib) if a.fixture_opaque else fixture.worker(a.token,main)
-        except (ImportError,RuntimeError,TypeError,ValueError,OSError,KeyError,subprocess.SubprocessError):
+        except (ImportError,RuntimeError,TypeError,ValueError,OSError,KeyError,AttributeError,subprocess.SubprocessError):
             return block('isolated payload held')
     if a.kind=='audit':
         if cmd:ap.error('audit takes no command')
@@ -288,7 +288,7 @@ def main(_opaque=None):
                                     raise rt.Deferred('native launch attempt changed before spawn')
                                 if _opaque is not None:
                                     try:_opaque.claim()
-                                    except (RuntimeError,ValueError,TypeError,OSError,KeyError):raise rt.Deferred('isolated payload claim held') from None
+                                    except (RuntimeError,ValueError,TypeError,OSError,KeyError,AttributeError):raise rt.Deferred('isolated payload claim held') from None
                             result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,verify_payload_identity=verify_payload_identity,**filters)
                             if receipt is not None:
                                 try:waiting.mark(receipt,'terminal',None,result=result)

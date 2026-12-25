@@ -294,6 +294,7 @@ class FixtureLane:
         self._alias_key = _derive(fixture_key, b"request-alias")
         self._payload_key = _derive(fixture_key, b"payload-proof")
         self._native_key = _derive(fixture_key, b"park-fingerprint")
+        self._release_key = _derive(fixture_key, b"direct-release")
 
     def _proof(self, payload):
         return hmac.new(self._payload_key, _encode_payload(payload), hashlib.sha256).hexdigest()
@@ -325,7 +326,7 @@ class FixtureLane:
         return hmac.new(self._native_key, _json(identity), hashlib.sha256).hexdigest()
 
     def _read_record(self, name, maximum=4096):
-        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.bound)", name):
+        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.(?:bound|release))", name):
             raise reject()
         try:
             with self.store._directory() as fd:
@@ -382,6 +383,34 @@ class FixtureLane:
         self.check_intent(bound)
         return bound
 
+    def _release_record(self,bound):
+        if bound.context.approval!=APPROVAL:
+            raise reject()
+        tag=hmac.new(self._release_key,bound.aad(),hashlib.sha256).hexdigest()
+        return {"schema":1,"tag":tag}
+
+    def authorize_release(self,bound):
+        if self.bound_attempt(bound.native)!=bound:
+            raise reject()
+        self.inspect(bound)
+        record=self._release_record(bound)
+        try:
+            with self.store._directory() as fd:
+                self.store._publish_record(fd,bound.token+".release",_json(record))
+        except OSError:
+            raise reject() from None
+
+    def verify_release(self,bound):
+        if self.bound_attempt(bound.native)!=bound:
+            raise reject()
+        expected=self._release_record(bound)
+        actual=self._read_record(bound.token+".release")
+        if (type(actual) is not dict or set(actual)!=set(expected)
+                or type(actual.get("schema")) is not int or actual["schema"]!=expected["schema"]
+                or type(actual.get("tag")) is not str
+                or not hmac.compare_digest(actual["tag"],expected["tag"])):
+            raise reject()
+
     def _verify_payload(self, bound, payload):
         if not hmac.compare_digest(bound.context.payload_proof, self._proof(payload)):
             raise reject()
@@ -426,6 +455,8 @@ class SourceFixture:
         self.python = os.path.abspath(sys.executable)
         self.subprocess = subprocess
         self._check_root()
+        self.authority_snapshot=None
+        self._authority()
         key=self._private(self.root / "vault" / "test-key", 32)
         self.key_digest=hashlib.sha256(key).digest()
         self.lane = FixtureLane(self.root / "envelopes", key)
@@ -447,7 +478,8 @@ class SourceFixture:
                 or rt.B != rt.H / ".local/bin" or rt.S != rt.H / ".local/state"):
             raise reject()
         for path in (root, rt.H, rt.H / ".local", rt.B, rt.S, root / "vault",
-                     root / "envelopes", root / FIXTURE_CWD):
+                     root / "envelopes", root / FIXTURE_CWD,
+                     *(root / name for name in ("data","run","tmp","conf","cache","state"))):
             st = path.lstat()
             if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
                     or stat.S_IMODE(st.st_mode) != 0o700 or path.resolve() != path):
@@ -469,10 +501,11 @@ class SourceFixture:
                 raise reject()
             return raw
 
-    def _verify_key(self):
+    def _current_lane(self):
         current=self._private(self.root / "vault" / "test-key", 32)
         if not hmac.compare_digest(hashlib.sha256(current).digest(),self.key_digest):
             raise reject()
+        return FixtureLane(self.root / "envelopes",current)
 
     def _policy_digest(self):
         import resource_config as rc
@@ -495,15 +528,40 @@ class SourceFixture:
         if self._private(root / "queue.yml", 8192) != config:
             raise reject()
         meta = json.loads(self._private(root / "worker-authority.json", 4096))
+        from pathlib import Path
+        if (type(meta) is not dict or set(meta)!={"queue","pid","client"}
+                or type(meta["queue"]) is not str or not _TOKEN.fullmatch(meta["queue"])
+                or type(meta["pid"]) is not int or meta["pid"]<=1
+                or type(meta["client"]) is not str):
+            raise reject()
+        client=Path(meta["client"])
+        if (not client.is_absolute() or client.resolve()!=client or client.name!="pueue"):
+            raise reject()
+        cs=client.lstat()
+        if not stat.S_ISREG(cs.st_mode) or not os.access(client,os.X_OK):
+            raise reject()
         sock, pidfile = (root / "p.sock").lstat(), (root / "p.pid").lstat()
         if (not stat.S_ISSOCK(sock.st_mode) or sock.st_uid != os.getuid()
                 or stat.S_IMODE(sock.st_mode) != 0o700 or not stat.S_ISREG(pidfile.st_mode)
-                or pidfile.st_uid != os.getuid() or type(meta.get("pid")) is not int
-                or meta["pid"] <= 1 or (root / "p.pid").read_text().strip() != str(meta["pid"])
-                or not _TOKEN.fullmatch(meta["queue"]) or not os.path.isabs(meta["client"])):
+                or pidfile.st_uid != os.getuid() or pidfile.st_nlink!=1):
             raise reject()
+        fd=os.open(root/"p.pid",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as f:
+            st=os.fstat(f.fileno())
+            if ((st.st_dev,st.st_ino)!=(pidfile.st_dev,pidfile.st_ino)
+                    or not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid()
+                    or st.st_nlink!=1 or not 0<st.st_size<=32
+                    or f.read(33).strip()!=str(meta["pid"]).encode()):
+                raise reject()
         os.kill(meta["pid"], 0)
-        return meta, hashlib.sha256(config).hexdigest()
+        digest=hashlib.sha256(config).hexdigest()
+        snapshot=(meta,digest,(sock.st_dev,sock.st_ino),(pidfile.st_dev,pidfile.st_ino),
+                  (cs.st_dev,cs.st_ino,cs.st_size,cs.st_mtime_ns,cs.st_ctime_ns))
+        if self.authority_snapshot is None:
+            self.authority_snapshot=snapshot
+        elif self.authority_snapshot!=snapshot:
+            raise reject()
+        return meta,digest
 
     def _cli(self, args):
         meta, _ = self._authority()
@@ -569,7 +627,7 @@ class SourceFixture:
                 raise reject()
             group=self.ad.submit_group(KIND, snap)
             self.ctx=replace(self.ctx,native_group=group)
-            self._verify_key()
+            self.lane=self._current_lane()
             self.lane.reserve(self.ctx, token)
             before=datetime.now().astimezone()
             ident=self._cli(["add","--stashed","--group",group,"--label",NATIVE_LABEL,
@@ -580,10 +638,16 @@ class SourceFixture:
                 raise reject()
             self.lane.bind_stashed(BoundAttempt(bind,self.ctx),self.payload)
             self.rt.ensure_current_config()
-            self._verify_key()
             fresh, row=self._native(self._raw(),token,"Stashed")
             if fresh != bind or row["group"] != group:
                 raise reject()
+            # A bound stash is not release authorization. The negative
+            # fixture deliberately stops before the durable release intent.
+            if (self.root/"fixture-stop-before-release").exists():
+                raise reject()
+            self.rt.ensure_current_config()
+            current=self._current_lane()
+            current.authorize_release(BoundAttempt(bind,self.ctx))
             self._cli(["enqueue",ident])
         print(ident,flush=True)
         return 0
@@ -597,6 +661,7 @@ class SourceFixture:
         native,row=self._native(self._raw(),token,"Running")
         self.ctx=replace(self.ctx,native_group=row["group"])
         bound=self.lane.bound_attempt(native)
+        self.lane.verify_release(bound)
         prepared=self.lane.inspect(bound)
         if bound.context!=self.ctx or prepared!=self.payload:
             raise reject()
@@ -628,10 +693,11 @@ class SourceFixture:
         # Called at the existing post-outcome, pre-spawn verification hook
         # while launch_serial and the start gate remain held.
         self.rt.ensure_current_config()
-        self._verify_key()
         self.project()
         if self.bound.context!=self.ctx or self._policy_digest()!=self.ctx.policy:
             raise reject()
-        actual=self.lane.consume(self.bound,self.prepared)
+        current=self._current_lane()
+        current.verify_release(self.bound)
+        actual=current.consume(self.bound,self.prepared)
         if actual!=self.payload or os.fsencode(os.getcwd())!=actual.cwd:
             raise reject()

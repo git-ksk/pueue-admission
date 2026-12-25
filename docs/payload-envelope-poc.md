@@ -1,6 +1,8 @@
 # Isolated opaque payload experiment (#41)
 
-This experiment is **not wired into resource-submit, installed, or enabled**.
+The first three research slices were not wired into resource-submit. The
+latest checkpoint is **source-only and explicitly fixture-gated** (see below);
+it is not installed or enabled for production.
 It does not remove the current rejection or change any real queue, auth,
 admission, scheduling, process recovery, or credential policy. It is an
 increment toward [#41](https://github.com/git-ksk/pueue-admission/issues/41),
@@ -216,7 +218,14 @@ uses an authenticated in-memory row projection to preserve actual cwd
 compatibility/admission checks and the original worker launch fences.
 The one-shot claim occurs in the existing #40 native-attempt verification
 hook, before the final config/health/admission fence and actual spawn;
-the test key is rechecked at that boundary. Actual native start/enqueue
+the fixture re-opens and authenticates with the current test key after
+native projection immediately before claim. This checks key continuity,
+not atomic revocation against same-UID replacement after the final read.
+A bound stash has no release authority: an authenticated, non-overwriting,
+fsynced release intent is required after the final stash identity recheck
+and before enqueue. A manual enqueue of a bound-only stash must hold;
+uncertainty after the actual enqueue remains a conservative hold, not a
+retry authorization. Actual native start/enqueue
 evidence and recorded payload exit are checked; the replay test requires
 both an unchanged outcome and no second execution. The deterministic
 resource pressure probe is fixture-only; the outer managed job retains
@@ -233,3 +242,11 @@ and multi-peer state without in-memory-only adapters, and decide how to
 retain or discard arbitrary output safely. No current credential filter
 is removed, no live key or environment is created, and no installed
 configuration or queue is changed.
+
+The source fixture checks exact private directories and config, typed metadata,
+and pins client/PID/socket identity for the process lifetime. It still trusts
+the disposable same-UID test harness; a hostile same-UID process with access
+to the endpoint/key/state or rollback of those files is outside its proof.
+There is no production key custody or daemon identity claim. Synthetic raw
+and individual Base64 scans include the actual source fixture request proof
+input and captured submitter stdout/stderr as well as the earlier park canaries.

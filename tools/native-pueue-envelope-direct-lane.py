@@ -18,7 +18,7 @@ import traceback
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from resource_payload import Binding, Payload
-from resource_payload import FixtureLane, BoundAttempt, KIND, DISK, FLOOR, APPROVAL, PARK_APPROVAL, reject
+from resource_payload import FixtureLane, BoundAttempt, KIND, DISK, FLOOR, APPROVAL, PARK_APPROVAL, FIXTURE_REQUEST, reject
 
 HERE = Path(__file__).resolve()
 REPO = HERE.parents[1]
@@ -214,7 +214,7 @@ def setup(q):
 
 def absent_metadata(raw):
     POC["absent"](raw)
-    require(all(v not in raw and base64.b64encode(v) not in raw for v in (LABEL.encode(), REQUEST_ID.encode())),
+    require(all(v not in raw and base64.b64encode(v) not in raw for v in (LABEL.encode(), REQUEST_ID.encode(), FIXTURE_REQUEST)),
             "raw label or request identity persisted")
 
 
@@ -233,7 +233,7 @@ def scan(q):
             absent_metadata(raw)
 
 
-def scenario(q, wrong_key=False):
+def scenario(q, wrong_key=False, no_release=False):
     setup(q)
     marker = q.root / "fixture-low-headroom"
     private_file(marker, b"low\n")
@@ -243,12 +243,33 @@ def scenario(q, wrong_key=False):
     env = {**q.env, **{os.fsdecode(k): os.fsdecode(v) for k, v in ENV.items()}}
     default = [a for a in argv if a != "--fixture-opaque"]
     blocked = subprocess.run(default, cwd=q.root / CWD, env=env, capture_output=True, timeout=10)
+    absent_metadata(blocked.stdout+blocked.stderr)
     require(blocked.returncode == 75 and not q.tasks(), "default credential filter was bypassed")
     wrong = list(argv)
     wrong[-1] = "different-synthetic-input"
     bad = subprocess.run(wrong, cwd=q.root / CWD, env=env, capture_output=True, timeout=10)
+    absent_metadata(bad.stdout+bad.stderr)
     require(bad.returncode == 75 and not q.tasks(), "changed fixture input accepted")
+    if no_release:
+        private_file(q.root/"fixture-stop-before-release",b"hold\n")
     result = subprocess.run(argv, cwd=q.root / CWD, env=env, capture_output=True, timeout=10)
+    absent_metadata(result.stdout+result.stderr)
+    if no_release:
+        require(result.returncode==75 and len(q.tasks())==1, "expected bound but unauthorized stash")
+        ident=next(iter(q.tasks()))
+        row=q.status(ident,"Stashed")
+        words=shlex.split(row["command"]); token=words[words.index("--token")+1]
+        require((q.root/"envelopes"/(token+".bound")).exists()
+                and not (q.root/"envelopes"/(token+".release")).exists(),"release witness incorrectly exists")
+        marker.unlink()
+        q.cli("enqueue",ident)
+        q.status(ident,"Done",{"Failed":75})
+        require(not (q.root/"executions.txt").exists() and not (q.root/"envelopes"/(token+".claimed")).exists()
+                and not (q.root/"home/.local/state/resource-outcomes"/(token+"-launch.json")).exists(),
+                "bound-only manual release bypassed authorization")
+        scan(q); q.stop(); scan(q)
+        print("Source direct bound-only release PASS: unauthorized native enqueue denied",flush=True)
+        return
     require(result.returncode == 0, "isolated direct submit did not register")
     ident = result.stdout.strip().decode("ascii")
     row = q.status(ident, "Running")
@@ -270,6 +291,7 @@ def scenario(q, wrong_key=False):
     # Retry same request while the accepted native task waits: no second add.
     duplicate = subprocess.run(argv, cwd=q.root / CWD, env=env,
                                capture_output=True, timeout=10)
+    absent_metadata(duplicate.stdout+duplicate.stderr)
     require(duplicate.returncode == 75 and len(q.tasks()) == 1,
             "same request registered a second task")
     if wrong_key:
@@ -340,6 +362,8 @@ def main():
         scenario(q)
     with POC["queue"](POC["executable"](args.pueue), POC["executable"](args.pueued)) as q:
         scenario(q, wrong_key=True)
+    with POC["queue"](POC["executable"](args.pueue), POC["executable"](args.pueued)) as q:
+        scenario(q, no_release=True)
     return 0
 
 

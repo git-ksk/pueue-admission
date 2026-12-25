@@ -106,3 +106,38 @@ class DirectLaneTests(unittest.TestCase):
         from resource_payload import PARK_APPROVAL
         with self.assertRaises(PayloadUnavailable):
             replace(actual, approval=PARK_APPROVAL).record()
+
+
+    def test_bound_is_not_direct_release_authority(self):
+        self.lane.reserve(self.context,self.native.token)
+        self.lane.bind_stashed(self.bound,self.payload)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.verify_release(self.bound)
+        self.lane.authorize_release(self.bound)
+        self.lane.verify_release(self.bound)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.authorize_release(self.bound)
+        (self.root/(self.native.token+".release")).write_text('{"schema":1,"tag":"invalid"}')
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.verify_release(self.bound)
+
+    def test_key_change_during_projection_is_held_before_claim(self):
+        from resource_payload import SourceFixture
+        from types import SimpleNamespace
+        import hashlib
+        fixture=SourceFixture.__new__(SourceFixture)
+        fixture.root=self.root.parent
+        vault=fixture.root/"vault";vault.mkdir(mode=0o700)
+        keyfile=vault/"test-key";keyfile.write_bytes(self.key);keyfile.chmod(0o600)
+        fixture.key_digest=hashlib.sha256(self.key).digest()
+        fixture.rt=SimpleNamespace(ensure_current_config=lambda:None)
+        fixture._policy_digest=lambda:self.context.policy
+        fixture.bound=self.bound;fixture.ctx=self.context;fixture.prepared=self.payload
+        fixture.payload=self.payload
+        self.lane.reserve(self.context,self.native.token)
+        self.lane.bind_stashed(self.bound,self.payload)
+        self.lane.authorize_release(self.bound)
+        fixture.project=lambda:keyfile.write_bytes(AESGCM.generate_key(bit_length=256))
+        with self.assertRaises(PayloadUnavailable):
+            fixture.claim()
+        self.assertFalse((self.root/(self.native.token+".claimed")).exists())
