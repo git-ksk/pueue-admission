@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -21,6 +22,7 @@ import resource_admission as ad
 import resource_park as park
 import resource_recovery as recovery
 import resource_runtime as rt
+import resource_waiting as waiting
 
 HARNESS = runpy.run_path(str(HERE.with_name("native-pueue-restart.py")))
 NativeQueue, executable, require, wait_for = (
@@ -119,10 +121,41 @@ def fixture_worker(root, worker_args):
                    *(str(root / (token + "-" + name))
                      for name in ("launch-marker", "quit-parent", "quit-helper", "helper-ready")),
                    DETACHED_HELPER]
+        if meta.get("same_group"):
+            command[3]=command[3].replace("start_new_session=True","start_new_session=False")
     slot = "v2-" + token
     with rt.lock(rt.S / ("resource-" + slot + ".lock")) as fd, rt.Gate() as gate:
-        return rt.supervise(command, slot, fd, gate, task=meta["id"],
-                            created=meta["created_at"], admitted_leases=set())
+        def native_row():
+            config=root/"queue.yml"
+            HARNESS["check_private_config"](config,HARNESS["config_payload"](root))
+            require(HARNESS["endpoint_owned"](root/"p.sock",root/"p.pid",meta["daemon_pid"]),
+                    "fixture native endpoint identity changed")
+            output=subprocess.check_output([meta["client"],"--config",str(config),"--color","never","status","--json"],
+                                           text=True,timeout=5)
+            task=json.loads(output)["tasks"][meta["id"]]
+            require(task["created_at"]==meta["created_at"] and ad.task_info(task)[:2]==(GROUP,token)
+                    and "Running" in task["status"],"fixture native attempt not running")
+            return task
+        receipt = waiting.identity(meta["id"], native_row(), GROUP, token)
+        if meta.get("pause_after_reap"):
+            original_record = waiting.record_payload_exit
+            def pause_after_reap(*args):
+                original_record(*args)
+                (root/(token+"-reaped")).touch()
+                end=time.monotonic()+30
+                while time.monotonic()<end:time.sleep(.05)
+            waiting.record_payload_exit = pause_after_reap
+        def verify_payload():
+            require(waiting.native_attempt(native_row()["status"]) ==
+                    (receipt["native_enqueued_at"],receipt["native_start"]),
+                    "fixture native launch attempt changed")
+
+        waiting.mark(receipt, "launch-boundary", None)
+        result = rt.supervise(command, slot, fd, gate, task=meta["id"],
+                              created=meta["created_at"], admitted_leases=set(),
+                              payload_identity=receipt,verify_payload_identity=verify_payload)
+        waiting.mark(receipt, "terminal", None, result=result)
+        return result
 
 
 def run_recovery():
@@ -130,7 +163,7 @@ def run_recovery():
         return recovery.recover_locked()
 
 
-def register_managed(q, wrapper, seconds, *, detached=False):
+def register_managed(q, wrapper, seconds, *, detached=False,pause_after_reap=False,same_group=False):
     token = uuid.uuid4().hex
     command = [str(wrapper), "v2-run", "--class", GROUP, "--token", token,
                "--disk-mib", "32", "--min-free-gib", "10", "--"]
@@ -138,14 +171,15 @@ def register_managed(q, wrapper, seconds, *, detached=False):
     original = q.status(task, "Stashed")
     require(ad.task_info(original) == (GROUP, token, 32, 10), "native task is not recognized")
     (q.root / (token + "-native-task.json")).write_text(json.dumps({
-        "id": task, "token": token, "created_at": original["created_at"], "seconds": seconds, "detached": detached,
+        "id": task, "token": token, "created_at": original["created_at"], "seconds": seconds, "detached": detached, "pause_after_reap":pause_after_reap,"same_group":same_group,
+        "client":q.client,"daemon_pid":q.child.pid,
     }), encoding="utf-8")
     return token, task, original
 
 
 
-def detached_scenario(q, wrapper):
-    token, task, original = register_managed(q, wrapper, 0, detached=True)
+def detached_scenario(q, wrapper, *, same_group=False):
+    token, task, original = register_managed(q, wrapper, 0, detached=True,same_group=same_group)
     slot = "v2-" + token
     lease = rt.lease_path(slot)
     marker, quit_parent, quit_helper, ready = (
@@ -162,9 +196,9 @@ def detached_scenario(q, wrapper):
                 return None
             live = json.loads(lease.read_text())
             row = recovery.snapshot().get(int(helper))
-            if (live.get("phase") == "running" and row and row[1] == int(helper)
+            if (live.get("phase") == "running" and row and row[1] == (live["pgid"] if same_group else int(helper))
                     and live.get("known", {}).get(helper) == row[2]
-                    and live["pgid"] != row[1] and rt.health_live(slot)):
+                    and (live["pgid"] == row[1]) == same_group and rt.health_live(slot)):
                 return int(helper), row[2]
             return None
 
@@ -183,6 +217,12 @@ def detached_scenario(q, wrapper):
         require(terminal and terminal["created_at"] == original["created_at"]
                 and terminal["status"]["Done"]["result"] == {"Failed":75}
                 and not rt.health_live(slot), "detached helper must leave a terminal hold, not success")
+        observe_payload = runpy.run_path(str(HERE.parents[1] / "resource-status"))["payload_observation"]
+        observed = observe_payload(rt.state(), task)
+        require(observed["payload_exit_code"] == 0
+                and observed["wrapper_result"] == {"Failed":75}
+                and observed["cleanup_fence"] == "FENCE_OBSERVED",
+                "success evidence was lost behind terminal cleanup hold")
         # Exercise the CLI parser and fixed safe JSON output, using the
         # same already-bound private native adapter and actual process sample.
         output = io.StringIO()
@@ -198,7 +238,7 @@ def detached_scenario(q, wrapper):
         require(rows.get(pid) and rows[pid][2] == birth
                 and set(diagnostic) == {"status","reason","task","observed_detached_pids","residual_pids","reused_pids"}
                 and diagnostic["status"] == "held" and diagnostic["reason"] == "residual_process_evidence"
-                and diagnostic["task"] == task and diagnostic["observed_detached_pids"] == [pid]
+                and diagnostic["task"] == task and diagnostic["observed_detached_pids"] == ([] if same_group else [pid])
                 and pid in diagnostic["residual_pids"] and not diagnostic["reused_pids"]
                 and lease.exists() and run_recovery() == [],
                 "exact detached helper not reported and held without signalling")
@@ -231,6 +271,51 @@ def detached_scenario(q, wrapper):
             "idle tick did not corroborate terminal identity twice")
     require(park.tick() is None and park.read() == {} and marker.read_bytes() == b"run\n",
             "idle tick adopted work or replayed the terminal attempt")
+    after = observe_payload(rt.state(), task)
+    require(after["payload_exit_code"] == 0
+            and after["wrapper_result"] == {"Failed":75}
+            and after["cleanup_fence"] == "NO_FENCE_OBSERVED"
+            and run_recovery() == [] and marker.read_bytes() == b"run\n",
+            "recovery changed durable payload exit, native result, or launch count")
+
+
+def crash_after_reap(q,wrapper):
+    token,task,original=register_managed(q,wrapper,0,pause_after_reap=True)
+    q.cli("enqueue",task)
+    wait_for(lambda: True if (q.root/(token+"-reaped")).exists() else None,"durable reap rendezvous not reached")
+    observe_payload=runpy.run_path(str(HERE.parents[1]/"resource-status"))["payload_observation"]
+    before=observe_payload(rt.state(),task)
+    if before["payload_exit_code"]!=0 or before["cleanup_fence"]!="FENCE_OBSERVED":
+        native=q.tasks()[task]
+        details={"observation":before,"native_state":list(native["status"]),
+                 "native_attempt":waiting.native_attempt(native["status"]),"info":ad.task_info(native) is not None,
+                 "id_type":type(native.get("id")).__name__}
+        try:
+            details["direct_exit"]=waiting.observe_payload_exit(rt.S,waiting.read_waiting_for_outcome(rt.S,token),
+                task=task,created=native["created_at"],token=token,kind=GROUP,native=waiting.native_attempt(native["status"]))
+        except (ValueError,OSError,TypeError,KeyError,RecursionError) as exc:
+            details["direct_error"]=str(exc)
+        raise RuntimeError("owned crash fixture pre-stop observation mismatch: "+json.dumps(details))
+
+    q.cli("kill",task)
+    terminal=q.status(task,"Done","Killed")
+    q.stop()
+    q.start()
+    require(q.status(task,"Done","Killed")==terminal,"private daemon restart lost terminal identity")
+    after=observe_payload(rt.state(),task)
+    require(after["payload_exit_code"]==0 and after["cleanup_fence"]=="FENCE_OBSERVED"
+            and (q.root/(token+"-launch-marker")).read_bytes()==b"run\n",
+            "private reboot lost payload exit or replayed work")
+    # Existing two-sample recovery remains the only path to release the fence.
+    deadline=time.monotonic()+12
+    while time.monotonic()<deadline:
+        if run_recovery()==[task]:break
+        time.sleep(.2)
+    require(not rt.lease_path("v2-"+token).exists() and run_recovery()==[],
+            "owned terminal reap lease was not reconciled once")
+    after=observe_payload(rt.state(),task)
+    require(after["payload_exit_code"]==0 and (q.root/(token+"-launch-marker")).read_bytes()==b"run\n",
+            "recovery changed persistent outcome or launch count")
 
 
 def scenario(q):
@@ -336,6 +421,8 @@ def scenario(q):
             and marker.read_bytes() == b"run\n",
             "manual stash, terminal identity or observed launch count changed")
     detached_scenario(q, wrapper)
+    detached_scenario(q, wrapper,same_group=True)
+    crash_after_reap(q, wrapper)
     require(q.status(manual, "Stashed") == manual_row, "manual stash changed during detached recovery")
     q.stop()
 

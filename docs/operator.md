@@ -187,3 +187,42 @@ parallel and telemetry share native status decoding. Admission owns worker
 parsing and the dispatch digest. Platform probes own swap decoding.
 Telemetry retains its historical observation parser. Legacy helpers still
 have migration callers and remain installed. See [release gates](releasing.md).
+
+
+## Observing a v2 payload result independently of cleanup (#40)
+
+`resource-status --task <native-task-id>` (or with `--json`) reports an
+explicit read-only `payload_observation`. The ordinary active-job list, native
+Pueue status, wrapper exit codes and admission/replay contract are unchanged.
+`EXIT_OBSERVED` is the signed direct child exit status recorded immediately
+on reap; 0 means the payload reported success, not that its side effects
+were independently verified. Negative values represent signal termination.
+`UNKNOWN` means no valid matching evidence (including old versions,
+pre-launch deferral, an unreaped child, unavailable/corrupt evidence or
+interrupted publication); do not infer success from a native queue result.
+
+A payload can report 0 while the wrapper/Pueue task indicates failure (75)
+and its cleanup fence is still present. Do not rerun it on that basis.
+`FENCE_OBSERVED`, `NO_FENCE_OBSERVED` and `UNKNOWN` describe only the
+current read-only token-specific fence observation, not proof of process
+absence or authorization to start work. An archive/reconciliation never
+rewrites the payload exit. Existing recovery still requires its independent
+terminal/native identity, repeated process observations, lease integrity,
+locks and journal checks. Operators must not remove an uncertain fence or
+replay a started or ambiguous operation.
+
+New v2 attempts record private launch and exit evidence under
+`resource-outcomes`; the native task ID, creation time, enqueue/start timestamps, token and waiting
+receipt must match (including after an in-place restart). The launch and exit records are immutable, with a durable pending
+marker around exit publication. Evidence contains no payload command,
+working path, environment, label or credentials. A storage failure
+retains the existing supervision fence; it is not a reason to replay. Storage
+checks assume cooperative same-owner processes; they are not isolation from
+a malicious process running as that owner or replacing ancestor directories.
+Older receipts and legacy heavy-run/review-run/parallel paths have no new
+payload evidence and keep their existing behavior. Outcome history uses the
+existing isolated state boundary; migration/rollback must retain it
+untouched (retention design is a separate issue). Do not manually copy a
+result between native task identities or generations. The installed package
+file inventory is unchanged. This is an isolated acceptance step for #40,
+not a deployed fix or a diagnosis of the real TestFlight cleanup incident.

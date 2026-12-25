@@ -122,11 +122,53 @@ def observe(s,now,read=record):
  recovery=recovery_summary(running_names,queue_observed)
  if recovery['state_observation']=='unavailable':warnings.append({'code':'RECOVERY_OBSERVATION_UNAVAILABLE'})
  return {'schema_version':1,'observed_at':datetime.datetime.fromtimestamp(now,datetime.timezone.utc).isoformat(),'consistency':'non_atomic_read_only_snapshot','jobs':rows,'warnings':warnings,'recovery':recovery,'notes':['Blocking IDs are observed candidates, not guaranteed dependencies.','No predicted start time; 30s is a nominal recheck interval, not an ETA.','Parked age rank is not execution order.','Recovery observes state records and queue correlation, not supervisor health or admission permission.']}
+def payload_observation(s,task):
+ # Explicit task query only; ordinary jobs keeps the active-only contract.
+ # No record, corrupt record, identity mismatch or interrupted publication
+ # is UNKNOWN, even if Pueue itself claims Success.
+ import resource_waiting as outcome
+ import resource_recovery as recovery
+ result={'task_id':task,'pueue_state':None,'wrapper_result':None,
+         'payload_state':'UNKNOWN','payload_exit_code':None,'cleanup_fence':'UNKNOWN'}
+ if s is None:return result
+ try:
+  tasks={str(i):t for i,t in s['tasks'].items()}
+  t=tasks.get(task)
+  if not t or type(t.get('id')) is not int or str(t['id'])!=task:return result
+  info=ad.task_info(t);created=rt.identity(t)
+  if not info or not recovery._timestamp(created):return result
+  kind,token=info[:2]
+  if [i for i,row in tasks.items() if (ad.task_info(row) or (None,None))[1]==token]!=[task]:
+   return result
+  status=t.get('status')
+  if not isinstance(status,dict) or len(status)!=1:return result
+  q=next(iter(status))
+  if q not in ('Running','Queued','Paused','Stashed','Done'):return result
+  result['pueue_state']=q
+  done=recovery._terminal(status)
+  if done is not None:result['wrapper_result']=done['result']
+  names=rt.state_names()
+  fences={rt.lease_path('v2-'+token).name,rt.emergency_path('v2-'+token).name,
+          rt.emergency_path('v2-'+token+'-recovery').name}
+  result['cleanup_fence']='FENCE_OBSERVED' if fences.intersection(names) else 'NO_FENCE_OBSERVED'
+  receipt=outcome.read_waiting_for_outcome(rt.S,token)
+  native=outcome.native_attempt(status)
+  if native is None:return result
+  code=outcome.observe_payload_exit(rt.S,receipt,task=task,created=created,token=token,kind=kind,native=native)
+  result.update(payload_state='EXIT_OBSERVED',payload_exit_code=code)
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,rt.Deferred):
+  pass
+ return result
+
 def main():
- ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true');a=ap.parse_args();now=time.time()
- try:data=observe(rt.state(),now)
+ ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true');ap.add_argument('--task',help='observe one v2 task payload exit and cleanup fence');a=ap.parse_args();now=time.time()
+ if a.task is not None:
+  import resource_waiting as outcome
+  if not outcome.TASK.fullmatch(a.task):ap.error('expected a native numeric task ID')
+ try:snapshot=rt.state();data=observe(snapshot,now)
  except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError,rt.Deferred):
-  data=observe(None,now)
+  snapshot=None;data=observe(None,now)
+ if a.task is not None:data['payload_observation']=payload_observation(snapshot,a.task)
  recovery=data['recovery'];exit_code=int('unavailable' in (recovery['queue_observation'],recovery['state_observation']))
  if a.json:print(json.dumps(data,ensure_ascii=False,indent=2));return exit_code
  print('RESOURCE STATUS | '+data['observed_at']+' | read-only snapshot')
@@ -136,6 +178,9 @@ def main():
  for x in data['jobs']:
   n=x['elapsed_seconds'];elapsed='?' if n is None else f'{n//60}m{n%60:02d}s';blockers=','.join('#'+i for i in x['blocking_job_ids']) or '-'
   print(f"#{x['id']} {x['state']:<25} {elapsed:>8} {x['reason_code'] or '-'} blockers={blockers} | {x['label']}")
+ if a.task is not None:
+  result=data['payload_observation']
+  print(f"Payload #{result['task_id']}: {result['payload_state']} exit={result['payload_exit_code']} | native={result['pueue_state']} wrapper={result['wrapper_result']} | cleanup={result['cleanup_fence']} (observation, not replay authority)")
  if data['warnings']:print('Warnings: '+json.dumps(data['warnings']),file=sys.stderr)
  print('Recheck interval: 30s nominal; start ETA unknown. Blockers are observed candidates.')
  return exit_code
