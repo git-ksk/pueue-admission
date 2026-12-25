@@ -202,14 +202,16 @@ def _publish_new(path, record):
     finally:
         os.close(parent)
 
-def begin_outcome(state, receipt, supervisor_birth, *, slot, task, created):
+def begin_outcome(state, receipt, supervisor_birth, *, slot, task, created, protected_parallel=False):
     if not isinstance(receipt,dict) or any(k not in receipt for k in ("native_enqueued_at","native_start")):
         raise rt.Deferred("native launch attempt evidence unavailable")
     attempt = {k: receipt[k] for k in ("task", "created_at", "token", "kind", "generation", "owner_pid", "native_enqueued_at", "native_start")}
     attempt.update(schema=1, supervisor_birth=supervisor_birth, launch_id=uuid.uuid4().hex)
     if (not _valid_identity(attempt) or attempt["owner_pid"] != os.getpid()
             or attempt["task"] != task or attempt["created_at"] != created
-            or slot != "v2-" + attempt["token"]):
+            or type(protected_parallel) is not bool
+            or (protected_parallel and (slot!="extra" or attempt["kind"]!="parallel"))
+            or (not protected_parallel and (slot!="v2-"+attempt["token"] or attempt["kind"]=="parallel"))):
         raise ValueError("invalid launch identity")
     root = _root(state, create=True)
     token = attempt["token"]
@@ -288,10 +290,16 @@ def observe_payload_exit(state, receipt, *, task, created, token, kind, native):
         raise ValueError("outcome identity mismatch")
     final = _read(root / (token + "-exit.json"))
     if not _valid_exit(final, launch):raise ValueError("outcome evidence uncertain")
-    lease = state / ("resource-v2-" + token + "-lease.json")
+    lease = state / ("resource-extra-lease.json" if kind=="parallel" else "resource-v2-" + token + "-lease.json")
     if _exists(lease):
         live = _read(lease, LEASE_LIMIT)
-        if (not isinstance(live, dict) or live.get("task") != task
+        # The extra slot can contain another independently bound task;
+        # never attribute that new lease to a historical protected child.
+        if (kind=="parallel" and isinstance(live,dict) and type(live.get("task")) is str
+                and type(live.get("created_at")) is str
+                and (live["task"],live["created_at"])!=(task,created)):
+            live=None
+        if live is not None and (not isinstance(live, dict) or live.get("task") != task
                 or live.get("created_at") != created or live.get("launch_id") != launch["launch_id"]
                 or live.get("supervisor") != launch["owner_pid"]
                 or live.get("supervisor_birth") != launch["supervisor_birth"]

@@ -68,6 +68,7 @@ class Payload:
     cwd: bytes
     env: dict
     label: bytes = b""
+    route_options: tuple = ()
 
 
 def _bytes_arg(value):
@@ -75,7 +76,8 @@ def _bytes_arg(value):
 
 
 def _encode_payload(payload):
-    if (not isinstance(payload, Payload) or not isinstance(payload.argv, tuple)
+    if (not isinstance(payload, Payload) or type(payload.route_options) is not tuple or payload.route_options
+            or not isinstance(payload.argv, tuple)
             or not payload.argv or not all(_bytes_arg(x) for x in payload.argv)
             or not payload.argv[0] or not _bytes_arg(payload.cwd)
             or not os.path.isabs(payload.cwd) or not _bytes_arg(payload.label) or not isinstance(payload.env, dict)
@@ -115,6 +117,30 @@ def _decode_payload(encoded):
     result = Payload(tuple(map(b64, argv)), b64(cwd), env, b64(label))
     if _encode_payload(result) != encoded:
         raise _fail()
+    return result
+
+
+def _encode_managed_payload(payload):
+    if type(payload) is not Payload or type(payload.route_options) is not tuple:
+        raise _fail()
+    if not payload.route_options:
+        return _encode_payload(payload)
+    # Route-specific fields remain inside AEAD, never native options.
+    if len(payload.route_options)>16 or not all(_bytes_arg(v) and len(v)<=8192 for v in payload.route_options):
+        raise _fail()
+    original=json.loads(_encode_payload(replace(payload,route_options=())))
+    return _json([*original,[base64.b64encode(v).decode("ascii") for v in payload.route_options]])
+
+
+def _decode_managed_payload(raw):
+    parts=json.loads(raw)
+    if type(parts) is not list:raise _fail()
+    if len(parts)==4:return _decode_payload(raw)
+    if len(parts)!=5 or type(parts[4]) is not list or not parts[4]:raise _fail()
+    original=_decode_payload(_json(parts[:4]))
+    options=tuple(base64.b64decode(v,validate=True) for v in parts[4])
+    result=replace(original,route_options=options)
+    if _encode_managed_payload(result)!=raw:raise _fail()
     return result
 
 
@@ -172,18 +198,19 @@ class PrivateRecords:
 
 class Store(PrivateRecords):
     """AEAD payload storage with an explicit authenticated wire domain."""
-    def __init__(self, root, key, *, magic=MAGIC):
+    def __init__(self, root, key, *, magic=MAGIC,encode=_encode_payload,decode=_decode_payload):
         super().__init__(root)
         if type(key) is not bytes or len(key) != 32 or type(magic) is not bytes or not magic:
             raise _fail()
         self.magic=magic
+        self._encode,self._decode=encode,decode
         self._cipher=AESGCM(key)
 
     def seal(self, binding, payload):
         try:
             aad = binding.aad()
             if type(binding.token) is not str or not _HEX32.fullmatch(binding.token): raise _fail()
-            encoded = _encode_payload(payload)
+            encoded = self._encode(payload)
             nonce = os.urandom(NONCE_SIZE)
             record = self.magic + nonce + self._cipher.encrypt(nonce, encoded, aad)
             if len(record)>MAX_RECORD:
@@ -220,7 +247,7 @@ class Store(PrivateRecords):
                 record = self._read(fd, binding.token)
                 start = len(self.magic)
                 end = start + NONCE_SIZE
-                return _decode_payload(self._cipher.decrypt(record[start:end], record[end:], aad))
+                return self._decode(self._cipher.decrypt(record[start:end], record[end:], aad))
         except (OSError, InvalidTag, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
             raise _fail() from None
 
@@ -236,7 +263,7 @@ class Store(PrivateRecords):
                 record = self._read(fd, binding.token)
                 start = len(self.magic)
                 end = start + NONCE_SIZE
-                payload = _decode_payload(self._cipher.decrypt(record[start:end], record[end:], aad))
+                payload = self._decode(self._cipher.decrypt(record[start:end], record[end:], aad))
                 self._write_private(self._open_new(fd, binding.token + ".claimed"), b"claimed\n")
                 os.fsync(fd)
                 return payload
@@ -366,7 +393,7 @@ class EnvelopeLane:
         return hmac.new(self._native_key, _json(identity), hashlib.sha256).hexdigest()
 
     def _read_record(self, name, maximum=4096):
-        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.(?:bound|release|attempt-observed|entered|reserved)|\.generation-[1-9][0-9]{0,9})", name):
+        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.(?:bound|release|attempt-observed|entered|reserved|direct-returned)|\.generation-[1-9][0-9]{0,9})", name):
             raise reject()
         try:
             with self.store._directory() as fd:
@@ -503,7 +530,8 @@ class EnvelopeLane:
 # Managed v4 has a disjoint namespace from the compatibility fixture.
 _KEY_ID=re.compile(r"[0-9a-f]{32}",re.ASCII)
 _GROUPS={"build":("heavy","build"),"heavy":("heavy",),"unit":("unit",),
-         "review":("cloud-review",),"emulator":("heavy",),"simulator":("heavy",),"deploy":("heavy",)}
+         "review":("cloud-review",),"emulator":("heavy",),"simulator":("heavy",),"deploy":("heavy",),
+         "parallel":("opportunistic",)}
 _ROUTES=frozenset(("direct","park","legacy","readonly","parallel","deploy","cloud-run"))
 _MANAGED_TIMESTAMP=re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})",re.ASCII)
 _APP="pueue-admission"
@@ -625,8 +653,10 @@ class ManagedContext:
                 or type(self.route) is not str or self.route not in _ROUTES
                 or type(self.kind) is not str or self.kind not in _GROUPS
                 or type(self.native_group) is not str or self.native_group not in _GROUPS[self.kind]
-                or self.route=="park" and (self.kind=="deploy" or self.native_group!=_GROUPS[self.kind][0])
-                or type(self.disk_mib) is not int or not 0<self.disk_mib<=102400
+                or self.route=="park" and (self.kind in ("deploy","parallel") or self.native_group!=_GROUPS[self.kind][0])
+                or type(self.disk_mib) is not int
+                or (self.route=="parallel" and not 0<=self.disk_mib<=2048)
+                or (self.route!="parallel" and not 0<self.disk_mib<=102400)
                 or type(self.floor_gib) is not float or not math.isfinite(self.floor_gib) or not 5<=self.floor_gib<10000
                 or type(self.review_profile) is not str or type(self.cloud_ref_digest) is not str
                 or type(self.primary_binding) is not str or type(self.child_binding) is not str):
@@ -640,6 +670,7 @@ class ManagedContext:
         if self.route=="cloud-run":
             if not _SHA.fullmatch(self.cloud_ref_digest): raise reject()
         elif self.cloud_ref_digest: raise reject()
+        if (self.route=="parallel")!=(self.kind=="parallel"):raise reject()
         if self.route=="parallel":
             if (not _SHA.fullmatch(self.primary_binding) or not _SHA.fullmatch(self.child_binding)
                     or self.primary_binding==self.child_binding): raise reject()
@@ -853,7 +884,7 @@ class ManagedLane(EnvelopeLane):
                         raise reject()
                     reservations[raw["token"]]=raw
                     continue
-                elif re.fullmatch(r"[0-9a-f]{32}\.(?:sealed|release|invoked|attempt-observed|entered|claimed)",name):
+                elif re.fullmatch(r"[0-9a-f]{32}\.(?:sealed|release|invoked|attempt-observed|entered|claimed|direct-returned)",name):
                     token,ext=name.split(".",1)
                     artifacts.setdefault(token,set()).add(ext)
                     continue
@@ -893,16 +924,26 @@ class ManagedLane(EnvelopeLane):
             raise reject() from None
 
     def _proof(self,payload):
-        encoded=_encode_payload(payload)
+        encoded=_encode_managed_payload(payload)
         if len(encoded)>MAX_RECORD-len(MAGIC)-NONCE_SIZE-16:
             raise reject()
         return hmac.new(self._payload_key,encoded,hashlib.sha256).hexdigest()
+
+    def _verify_payload(self,bound,payload):
+        if bool(payload.route_options)!=(bound.context.route=="parallel"):
+            raise reject()
+        return super()._verify_payload(bound,payload)
+
+    def bind_stashed(self,bound,payload):
+        self._verify_payload(bound,payload)
+        return super().bind_stashed(bound,payload)
 
     def _payload_store(self,bound):
         if type(bound) is not ManagedAttempt:
             raise reject()
         bound.aad()
-        return Store(self.store.root,self._derive(self._decrypt(bound.context),b"envelope"))
+        return Store(self.store.root,self._derive(self._decrypt(bound.context),b"envelope"),
+                     encode=_encode_managed_payload,decode=_decode_managed_payload)
 
     def _attach_key(self,ctx,key):
         return replace(ctx,key_id=key.key_id,key_version=key.version,
@@ -937,6 +978,8 @@ class ManagedLane(EnvelopeLane):
                 primary_binding="",child_binding=""):
         if (type(request_id) is not bytes or not 0<len(request_id)<=256
                 or type(approval_context) is not bytes or not 0<len(approval_context)<=4096):
+            raise reject()
+        if not isinstance(payload,Payload) or bool(payload.route_options)!=(route=="parallel"):
             raise reject()
         key=self._current()
         ref=KeyRef(key.key_id,key.version)

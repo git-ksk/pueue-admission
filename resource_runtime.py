@@ -35,6 +35,18 @@ def activate_source_delivery(delivery):
     if INSTALLED or SOURCE_DELIVERY is not None:raise Deferred('source delivery unavailable')
     SOURCE_DELIVERY=delivery
 
+def activate_protected_fixture_observer():
+    if INSTALLED or SOURCE_DELIVERY is not None:return
+    root=H.parent
+    if (root.parent==pathlib.Path("/tmp").resolve() and root.name.startswith("pqenv-")
+            and os.path.lexists(root/"fixture-protected-v4")):
+        try:
+            import resource_admission as ad
+            from resource_payload_fixture import protected_fixture_observer
+            protected_fixture_observer(sys.modules[__name__],ad)
+        except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,ImportError):
+            raise Deferred('protected observation unavailable') from None
+
 def ensure_current_config():
     # A process uses one validated generation. Never reload its policy/paths
     # in place: old pending work must be drained with the original settings.
@@ -302,10 +314,15 @@ def emergency_fence(slot,base):
         write_lease(emergency_path(slot),base)
     sync_directory(S)
 
-def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None,diagnostic_capture=None):
+def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None,diagnostic_capture=None,protected_parallel=False):
     """Foreground-only workload contract. A durable lease fences abnormal exits."""
-    if diagnostic_capture is not None and (INSTALLED or SOURCE_DELIVERY is None or not quiet_child):
-        raise Deferred('isolated diagnostic capture unavailable')
+    if diagnostic_capture is not None:
+        checker=getattr(SOURCE_DELIVERY,'diagnostics_authorized',None)
+        if SOURCE_DELIVERY is None or not quiet_child or (checker is not None and checker(diagnostic_capture) is not True) or (INSTALLED and checker is None):
+            raise Deferred('protected diagnostic capture unavailable')
+    if protected_parallel and (slot!='extra' or payload_identity is None or payload_identity.get('kind')!='parallel'
+            or SOURCE_DELIVERY is None or diagnostic_capture is None or not quiet_child):
+        raise Deferred('invalid protected extra-slot supervision')
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
@@ -365,7 +382,8 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
             if payload_identity is not None:
                 import resource_waiting as outcome
-                attempt=outcome.begin_outcome(S,payload_identity,base['supervisor_birth'],slot=slot,task=task,created=created)
+                attempt=outcome.begin_outcome(S,payload_identity,base['supervisor_birth'],slot=slot,task=task,created=created,
+                                              protected_parallel=protected_parallel)
                 base['launch_id']=attempt['launch_id']
                 # Persist the identity before spawn; keep existing launch fence.
                 write_lease(path,base);sync_directory(path.parent)

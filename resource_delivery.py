@@ -1,0 +1,701 @@
+"""Managed native delivery transport. No implicit activation or live custody.
+
+A verified endpoint supplies native calls, immutable queue identity and a
+neutral cwd/environment. A scoped custody provider supplies the separate
+identity and encryption keys. Installed activation remains unavailable
+until an owner-authorized provider and maintenance protocol exist.
+"""
+import contextlib
+from datetime import datetime
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import shlex
+import stat
+import sys
+
+from resource_payload import (ManagedLane,ManagedContext,ManagedAttempt,ManagedBinding,
+    Payload,PrivateRecords,CustodyScope,PayloadUnavailable,attempt_record,_json,reject)
+from resource_diagnostics import ProtectedCapture
+
+NATIVE_LABEL="protected-resource-task-v4"
+_ROUTES=frozenset(("direct","park","readonly","deploy","cloud-run","parallel"))
+_TOKEN=re.compile(r"[0-9a-f]{32}",re.ASCII)
+_REQUEST=re.compile(r"[A-Za-z0-9._-]{1,128}",re.ASCII)
+_NATIVE_PHASES=("Stashed","Queued","Running","Paused","Done")
+
+
+class TransportAuthority:
+    """Only the actual release/final worker boundary may grant authority."""
+    def __init__(self,transport):self.transport=transport
+    def release(self,bound):return self.transport.authorized("release",bound,None)
+    def claim(self,bound,attempt):return self.transport.authorized("claim",bound,attempt)
+
+
+class NativeDelivery:
+    """Common transport used by producer, dispatcher, worker and readers.
+
+    endpoint is a verified private native endpoint and must expose only
+    read/status, add, or enqueue against the selected queue. All real
+    admission, lease, profile and primary checks remain in existing routes.
+    """
+    def __init__(self,rt,ad,endpoint,provider,scope,history,diagnostics,*,worker_spec=None):
+        self.rt,self.ad,self.endpoint=rt,ad,endpoint
+        self.scope=scope;scope.record()
+        self.history=Path(history);self.diagnostic_root=Path(diagnostics)
+        self.provider=provider
+        self.permit=None;self.bound=None;self.attempt=None
+        self.ctx=self.payload=self.prepared=None
+        self.endpoint.verify()
+        if self.endpoint.queue!=scope.deployment:raise reject()
+        for root in (self.history,self.diagnostic_root):
+            with PrivateRecords(root)._directory():pass
+        # Denial-only invocation survives unavailable custody/native status.
+        self.observed=self.observe_invocation(worker_spec) if worker_spec is not None else None
+        self._identity_pin=self.provider.identity(scope)
+        self.authority=TransportAuthority(self)
+
+    def lane(self,*,initialize=False):
+        self.endpoint.verify()
+        fresh=self.provider.identity(self.scope)
+        if (fresh.key_id,fresh.version)!=(self._identity_pin.key_id,self._identity_pin.version) or not hmac.compare_digest(fresh.key,self._identity_pin.key):
+            raise reject()
+        lane=ManagedLane(self.history,self.scope,self.provider,self.authority)
+        if initialize:
+            # Missing local continuity plus native opaque evidence is not
+            # a new installation. No implicit repair or migration.
+            if not os.path.lexists(self.history/".identity-v4"):
+                if any(self.candidate(row) for row in self.raw()["tasks"].values()) or list(self.diagnostic_root.iterdir()):
+                    raise reject()
+            lane.initialize()
+        else:lane._continuity()
+        with PrivateRecords(self.diagnostic_root)._directory() as fd:
+            names=os.listdir(fd)
+        for name in names:
+            match=re.fullmatch(r"([0-9a-f]{32})\.diagnostic-(?:stdout|stderr|index)",name)
+            if not match:raise reject()
+            saved=lane._read_record(match[1]+".bound")
+            native=ManagedBinding(**saved["native"])
+            if native.token!=match[1]:raise reject()
+            lane.bound_attempt(native)
+        return lane
+
+    def policy_digest(self):
+        import resource_config as rc
+        policy=rc._fields(self.rt.CONFIG.policy)
+        for key in ("class_caps","disk_mib","free_floor_gib","minimum_disk_mib","minimum_floor_gib"):
+            policy[key]=dict(policy[key])
+        policy["thresholds"]=rc._fields(self.rt.CONFIG.policy.thresholds)
+        policy["review_profile"]=rc._fields(self.rt.CONFIG.policy.review_profile)
+        return hashlib.sha256(json.dumps(policy,sort_keys=True,separators=(",",":"),allow_nan=False).encode("ascii")).hexdigest()
+
+    def approval_context(self,route,kind,disk,floor,group,profile,ref,primary,child):
+        # Actual approved route and manager generation, never free-form
+        # label, argv, environment, rationale or user identity in metadata.
+        return _json([4,route,kind,disk,float(floor),group,profile,ref,primary,child,
+                      self.rt.CONFIG.identity_digest,self.policy_digest()])
+
+    def approval_valid(self,lane,ctx):
+        approval=self.approval_context(ctx.route,ctx.kind,ctx.disk_mib,ctx.floor_gib,ctx.native_group,
+                               ctx.review_profile,ctx.cloud_ref_digest,ctx.primary_binding,ctx.child_binding)
+        tag=hmac.new(lane._approval_key,_json([ctx.route,ctx.kind,ctx.native_group])+b"\0"+approval,hashlib.sha256).hexdigest()
+        return hmac.compare_digest(tag,ctx.approval)
+
+    def authorized(self,operation,bound,attempt):
+        if self.permit!=(operation,bound,attempt):return False
+        self.rt.ensure_current_config();self.endpoint.verify()
+        return self.approval_valid(self.lane(),bound.context)
+
+    @contextlib.contextmanager
+    def authorize(self,operation,bound,attempt=None):
+        if self.permit is not None:raise reject()
+        self.permit=(operation,bound,attempt)
+        try:yield
+        finally:self.permit=None
+
+    def spec(self,token,route,kind,disk,floor):
+        if (type(token) is not str or not _TOKEN.fullmatch(token) or route not in _ROUTES
+                or type(floor) not in (int,float)):
+            raise reject()
+        if route=="parallel":
+            if kind!="parallel" or type(disk) is not int or not 0<=disk<=2048 or float(floor)!=float(self.ad.THRESHOLDS.extra_unit_reserve_gib):
+                raise reject()
+        elif not self.ad.valid_estimates(kind,disk,floor):raise reject()
+        return token,route,kind,disk,float(floor)
+
+    def wire_spec(self,token,route,kind,disk,floor):
+        self.spec(token,route,kind,disk,floor)
+        return [*self.endpoint.worker_prefix,"protected-run","--token",token,"--protected-route",route,
+                "--class",kind,"--disk-mib",str(disk),"--min-free-gib",str(float(floor)),
+                *self.rt.config_worker_args(),"--protected-worker",*self.endpoint.worker_flags]
+
+    def wire(self,token,ctx):
+        return self.wire_spec(token,ctx.route,ctx.kind,ctx.disk_mib,ctx.floor_gib)
+
+    def raw(self):
+        self.endpoint.verify()
+        raw=json.loads(self.endpoint.call(["status","--json"]))
+        if type(raw) is not dict or type(raw.get("tasks")) is not dict:raise reject()
+        return raw
+
+    def candidate(self,row):
+        if type(row) is not dict or type(row.get("command")) is not str:raise reject()
+        words=shlex.split(row["command"])
+        prefix=words[:len(self.endpoint.worker_prefix)+1]==[*self.endpoint.worker_prefix,"protected-run"]
+        opts=words[:words.index("--")] if "--" in words else words
+        return prefix or "--protected-worker" in opts or row.get("label")==NATIVE_LABEL
+
+    def binding(self,ident,row):
+        self.endpoint.verify()
+        if (type(row.get("id")) is not int or str(row["id"])!=ident
+                or row.get("command")!=row.get("original_command") or row.get("path")!=str(self.endpoint.cwd)
+                or row.get("label")!=NATIVE_LABEL or type(row.get("status")) is not dict
+                or len(row["status"])!=1 or next(iter(row["status"])) not in _NATIVE_PHASES):
+            raise reject()
+        words=shlex.split(row["command"])
+        if ("--token" not in words or words.count("--token")!=1
+                or "--protected-worker" not in words or words.count("--protected-worker")!=1):
+            raise reject()
+        i=words.index("--token")+1
+        if i>=len(words):raise reject()
+        native=ManagedBinding(self.endpoint.queue,words[i],ident,row["created_at"],self.endpoint.config_digest)
+        native.aad()
+        return native,words
+
+    def validate_context(self,ctx,row,lane):
+        ctx.record()
+        if (ctx.manager_config!=self.rt.CONFIG.identity_digest or ctx.policy!=self.policy_digest()
+                or ctx.native_group!=row["group"] or ctx.route not in _ROUTES or not self.approval_valid(lane,ctx)):
+            raise reject()
+        self.spec("0"*32,ctx.route,ctx.kind,ctx.disk_mib,ctx.floor_gib)
+
+    def primary_info(self,payload,ctx=None):
+        # Parallel-specific encrypted raw options; only exact existing
+        # native identity/compatibility is accepted by rt.primary.
+        if len(payload.route_options)!=4:raise reject()
+        reason,mem,ident,created=map(os.fsdecode,payload.route_options)
+        try:memory=int(mem)
+        except ValueError:raise reject() from None
+        if not reason.strip() or str(memory)!=mem or not 1<=memory<=2048 or not ident.isdigit() or not created:
+            raise reject()
+        return reason,memory,ident,created
+
+    def validate_payload(self,payload,ctx):
+        if ctx.route=="parallel":
+            self.primary_info(payload,ctx)
+        elif payload.route_options:raise reject()
+        cwd=Path(os.fsdecode(payload.cwd))
+        if (cwd.resolve(strict=True)!=cwd or not cwd.is_dir() or cwd==Path("/") or cwd==self.rt.H):
+            raise reject()
+        argv=list(map(os.fsdecode,payload.argv))
+        if ctx.route=="readonly" and (ctx.review_profile!=self.ad.REVIEW_PROFILE or not self.ad.readonly_command(argv)):
+            raise reject()
+        self.validate_execution(payload,ctx)
+        if ctx.route=="cloud-run":
+            if self.reference_digest(payload)!=ctx.cloud_ref_digest:raise reject()
+            self.endpoint.deploy_launch(argv,payload,ctx)
+        return payload
+
+    def validate_execution(self,payload,ctx):
+        # Real transport does not broaden the installed env contract.
+        # Environment policy is supplied at producer, persisted as bytes,
+        # and checked again at worker. SDK authority is separately checked.
+        if not self.endpoint.payload_allowed(payload,ctx):raise reject()
+
+    def reference_digest(self,payload):
+        import resource_cloud_run as cloud_run
+        cmd=list(map(os.fsdecode,payload.argv))
+        if any(cloud_run.CREDENTIAL.search(x) for x in cmd):raise reject()
+        filename=cloud_run.check_command(cmd)
+        digest,_=cloud_run.read_bindings(filename,Path(os.fsdecode(payload.cwd)))
+        return digest
+
+    def virtual(self,token,ctx,payload):
+        if ctx.route=="parallel":
+            reason,memory,ident,created=self.primary_info(payload,ctx)
+            return [str(self.rt.B/"resource-parallel"),"--token",token,"--created-at",created,"--alongside",ident,
+                    "--memory-mib",str(memory),"--disk-mib",str(ctx.disk_mib),"--reason="+reason,
+                    *self.rt.config_worker_args(),"run","--",*map(os.fsdecode,payload.argv)]
+        return [str(self.rt.B/"resource-submit"),"v2-run","--class",ctx.kind,"--token",token,
+                "--disk-mib",str(ctx.disk_mib),"--min-free-gib",str(float(ctx.floor_gib)),
+                *(["--parked","v2"] if ctx.route=="park" else []),
+                *(["--review-profile",ctx.review_profile] if ctx.review_profile else []),
+                *(["--cloud-run-ref-digest",ctx.cloud_ref_digest] if ctx.cloud_ref_digest else []),
+                *self.rt.config_worker_args(),"--",*map(os.fsdecode,payload.argv)]
+
+    def inspect_row(self,ident,row):
+        native,words=self.binding(ident,row)
+        lane=self.lane()
+        bound=lane.bound_attempt(native)
+        self.validate_context(bound.context,row,lane)
+        if words!=self.wire(native.token,bound.context):raise reject()
+        payload=lane.inspect(bound)
+        if set(row["status"])!={"Done"}:
+            self.validate_payload(payload,bound.context)
+        return bound,payload
+
+    def snapshot(self,raw=None):
+        raw=self.raw() if raw is None else raw;rows={}
+        for ident,row in raw["tasks"].items():
+            if (type(row.get("id")) is not int or str(row["id"])!=ident or "_source_opaque" in row
+                    or "_protected_delivery" in row or type(row.get("status")) is not dict or len(row["status"])!=1):
+                raise reject()
+            if not self.candidate(row):
+                rows[ident]=row;continue
+            bound,payload=self.inspect_row(ident,row)
+            projected=shlex.join(self.virtual(bound.token,bound.context,payload))
+            rows[ident]={**row,"command":projected,"original_command":projected,"path":os.fsdecode(payload.cwd),
+                         "_protected_delivery":bound.token,"_protected_route":bound.context.route,
+                         "_protected_info":(bound.context.kind,bound.token,bound.context.disk_mib,bound.context.floor_gib),
+                         "_source_opaque":bound.token}
+        return {**raw,"tasks":rows}
+
+    def native(self,raw,token,ctx,phase):
+        matches=[]
+        lane=self.lane()
+        for ident,row in raw["tasks"].items():
+            if not self.candidate(row):continue
+            native,words=self.binding(ident,row)
+            if native.token!=token:continue
+            self.validate_context(ctx,row,lane)
+            if words!=self.wire(token,ctx) or set(row["status"])!={phase}:raise reject()
+            if phase=="Stashed" and row["status"]!={"Stashed":{"enqueue_at":None}}:raise reject()
+            matches.append((native,row))
+        if len(matches)!=1:raise reject()
+        return matches[0]
+
+    def sample(self):
+        return self.endpoint.sample(self.ad)
+
+    def parallel_sample(self):
+        return self.endpoint.parallel_sample()
+
+    def telemetry_digests(self,row,argv):
+        if not row.get("_protected_delivery"):raise reject()
+        return self.lane().telemetry_digests(row,argv)
+
+    def fingerprint(self,row):
+        if not row.get("_protected_delivery"):
+            return self.ad.command_digest(row)
+        return self.lane().fingerprint(row)
+
+    def request_hash(self,kind,label,disk,floor,cmd,cwd):
+        if self.ctx is None or self.ctx.route!="park":
+            return hashlib.sha256(json.dumps([kind,label,int(disk),float(floor),list(cmd),str(cwd)],separators=(",",":")).encode()).hexdigest()
+        p=Payload(tuple(map(os.fsencode,cmd)),os.fsencode(cwd),self.payload.env,os.fsencode(label))
+        if ((kind,disk,float(floor))!=(self.ctx.kind,self.ctx.disk_mib,self.ctx.floor_gib) or p!=self.payload):
+            raise reject()
+        return self.lane().request_digest(self.ctx)
+
+    def before_register(self,token,ctx):
+        # The common lane independently fences aliases and native tokens.
+        self.lane().reserve(ctx,token)
+
+    def add(self,token,ctx,payload):
+        self.rt.ensure_current_config()
+        # All payload/route/size/approval claims are checked before native add.
+        self.validate_payload(payload,ctx)
+        self.before_register(token,ctx)
+        before=datetime.now().astimezone()
+        ident=self.endpoint.call(["add","--stashed","--group",ctx.native_group,"--label",NATIVE_LABEL,
+                                 "--print-task-id","--escape","--",*self.wire(token,ctx)]).strip().decode("ascii")
+        native,row=self.native(self.raw(),token,ctx,"Stashed")
+        if native.task_id!=ident or not before<=datetime.fromisoformat(native.created_at)<=datetime.now().astimezone():raise reject()
+        self.lane().bind_stashed(ManagedAttempt(native,ctx),payload)
+        self.after_add()
+        return native
+
+    def after_add(self):pass
+    def after_enqueue(self):pass
+    def invocation_fault(self,handle):pass
+    def after_invocation(self):pass
+
+    def add_parked(self,token,kind,label,disk,floor,cmd,cwd,argv):
+        if self.ctx is None or self.ctx.route!="park":
+            # Legacy raw registration stays in the verified native endpoint.
+            return self.endpoint.legacy_add(kind,label,argv,cwd)
+        self.request_hash(kind,label,disk,floor,cmd,cwd)
+        expected=self.virtual(token,self.ctx,self.payload)
+        # Numeric formatting in the existing default route is exact.
+        if argv!=expected:raise reject()
+        return self.add(token,self.ctx,self.payload).task_id
+
+    def release(self,native,ctx):
+        self.rt.ensure_current_config()
+        fresh,_=self.native(self.raw(),native.token,ctx,"Stashed")
+        if fresh!=native:raise reject()
+        bound=ManagedAttempt(native,ctx)
+        self.pre_release(bound)
+        with self.authorize("release",bound):self.lane().authorize_release(bound)
+        self.endpoint.call(["enqueue",native.task_id])
+        self.after_enqueue()
+        if ctx.route!="park":
+            lane=self.lane();name=bound.token+".direct-returned"
+            # Lost enqueue acknowledgement remains a durable hold on any
+            # later new direct registration, not a launch/retry authority.
+            with lane.store._directory() as fd:
+                lane.store._publish_record(fd,name,lane._encode_record(name,self.direct_receipt(bound)))
+
+    def pre_release(self,bound):pass
+
+    def park_record(self,record,bound,row,phases):
+        ctx=bound.context;lane=self.lane()
+        if (ctx.route!="park" or record.get("phase") not in phases or record.get("authorized") is not True
+                or record.get("token")!=bound.token or record.get("id")!=bound.native.task_id
+                or record.get("task_created_at")!=bound.native.created_at
+                or record.get("request_id")!=ctx.request_alias or record.get("request_hash")!=lane.request_digest(ctx)
+                or record.get("fingerprint")!=lane.fingerprint(row)):
+            raise reject()
+
+    def enqueue_parked(self,ident):
+        import resource_park as park
+        snapshot=self.snapshot();row=snapshot["tasks"][ident]
+        raw=self.raw()["tasks"][ident]
+        if not row.get("_protected_delivery"):
+            self.endpoint.call(["enqueue",ident]);return
+        bound,payload=self.inspect_row(ident,raw)
+        self.park_record(park.read()[ident],bound,row,("dispatching",))
+        return self.release(bound.native,bound.context)
+
+    def observe_invocation(self,spec):
+        import resource_waiting as waiting
+        token,route,kind,disk,floor=self.spec(*spec)
+        if Path.cwd()!=self.endpoint.cwd:raise reject()
+        identity={"schema":4,"queue":self.endpoint.queue,"config":self.endpoint.config_digest,
+                  "token":token,"route":route,"kind":kind,"disk_mib":disk,"floor_gib":floor}
+        store=PrivateRecords(self.history)
+        try:
+            with store._directory() as fd:
+                handle=store._open_new(fd,token+".invoked")
+                self.invocation_fault(handle)
+                store._write_private(handle,_json(identity));os.fsync(fd)
+            self.after_invocation()
+            found=[]
+            for i,row in self.raw()["tasks"].items():
+                if not self.candidate(row):continue
+                native,words=self.binding(i,row)
+                if native.token!=token:continue
+                if (words!=self.wire_spec(*spec) or row["group"]!=os.environ.get("PUEUE_GROUP")
+                        or set(row["status"])!={"Running"}):raise reject()
+                attempt=waiting.native_attempt(row["status"])
+                if attempt is None:raise reject()
+                found.append((native,attempt))
+            if len(found)!=1:raise reject()
+            native,attempt=found[0]
+            with store._directory() as fd:
+                store._write_private(store._open_new(fd,token+".attempt-observed"),_json(attempt_record(native,attempt)))
+                os.fsync(fd)
+            return native,attempt
+        except OSError:raise reject() from None
+
+    def direct_receipt(self,bound):
+        return {"schema":4,"token":bound.token,"task":bound.native.task_id,"created_at":bound.native.created_at}
+
+    def unfinished_direct(self):
+        lane=self.lane()
+        with lane.store._directory() as fd:
+            names=set(os.listdir(fd))
+        for name in names:
+            if not re.fullmatch(r"[0-9a-f]{64}\.intent",name):continue
+            record=lane._read_record(name)
+            ctx=lane.decode_context(record["context"])
+            if ctx.route!="park":
+                token=record["token"]
+                if token+".bound" not in names or token+".direct-returned" not in names:raise reject()
+                saved=lane._read_record(token+".bound")
+                native=ManagedBinding(**saved["native"])
+                bound=lane.bound_attempt(native)
+                if _json(lane._read_record(token+".direct-returned"))!=_json(self.direct_receipt(bound)):raise reject()
+
+    def primary_proof(self,lane,payload,snapshot,token,disk):
+        reason,memory,ident,created=self.primary_info(payload)
+        primary=self.rt.primary(snapshot,ident,created,os.fsdecode(payload.cwd))
+        lease_path=self.rt.lease_path("heavy")
+        info=lease_path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1):raise reject()
+        lease=json.loads(self.endpoint.private(lease_path,1024*1024))
+        opts=self.rt.words(primary)
+        if opts.count("--token")!=1 or opts.index("--token")+1>=len(opts):raise reject()
+        primary_token=opts[opts.index("--token")+1]
+        from resource_waiting import native_attempt
+        attempt=native_attempt(primary["status"])
+        if (not _TOKEN.fullmatch(primary_token) or attempt is None or lease.get("phase")!="running"
+                or lease.get("task")!=ident or lease.get("created_at")!=created or lease.get("health_protocol")!=1):
+            raise reject()
+        identity=[ident,created,primary_token,primary["group"],*attempt,lease["task"],lease["created_at"],
+                  lease["supervisor"],lease["supervisor_birth"],lease["pgid"],lease["leader_birth"]]
+        p=hmac.new(lane._native_key,b"primary\0"+_json(identity),hashlib.sha256).hexdigest()
+        c=hmac.new(lane._native_key,b"child\0"+_json([token,p,disk,memory,lane._proof(payload)]),hashlib.sha256).hexdigest()
+        return p,c
+
+    def verify_primary(self,bound,payload,snapshot):
+        if bound.context.route=="parallel":
+            p,c=self.primary_proof(self.lane(),payload,snapshot,bound.token,bound.context.disk_mib)
+            if (p,c)!=(bound.context.primary_binding,bound.context.child_binding):raise reject()
+
+    def submit(self,kind,label,cmd,disk,floor,request_id=None,review_profile="",cloud_refs=False,
+               *,env,parallel_options=()):
+        import resource_park as park
+        cwd=Path.cwd().resolve()
+        if cwd in (Path("/"),self.rt.H) or not label:raise reject()
+        route=("parallel" if kind=="parallel" else "park" if request_id is not None
+               else "readonly" if review_profile else "cloud-run" if cloud_refs else "deploy" if kind=="deploy" else "direct")
+        if request_id is not None and (kind not in self.ad.DURABLE or review_profile or cloud_refs
+                 or not _REQUEST.fullmatch(request_id) or re.search(r"(?i)^(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|ASIA)",request_id)):
+            raise reject()
+        payload=Payload(tuple(map(os.fsencode,cmd)),os.fsencode(cwd),env,os.fsencode(label),parallel_options)
+        token=secrets.token_hex(16)
+        self.spec(token,route,kind,disk,floor)
+        self.endpoint.preflight_payload(payload,route,review_profile,cloud_refs)
+        ref=self.reference_digest(payload) if cloud_refs else ""
+        with self.rt.Gate(wait=30),park.tick_budget(seconds=15):
+            self.rt.ensure_current_config()
+            lane=self.lane(initialize=True)
+            snap=self.snapshot();self.unfinished_direct()
+            if route=="parallel":
+                if not self.rt.valid(snap):raise reject()
+                group="opportunistic"
+                primary,child=self.primary_proof(lane,payload,snap,token,disk)
+                if self.parallel_preflight(payload,disk,token) is not True:raise reject()
+            else:
+                if not self.ad.group_ok(snap):raise reject()
+                group=self.ad.GROUP[kind] if route=="park" else self.ad.submit_group(kind,snap)
+                primary=child=""
+            approval=self.approval_context(route,kind,disk,float(floor),group,review_profile,ref,primary,child)
+            old=None
+            if request_id is not None:
+                # A legacy raw ID must not be registered again as an opaque
+                # alias during coexistence; exact old receipt may be returned.
+                records=park.read()
+                old=park.request_outcome(request_id,kind,label,disk,float(floor),cmd,cwd,snap,records)
+            if old is not None:
+                ident=old
+            else:
+                self.ctx=lane.context(os.fsencode(request_id) if request_id is not None else token.encode(),
+                            payload,self.rt.CONFIG.identity_digest,self.policy_digest(),approval_context=approval,route=route,
+                            kind=kind,disk=disk,floor=float(floor),group=group,review_profile=review_profile,
+                            cloud_ref_digest=ref,primary_binding=primary,child_binding=child)
+                self.payload=payload
+                self.validate_payload(payload,self.ctx)
+                if route=="park":
+                    ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)
+                    if ident is None:raise reject()
+                else:
+                    bind=self.add(token,self.ctx,payload);self.release(bind,self.ctx);ident=bind.task_id
+        return self.return_id(ident)
+
+    @staticmethod
+    def return_id(ident):
+        print(ident,flush=True);return 0
+
+    def parallel_preflight(self,payload,disk,token):
+        # Run the actual existing resource-parallel check under the start
+        # gate. The hook supplies only the isolated test platform probe.
+        reason,memory,ident,created=self.primary_info(payload)
+        return self.endpoint.parallel_check(token,created,ident,memory,disk,reason)
+
+    def tick(self):
+        import resource_park as park
+        ident=park.tick()
+        if ident is not None:print(ident,flush=True)
+        return 0
+
+    def worker(self,spec,main):
+        import resource_waiting as waiting
+        token,route,kind,disk,floor=self.spec(*spec)
+        if Path.cwd()!=self.endpoint.cwd:raise reject()
+        # Producer/dispatcher holds the same gate until the immutable
+        # release acknowledgement transaction finishes.
+        with self.rt.Gate(wait=30):
+            matches=[]
+            for ident,row in self.raw()["tasks"].items():
+                if self.candidate(row):
+                    native,words=self.binding(ident,row)
+                    if native.token==token:matches.append((*self.inspect_row(ident,row),row))
+            if len(matches)!=1:raise reject()
+            bound,payload,row=matches[0];ctx=bound.context
+            if ((ctx.route,ctx.kind,ctx.disk_mib,ctx.floor_gib)!=(route,kind,disk,floor)
+                    or set(row["status"])!={"Running"}):raise reject()
+            lane=self.lane();lane.verify_release(bound)
+            attempt=waiting.native_attempt(row["status"])
+            if attempt is None or self.observed!=(bound.native,attempt):raise reject()
+            lane.enter(bound,attempt)
+            self.ctx,self.payload,self.bound,self.prepared,self.attempt=ctx,payload,bound,payload,attempt
+        self.rt.ensure_current_config();os.chdir(payload.cwd)
+        sys.argv=self.virtual(token,ctx,payload)
+        if route=="parallel":
+            return runpy.run_path(str(Path(__file__).resolve().parent/"resource-parallel"))["main"](self)
+        return main(self)
+
+    def deploy_launch(self,argv):
+        return self.endpoint.deploy_launch(argv,self.prepared,self.ctx)
+
+    def diagnostics(self):
+        return ProtectedCapture(self.diagnostic_root,self.lane,self.bound,self.attempt)
+
+    def diagnostics_authorized(self,capture):
+        return type(capture) is ProtectedCapture and capture.vault.bound==self.bound and capture.vault.attempt==self.attempt
+
+    def project(self):
+        import resource_waiting as waiting
+        raw=self.raw();fresh,row=self.native(raw,self.bound.token,self.ctx,"Running")
+        if fresh!=self.bound.native or waiting.native_attempt(row["status"])!=self.attempt:raise reject()
+        snap=self.snapshot(raw)
+        self.verify_primary(self.bound,self.prepared,snap)
+        return snap["tasks"][fresh.task_id]
+
+    def claim(self):
+        self.rt.ensure_current_config()
+        row=self.project()
+        if self.bound.context!=self.ctx or self.policy_digest()!=self.ctx.policy:raise reject()
+        if self.ctx.route=="park":
+            import resource_park as park
+            park.worker_authorized(self.bound.native.task_id,row,list(map(os.fsdecode,self.prepared.argv)),self.ctx.kind,self.bound.token)
+            self.park_record(park.read()[self.bound.native.task_id],self.bound,row,("dispatching","dispatched"))
+        self.validate_payload(self.prepared,self.ctx)
+        lane=self.lane()
+        with self.authorize("claim",self.bound,self.attempt):
+            actual=lane.consume(self.bound,self.prepared,self.attempt)
+        if actual!=self.payload or os.fsencode(os.getcwd())!=actual.cwd:raise reject()
+        self.after_claim()
+
+    def after_claim(self):pass
+
+class ConfiguredEndpoint:
+    """Owner-prepared exact endpoint; not an installer or daemon manager.
+
+    The currently accepted fixture uses the same native Pueue endpoint
+    implementation. Actual deployment must supply/authorize this exact
+    endpoint and custody separately; no fallback to default Pueue.
+    """
+    ENV_NAMES=frozenset(b"HOME USER LOGNAME PATH SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM".split())
+
+    def __init__(self,rt,ad,root,worker_prefix,worker_flags=()):
+        import subprocess
+        self.rt,self.ad=rt,ad
+        self.root=Path(root);self.cwd=self.root
+        self.worker_prefix=tuple(worker_prefix);self.worker_flags=tuple(worker_flags)
+        if (not self.root.is_absolute() or self.root.resolve()!=self.root
+                or not self.worker_prefix or any(type(v) is not str or not v for v in self.worker_prefix)
+                or any(type(v) is not str or not v.startswith("--") for v in self.worker_flags)):
+            raise reject()
+        self.subprocess=subprocess
+        self.authority_snapshot=None
+        self.sdk_identity=None
+        self.queue,self.config_digest=self.verify()
+
+    def private(self,path,limit):
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as f:
+            st=os.fstat(f.fileno())
+            identity=lambda x:(x.st_dev,x.st_ino,x.st_uid,x.st_mode,x.st_nlink,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o600
+                    or st.st_nlink!=1 or not 0<st.st_size<=limit):raise reject()
+            raw=f.read(limit+1)
+            if len(raw)!=st.st_size or identity(os.fstat(f.fileno()))!=identity(st):raise reject()
+            return raw
+
+    def verify(self):
+        root=self.root
+        if root.resolve()!=root or self.rt.H!=Path.home():raise reject()
+        for p in (root,*(root/x for x in ("data","run","tmp","conf","cache","state"))):
+            st=p.lstat()
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700
+                    or p.resolve()!=p):raise reject()
+        config=json.dumps({"shared":{"pueue_directory":str(root/"data"),
+                  "runtime_directory":str(root/"run"),"unix_socket_path":str(root/"p.sock"),
+                  "unix_socket_permissions":0o700,"pid_path":str(root/"p.pid"),
+                  "alias_file":str(root/"aliases.yml"),"use_unix_socket":True}}).encode()
+        if self.private(root/"queue.yml",8192)!=config:raise reject()
+        from resource_payload import _strict_json
+        meta=_strict_json(self.private(root/"worker-authority.json",4096))
+        if (type(meta) is not dict or set(meta)!={"queue","pid","client"}
+                or type(meta["queue"]) is not str or not _TOKEN.fullmatch(meta["queue"])
+                or type(meta["pid"]) is not int or meta["pid"]<=1 or type(meta["client"]) is not str):
+            raise reject()
+        client=Path(meta["client"])
+        if not client.is_absolute() or client.resolve()!=client or client.name!="pueue":raise reject()
+        cs=client.lstat();sock=(root/"p.sock").lstat();pidfile=(root/"p.pid").lstat()
+        if (not stat.S_ISREG(cs.st_mode) or not os.access(client,os.X_OK)
+                or not stat.S_ISSOCK(sock.st_mode) or sock.st_uid!=os.geteuid() or stat.S_IMODE(sock.st_mode)!=0o700
+                or not stat.S_ISREG(pidfile.st_mode) or pidfile.st_uid!=os.geteuid() or pidfile.st_nlink!=1):raise reject()
+        fd=os.open(root/"p.pid",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as f:
+            st=os.fstat(f.fileno())
+            if ((st.st_dev,st.st_ino)!=(pidfile.st_dev,pidfile.st_ino)
+                    or not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_nlink!=1
+                    or not 0<st.st_size<=32 or f.read(33).strip()!=str(meta["pid"]).encode()):raise reject()
+        os.kill(meta["pid"],0)
+        digest=hashlib.sha256(config).hexdigest()
+        current=(meta,digest,(sock.st_dev,sock.st_ino),(pidfile.st_dev,pidfile.st_ino),
+                 (cs.st_dev,cs.st_ino,cs.st_size,cs.st_mtime_ns,cs.st_ctime_ns))
+        if self.authority_snapshot is None:self.authority_snapshot=current
+        elif self.authority_snapshot!=current:raise reject()
+        return meta["queue"],digest
+
+    def native_env(self):
+        root=self.root
+        return {"HOME":str(self.rt.H),"PATH":"/opt/homebrew/bin:/usr/bin:/bin",
+                "LC_ALL":"C","SHELL":"/bin/sh","TMPDIR":str(root/"tmp"),
+                **{f"XDG_{name.upper()}_HOME":str(root/folder) for name,folder in (
+                    ("config","conf"),("data","data"),("state","state"),("cache","cache"))},
+                "XDG_RUNTIME_DIR":str(root/"run")}
+
+    def call(self,args,*,cwd=None,env=None):
+        self.verify()
+        meta=self.authority_snapshot[0]
+        result=self.subprocess.run([meta["client"],"--config",str(self.root/"queue.yml"),"--color","never",*args],
+            cwd=self.cwd if cwd is None else cwd,env=self.native_env() if env is None else env,
+            stdin=self.subprocess.DEVNULL,capture_output=True,timeout=4)
+        if result.returncode:raise reject()
+        return result.stdout
+
+    def legacy_add(self,kind,label,argv,cwd):
+        # Explicitly old raw route; using this is not protected activation.
+        return self.call(["add","--stashed","--group",self.ad.GROUP[kind],"--label",label,
+                         "--print-task-id","--escape","--",*argv],cwd=cwd,
+                         env={k:v for k,v in os.environ.items() if os.fsencode(k) in self.ENV_NAMES}).strip().decode("ascii")
+
+    def preflight_payload(self,payload,route,profile,cloud_refs):
+        if not set(payload.env)<=self.ENV_NAMES:raise reject()
+
+    def payload_allowed(self,payload,ctx):
+        return set(payload.env)<=self.ENV_NAMES
+
+    def sample(self,ad):
+        # Same real platform probe, not a guessed resource admission.
+        return ad.native_sample()
+
+    def parallel_sample(self):
+        from resource_platform import MacOSPlatform
+        host=MacOSPlatform(disk_path=self.rt.CONFIG.paths.disk_volume)
+        return host.pressure(timeout=8),host.load_averages()[0],host.disk_free_bytes()/2**30,host.free_memory_mib()
+
+    def parallel_check(self,token,created,ident,memory,disk,reason):
+        old=sys.argv
+        try:
+            sys.argv=[str(self.rt.B/"resource-parallel"),"--token",token,"--created-at",created,
+                      "--alongside",ident,"--memory-mib",str(memory),"--disk-mib",str(disk),
+                      "--reason="+reason,*self.rt.config_worker_args(),"check"]
+            return runpy.run_path(str(Path(__file__).resolve().parent/"resource-parallel"))["main"]()==0
+        finally:sys.argv=old
+
+    def deploy_launch(self,argv,payload,ctx):
+        import shutil
+        if ctx.route!="cloud-run" or not argv or argv[0]!="gcloud":raise reject()
+        path=payload.env.get(b"PATH")
+        if path is None:raise reject()
+        exe=shutil.which("gcloud",path=os.fsdecode(path))
+        if not exe:raise reject()
+        target=Path(exe).resolve(strict=True);st=target.lstat()
+        identity=(str(target),st.st_dev,st.st_ino,st.st_mode,st.st_uid,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0,os.geteuid()) or st.st_mode&0o022 or not os.access(target,os.X_OK):
+            raise reject()
+        if self.sdk_identity is None:self.sdk_identity=identity
+        elif self.sdk_identity!=identity:raise reject()
+        return [str(target),*argv[1:]]

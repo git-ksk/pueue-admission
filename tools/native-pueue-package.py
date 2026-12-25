@@ -287,6 +287,8 @@ assert Path(cryptography.__file__).resolve().is_relative_to(active/'deps')
     require(invoke(q,home,*submit)==ident and len(q.tasks())==3,"old ID was registered again")
     invoke(q,home,"resource-submit","unit","--label","new-while-frozen","--request-id","package-new-denied","--","/usr/bin/true",expected=75)
     invoke(q,home,"resource-submit","unit","--fixture-opaque","--label","opaque-disabled","--","/usr/bin/true",expected=75)
+    invoke(q,home,"resource-submit","unit","--protected","--label","protected-disabled","--","/usr/bin/true",expected=75)
+    invoke(q,home,"resource-submit","unit","--fixture-protected","--label","protected-fixture-disabled","--","/usr/bin/true",expected=75)
     require(q.tasks()=={ident:terminal,manual:manual_initial,direct:final_direct},"candidate enabled new work")
     q.stop()
     # Compatible raw-only offline rollback is explicit, not a fallback.

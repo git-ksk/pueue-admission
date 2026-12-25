@@ -20,6 +20,12 @@ def process_rows(s):return parse_process_rows(s,detailed=True)
 def managed(t):
     try:
         w=shlex.split(t['command']); i=w.index('--',2); opts=w[2:i]
+        if t.get('_protected_route')=='parallel' and t.get('_protected_delivery'):
+            if rt.SOURCE_DELIVERY is None or t.get('group')!='opportunistic':raise ValueError('unknown parallel delivery')
+            info=t.get('_protected_info')
+            if type(info) is not tuple or len(info)!=4 or info[:2]!=('parallel',t['_protected_delivery']):raise ValueError('invalid parallel delivery')
+            repo_hash,command_hash=rt.SOURCE_DELIVERY.telemetry_digests(t,w[i+1:])
+            return "parallel",info[1],repo_hash,command_hash
         if w[:2]!=[str(rt.B/'resource-submit'),'v2-run'] or len(opts)%2:return None
         o=dict(zip(opts[::2],opts[1::2])); k=o['--class']; token=o['--token']
         if k not in CLASSES or not TOKEN.fullmatch(token):return None
@@ -45,7 +51,7 @@ def state_fields(t):
     elif result is not None:result_name='Other'
     return name,timestamp(v.get('enqueued_at')),timestamp(v.get('start')),timestamp(v.get('end')),result_name,code
 def measure(t,i,info,rows,lease_dir):
-    p=lease_dir/('resource-v2-'+info[1]+'-lease.json')
+    p=lease_dir/('resource-extra-lease.json' if info[0]=='parallel' else 'resource-v2-'+info[1]+'-lease.json')
     try:
         st=p.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_size>1024*1024:return None
@@ -154,7 +160,7 @@ def report(root):
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser();p.add_argument('action',choices=['collect','report']);p.add_argument('--root',type=pathlib.Path,default=ROOT);a=p.parse_args()
-    if a.action=='collect':sample(a.root)
+    if a.action=='collect':rt.activate_protected_fixture_observer();sample(a.root)
     else:print(json.dumps(report(a.root),indent=2))
 if __name__=='__main__':
     try:main()

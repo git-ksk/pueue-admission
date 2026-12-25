@@ -19,6 +19,8 @@ def running_tasks():
             if isinstance(t["status"], dict) and any(s in t["status"] for s in ("Running","Paused")) and t.get("group") != "opportunistic"]
 
 def sample():
+    if rt.SOURCE_DELIVERY is not None and hasattr(rt.SOURCE_DELIVERY,"parallel_sample"):
+        return rt.SOURCE_DELIVERY.parallel_sample()
     pressure = HOST.pressure(timeout=8)
     mem = HOST.free_memory_mib()
     return pressure, HOST.load_averages()[0], HOST.disk_free_bytes() / 2**30, mem
@@ -43,7 +45,7 @@ def admission(a, cwd):
     print(f"parallel admission: pressure={pressure} load1={load:.2f} disk={disk:.2f}GiB freeRAM={mem:.0f}MiB; estimated extra RAM={a.memory_mib}MiB disk={a.disk_mib}MiB", flush=True)
     return reasons
 
-def main():
+def main(_opaque=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--token"); p.add_argument("--config-digest",help=argparse.SUPPRESS); p.add_argument("--created-at"); p.add_argument("--alongside", required=True, help="exact currently running heavy task ID reviewed for compatibility")
     p.add_argument("--memory-mib", required=True, type=int, help="estimated peak additional RAM")
@@ -84,7 +86,36 @@ def main():
                     reason=conflict(a,cwd,established=True)
                     warn[0]=warn[0]+1 if pressure==2 or load>=THRESHOLDS.expansion_load_max or mem<512 else 0
                     return reason or ('resource pressure' if pressure==4 or disk<THRESHOLDS.extra_unit_reserve_gib or warn[0]>=2 else None)
-                return rt.supervise(a.command,'extra',fd,gate,monitor,k,rt.identity(t),final_check=lambda:conflict(a,cwd,established=True))
+                if _opaque is None:
+                    return rt.supervise(a.command,'extra',fd,gate,monitor,k,rt.identity(t),final_check=lambda:conflict(a,cwd,established=True))
+                # Actual parallel extra-slot proof, separate from the raw
+                # heavy primary and from v2 class-specific slot identity.
+                import resource_waiting as waiting
+                receipt=waiting.identity(k,t,'parallel',a.token)
+                waiting.previous(receipt)
+                waiting.mark(receipt,'launch-boundary',None)
+                def verify_payload_identity():
+                    fresh=rt.state();own_id,current=rt.own(fresh,'opportunistic',a.token)
+                    if (own_id!=k or rt.identity(current)!=receipt['created_at']
+                            or waiting.native_attempt(current.get('status'))!=(receipt.get('native_enqueued_at'),receipt.get('native_start'))
+                            or rt.words(current)!=rt.words(t) or pathlib.Path(current['path']).resolve()!=cwd):
+                        raise rt.Deferred('protected parallel attempt changed')
+                    rt.primary(fresh,a.alongside,a.created_at,cwd)
+                    if any(i!=a.alongside for i,_ in rt.other(fresh,k)):
+                        raise rt.Deferred('unexpected active parallel job')
+                    if subprocess.run([str(GUARD),'check'],timeout=10).returncode or admission(a,cwd):
+                        raise rt.Deferred('protected parallel admission changed')
+                    try:_opaque.claim()
+                    except (RuntimeError,ValueError,TypeError,OSError,KeyError,AttributeError):
+                        raise rt.Deferred('protected parallel payload held') from None
+                result=rt.supervise(a.command,'extra',fd,gate,monitor,k,rt.identity(t),
+                         final_check=lambda:conflict(a,cwd,established=True),
+                         admitted_leases={rt.lease_path('heavy').name},payload_identity=receipt,
+                         verify_payload_identity=verify_payload_identity,exec_env=_opaque.prepared.env,
+                         quiet_child=True,diagnostic_capture=_opaque.diagnostics(),protected_parallel=True)
+                try:waiting.mark(receipt,'terminal',None,result=result)
+                except (OSError,ValueError,rt.Deferred):print('WAIT RECEIPT RECONCILIATION REQUIRED',file=sys.stderr,flush=True)
+                return result
     except rt.Deferred as e:return rt.refuse(e)
     except (OSError,ValueError,KeyError,subprocess.SubprocessError) as e:return rt.refuse(type(e).__name__)
 if __name__=="__main__": sys.exit(main())

@@ -1225,3 +1225,108 @@ class SourceFixture:
             # The disposable native worker deliberately disappears without
             # normal supervision cleanup after the durable claim.
             os._exit(75)
+
+# Genuine protected transport test adapter. Its endpoint is the actual
+# packaged ConfiguredEndpoint; only custody, synthetic inputs, SDK and
+# resource sample/fault injection are test-specific.
+from resource_delivery import NativeDelivery,ConfiguredEndpoint
+
+class ProtectedFixtureEndpoint(ConfiguredEndpoint):
+    def __init__(self,rt,ad):
+        import subprocess,sys
+        root=rt.H.parent
+        self.fixture=SourceFixture.__new__(SourceFixture)
+        f=self.fixture;f.rt,f.ad=rt,ad;f.root=root
+        f.source=Path(__file__).resolve().parent
+        f.python=os.path.abspath(sys.executable)
+        f.subprocess=subprocess;f.fake_identity={};f.authority_snapshot=None
+        f._check_root()
+        if f._private(root/"fixture-protected-v4",64)!=b"protected-v4\n":raise reject()
+        super().__init__(rt,ad,root,(f.python,"-B",str(f.source/"resource-submit")),("--fixture-protected",))
+
+    def native_env(self):
+        env=super().native_env()
+        env["PATH"]="/usr/bin:/bin"
+        return env
+
+    def _legacy_fixture_payload(self,payload):
+        return (payload.argv==(b"/usr/bin/true",) and payload.cwd==os.fsencode(self.root/"legacy-work")
+                and payload.label==b"legacy-fixture-park" and payload.env==FIXTURE_ENV and not payload.route_options)
+
+    def preflight_payload(self,payload,route,profile,cloud_refs):
+        if route=="park" and not profile and not cloud_refs and self._legacy_fixture_payload(payload):return
+        self.fixture._validate_payload(replace(payload,route_options=()),review_profile=profile,cloud_refs=cloud_refs)
+
+    def payload_allowed(self,payload,ctx):
+        # Only exact harmless source drivers/absolute fake SDK, including
+        # generic synthetic bytes. Route options are encrypted separately.
+        p=replace(payload,route_options=())
+        self.fixture._validate_payload(p,review_profile=ctx.review_profile,cloud_ref_digest=ctx.cloud_ref_digest)
+        if ctx.route=="parallel":
+            if len(payload.route_options)!=4 or not payload.route_options[0].startswith(b"SEALED_SYNTHETIC_REASON_CANARY"):
+                raise reject()
+        return True
+
+    def sample(self,ad):return self.fixture.sample()
+
+    def parallel_sample(self):
+        free,pressure,load=self.fixture.sample()
+        return pressure,load[0],float(free),4096
+
+    def deploy_launch(self,argv,payload,ctx):
+        if ctx.route!="cloud-run" or argv[0]!="gcloud":raise reject()
+        self.fixture._validate_payload(payload,cloud_ref_digest=ctx.cloud_ref_digest)
+        return [str(self.root/"fake-sdk"/"gcloud"),*argv[1:]]
+
+    def environment(self,cloud_refs=False):
+        env={k:os.environb[k] for k in FIXTURE_ENV}
+        if cloud_refs:
+            env[b"PATH"]=os.environb[b"PATH"];env[b"HOME"]=os.environb[b"HOME"]
+        return env
+
+
+class ProtectedSourceTransport(NativeDelivery):
+    def __init__(self,rt,ad,worker_spec=None):
+        endpoint=ProtectedFixtureEndpoint(rt,ad)
+        scope=CustodyScope(os.geteuid(),"pueue-admission",endpoint.queue)
+        provider=MockCustody(endpoint.root/"vault",scope,endpoint.private)
+        super().__init__(rt,ad,endpoint,provider,scope,endpoint.root/"envelopes",endpoint.root/"diagnostics",
+                         worker_spec=worker_spec)
+        import resource_park
+        rt.P=resource_park.P=str(endpoint.root/"intentionally-unavailable-native-client")
+        rt.activate_source_delivery(self)
+
+    def payload_environment(self,cloud_refs=False):
+        return self.endpoint.environment(cloud_refs)
+
+    def after_add(self):
+        if (self.endpoint.root/"fixture-drop-add-ack").exists():
+            raise self.endpoint.subprocess.TimeoutExpired("isolated add",3)
+
+    def after_enqueue(self):
+        if (self.endpoint.root/"fixture-drop-enqueue-ack").exists():
+            raise self.endpoint.subprocess.TimeoutExpired("isolated enqueue",3)
+
+    def pre_release(self,bound):
+        if (self.endpoint.root/"fixture-stop-before-release").exists():raise reject()
+
+    def invocation_fault(self,handle):
+        if (self.endpoint.root/"fixture-stop-after-invocation-create").exists():
+            os.close(handle);os._exit(75)
+
+    def after_invocation(self):
+        if (self.endpoint.root/"fixture-unavailable-native-attempt").exists():raise reject()
+
+    def after_claim(self):
+        if (self.endpoint.root/"fixture-stop-after-claim").exists():os._exit(75)
+
+
+def protected_fixture_observer(rt,ad):
+    # Installed package never imports this module. The marker is only
+    # meaningful in the exact disposable private source namespace.
+    if rt.INSTALLED or rt.SOURCE_DELIVERY is not None:return None
+    root=rt.H.parent
+    if root.parent!=Path("/tmp").resolve() or not root.name.startswith("pqenv-"):
+        return None
+    if not os.path.lexists(root/"fixture-protected-v4"):return None
+    return ProtectedSourceTransport(rt,ad)

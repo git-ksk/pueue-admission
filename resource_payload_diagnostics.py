@@ -158,95 +158,18 @@ class DiagnosticVault:
             raise reject() from None
 
 
-class Capture:
-    """One drain thread, two nonblocking streams, bounded retained memory."""
+from resource_diagnostics import CaptureCore
+
+
+class Capture(CaptureCore):
+    """Historical fixture writer/reader and fault injection only."""
     def __init__(self,root,provider,bound,attempt,fail_publish=False,key_guard=None,prepare_hook=None):
-        self.vault=DiagnosticVault(root,provider,bound,attempt,key_guard=key_guard)
-        self.vault.key_pin=hashlib.sha256(self.vault._key()).digest()
+        super().__init__(DiagnosticVault(root,provider,bound,attempt,key_guard=key_guard))
         self.prepare_hook=prepare_hook
         self.fail_publish=fail_publish
-        self.readers={};self.writers={};self.thread=None;self.stop=threading.Event();self.ready=threading.Event()
-        self.records={s:{"prefix":bytearray(),"total":0,"complete":False} for s in _STREAMS}
-        self.failed=False
 
-    def _close_writers(self):
-        for fd in self.writers.values():
-            try:os.close(fd)
-            except OSError:self.failed=True
-        self.writers.clear()
+    def _after_prepare(self):
+        if self.prepare_hook is not None:self.prepare_hook()
 
-    def prepare(self):
-        try:
-            for stream in _STREAMS:
-                r,w=os.pipe()
-                self.readers[r]=stream;self.writers[stream]=w
-                os.set_blocking(r,False)
-            self.thread=threading.Thread(target=self._drain,daemon=True)
-            self.thread.start()
-            if not self.ready.wait(.5) or self.failed:
-                raise reject()
-            if self.prepare_hook is not None:self.prepare_hook()
-            return dict(self.writers)
-        except (OSError,RuntimeError,ValueError):
-            self.abandon()
-            raise reject() from None
-
-    def _drain(self):
-        try:
-            with selectors.DefaultSelector() as select:
-                for fd in self.readers:select.register(fd,selectors.EVENT_READ)
-                self.ready.set()
-                while self.readers and not self.stop.is_set():
-                    for event,_ in select.select(timeout=.1):
-                        fd=event.fd;stream=self.readers[fd];rec=self.records[stream]
-                        try:data=os.read(fd,65536)
-                        except BlockingIOError:continue
-                        except OSError:
-                            data=None
-                        if not data:
-                            rec["complete"]=(data==b"")
-                            select.unregister(fd);os.close(fd);del self.readers[fd]
-                            continue
-                        remaining=PREFIX-len(rec["prefix"])
-                        if remaining:
-                            rec["prefix"].extend(data[:remaining])
-                        rec["total"]=min(MAX_TOTAL,rec["total"]+len(data))
-        except (OSError,ValueError,KeyError):
-            # Never propagate thread exception text or untrusted bytes.
-            self.failed=True
-        finally:
-            self.ready.set()
-            for fd in list(self.readers):
-                try:os.close(fd)
-                except OSError:pass
-                del self.readers[fd]
-
-    def launched(self):
-        self._close_writers()
-
-    def abandon(self):
-        self.failed=True
-        self._close_writers()
-        self.stop.set()
-        if self.thread is not None and self.thread.ident is not None:
-            self.thread.join(1)
-        else:
-            for fd in list(self.readers):
-                try:os.close(fd)
-                except OSError:pass
-                del self.readers[fd]
-
-    def finish(self,launched):
-        self._close_writers()
-        if self.thread is None or self.thread.ident is None:
-            self.abandon()
-            return "unavailable" if launched else "not-started"
-        self.thread.join(1)
-        if self.thread.is_alive():
-            self.stop.set();self.thread.join(1)
-        if not launched:
-            return "not-started"
-        if self.thread.is_alive() or self.failed:
-            return "unavailable"
-        try:return self.vault.publish(self.records,self.fail_publish)
-        except (OSError,RuntimeError,ValueError,TypeError,KeyError,InvalidTag):return "unavailable"
+    def _publish(self):
+        return self.vault.publish(self.records,self.fail_publish)

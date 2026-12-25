@@ -584,3 +584,65 @@ malicious same-UID changes, atomic revocation and real OS key ACLs remain
 outside these fixtures. No live install, daemon, key, API, policy or default
 path changes; #41 stays open until all actual routes, output custody,
 maintenance and live acceptance are complete.
+
+## Genuine protected native transport checkpoint (candidate, activation OFF)
+
+The packaged `resource_delivery.py` owns the common native transport,
+exact endpoint and queue identity, opaque native wire, protected
+registration/release/attempt/claim, mixed native row projection and
+scoped approval proof. The disposable `resource_payload_fixture.py`
+adapter supplies only the explicitly selected private endpoint's mock
+custody, harmless inputs/SDK and controlled resource/fault probes. The
+actual existing CLI worker/dispatcher/status/telemetry/admission and
+supervision paths use the common transport in that isolated lane.
+An installed `--protected` or worker invocation remains HOLD until
+actual owner-authorized custody/endpoint, installation and live
+maintenance are accepted. Default raw CLI and credential rejection
+remain unchanged. No configuration or activation was performed live.
+
+The transport seals actual input bytes before native add; native rows
+contain only a neutral worker stub, token and non-sensitive admission
+metadata. Release is durable before enqueue. First invocation publishes
+a denial fence before native observation; real launch rechecks native
+task/birth/enqueue/start, configuration, approval, existing admission,
+lease and health fences before consuming the bound payload once.
+Unknown direct enqueue acknowledgments retain an immutable missing-ack
+hold; no new direct job is registered through that uncertainty. Keyed
+registration uses the existing journal and dispatcher. Existing legacy
+raw request IDs are checked with their original contract before deriving
+a protected alias; exact existing requests return the old ID, and changed
+inputs hold. Existing native raw rows are never converted or replayed.
+Historical source v3 test codecs remain distinct; new parallel-only
+encrypted options extend the previously unshipped managed v4 fixture
+format, preserving the existing direct/keyed encoding when absent.
+
+Covered candidate route boundaries: ordinary direct and keyed managed
+work, readonly direct profile (combined keyed/profile remains unsupported),
+deploy and typed Cloud Run reference-only worker with the approved SDK
+adapter, and explicit opportunistic child alongside the existing healthy,
+compatible raw managed heavy-run primary. The old legacy heavy-run and
+review-run are existing worker paths, not new producer routes (the
+ordinary heavy/review producer already selects v2). A parallel child's
+reason and memory/primary parameters reside in encrypted route options;
+its independent token, exact primary native timestamps and supervisor/
+child birth, lease identity and final compatibility proof are bound by
+scoped HMAC. No broader primary route, overlapping repository, missing
+primary, insufficient resources or unproven ownership is accepted.
+Protected extra-slot supervision retains distinct real child and native
+outcome records, without interpreting the primary's exit as the child's.
+Unknown/abrupt extra-slot lease evidence holds; no arbitrary orphan
+termination is authorized by this implementation.
+
+`resource_diagnostics.py` is the common bounded encrypted writer and pipe
+drainer. Ordinary native logs receive only fixed diagnostics status, not
+raw output; automatic production viewing or retention/permission policy
+is not implemented. The non-packaged fixture-only reader/fault adapter
+preserves historical coverage. Observation routes expose safe fields and
+scoped HMAC digests only; inability to authenticate protected records
+holds or reports unavailable, rather than interpreting their rows as raw
+jobs. Actual reference-only test input remains an owner-private file and
+is explicitly excluded from synthetic leakage scanning; native state,
+logs, telemetry, manager history, encrypted payload/diagnostics and
+captured CLI output are checked. Synthetic captures do not prove arbitrary
+same-UID hostile access, complete namespace rollback, actual Keychain ACL
+or live service/application acceptance. The candidate is not a release.

@@ -98,6 +98,8 @@ def own(s,kind,token):
     return matches[0]
 def snapshot():
     if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.sample()
+    return native_sample()
+def native_sample():
     try:
         pressure=HOST.pressure()
         return HOST.disk_free_bytes()/2**30,pressure,HOST.load_averages()[:2]

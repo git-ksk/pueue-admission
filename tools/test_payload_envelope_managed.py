@@ -166,7 +166,9 @@ class ManagedTests(unittest.TestCase):
                 ("readonly",dict(kind="review",group="cloud-review",review_profile="astra-readonly")),
                 ("deploy",dict(kind="deploy",group="heavy")),
                 ("cloud-run",dict(kind="deploy",group="heavy",cloud_ref_digest="e"*64)),
-                ("parallel",dict(primary_binding="d"*64,child_binding="e"*64))):
+                ("parallel",dict(kind="parallel",group="opportunistic",disk=0,
+                                 primary_binding="d"*64,child_binding="e"*64,
+                                 payload=replace(self.payload,route_options=(b"synthetic reason",b"128"))))):
             ctx=self.context(route=route,**extra)
             self.assertEqual(decode_managed_context(ctx.record()),ctx)
             for field,value in (("schema",True),("floor_gib",15),("key_version",True),("disk_mib",512.0),
