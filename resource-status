@@ -170,7 +170,7 @@ def payload_observation(s,task):
    for name in fences.intersection(names):
     try:found=outcome._read(rt.S/name,outcome.LEASE_LIMIT)
     except (OSError,ValueError,TypeError,RecursionError):found=None
-    relations.append(outcome.extra_fence_relation(found,task,created))
+    relations.append(outcome.extra_fence_relation(found,task,created,tasks))
    result['cleanup_fence']=('FENCE_OBSERVED' if 'same' in relations else
                             'UNKNOWN' if 'unknown' in relations else 'NO_FENCE_OBSERVED')
   else:
@@ -178,9 +178,9 @@ def payload_observation(s,task):
   receipt=outcome.read_waiting_for_outcome(rt.S,token)
   native=outcome.native_attempt(status)
   if native is None:return result
-  code=outcome.observe_payload_exit(rt.S,receipt,task=task,created=created,token=token,kind=kind,native=native)
+  code=outcome.observe_payload_exit(rt.S,receipt,task=task,created=created,token=token,kind=kind,native=native,native_tasks=tasks)
   result.update(payload_state='EXIT_OBSERVED',payload_exit_code=code)
- except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,rt.Deferred):
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,rt.Deferred):
   pass
  return result
 
@@ -190,7 +190,7 @@ def main():
   import resource_waiting as outcome
   if not outcome.TASK.fullmatch(a.task):ap.error('expected a native numeric task ID')
  try:rt.activate_protected_fixture_observer();snapshot=rt.state();data=observe(snapshot,now)
- except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError,rt.Deferred):
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,subprocess.SubprocessError,rt.Deferred):
   snapshot=None;data=observe(None,now)
  if a.task is not None:data['payload_observation']=payload_observation(snapshot,a.task)
  recovery=data['recovery'];exit_code=int('unavailable' in (recovery['queue_observation'],recovery['state_observation']))

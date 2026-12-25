@@ -1247,6 +1247,11 @@ class ProtectedFixtureEndpoint(ConfiguredEndpoint):
         if f._private(root/"fixture-protected-v4",64)!=b"protected-v4\n":raise reject()
         super().__init__(rt,ad,root,(f.python,"-B",str(f.source/"resource-submit")),("--fixture-protected",))
 
+    def verify(self):
+        self.fixture._check_root()
+        if self.private(self.root/"fixture-protected-v4",64)!=b"protected-v4\n":raise reject()
+        return super().verify()
+
     def legacy_cwd(self,cwd):
         path=Path(cwd)
         if path not in (self.root,self.root/"legacy-work"):
@@ -1405,5 +1410,5 @@ def protected_fixture_observer(rt,ad):
     root=rt.H.parent
     if root.parent!=Path("/tmp").resolve() or not root.name.startswith("pqenv-"):
         return None
-    if not os.path.lexists(root/"fixture-protected-v4"):return None
+    if not rt.protected_fixture_needs_observer():return None
     return ProtectedSourceTransport(rt,ad)

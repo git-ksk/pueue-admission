@@ -269,7 +269,7 @@ def read_waiting_for_outcome(state, token):
     return _read(root / (token + ".json"))
 
 
-def extra_fence_relation(live,task,created):
+def extra_fence_relation(live,task,created,native_tasks=None):
     """Only a complete, distinct native lease identity is unrelated.
 
     Unreadable, missing or malformed records are not clearance. The
@@ -280,17 +280,25 @@ def extra_fence_relation(live,task,created):
             or type(live.get("supervisor")) is not int or live["supervisor"]<=1
             or type(live.get("supervisor_birth")) is not str or not live["supervisor_birth"].strip()
             or type(live.get("health_protocol")) is not int or live["health_protocol"]!=1
-            or type(live.get("time")) not in (int,float) or not math.isfinite(live["time"]) or live["time"]<=0
+            or type(live.get("time")) not in (int,float) or not 0<live["time"]<=10**12 or not math.isfinite(live["time"])
             or ("launch_id" in live and (type(live["launch_id"]) is not str or not TOKEN.fullmatch(live["launch_id"])))):
         return "unknown"
     if live["phase"]!="starting" or "pgid" in live:
         if (type(live.get("pgid")) is not int or live["pgid"]<=1 or live["pgid"]==live["supervisor"]
                 or type(live.get("leader_birth")) is not str or not live["leader_birth"].strip()):
             return "unknown"
-    return "same" if (live["task"],live["created_at"])==(task,created) else "other"
+    if (live["task"],live["created_at"])==(task,created):return "same"
+    row=native_tasks.get(live["task"]) if type(native_tasks) is dict else None
+    if (type(row) is not dict or type(row.get("id")) is not int or str(row["id"])!=live["task"]
+            or type(row.get("created_at")) is not str or row["created_at"]!=live["created_at"]
+            or row.get("group")!="opportunistic" or type(row.get("status")) is not dict
+            or len(row["status"])!=1 or not set(row["status"])<={"Running","Paused","Done"}
+            or rt.route(row)!="opportunistic"):
+        return "unknown"
+    return "other"
 
 
-def observe_payload_exit(state, receipt, *, task, created, token, kind, native):
+def observe_payload_exit(state, receipt, *, task, created, token, kind, native, native_tasks=None):
     """Return only an exit code bound to the native task, never raw receipts."""
     if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
         raise ValueError("invalid outcome identity")
@@ -317,7 +325,7 @@ def observe_payload_exit(state, receipt, *, task, created, token, kind, native):
         # The extra slot can contain another independently bound task;
         # never attribute that new lease to a historical protected child.
         if kind=="parallel":
-            relation=extra_fence_relation(live,task,created)
+            relation=extra_fence_relation(live,task,created,native_tasks)
             if relation=="unknown":raise ValueError("extra lease identity unavailable")
             if relation=="other":live=None
         if live is not None and (not isinstance(live, dict) or live.get("task") != task

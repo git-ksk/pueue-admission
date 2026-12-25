@@ -503,9 +503,9 @@ def diagnostic_fault(q,case):
 
 def interrupted(q,case):
     setup(q)
-    if case=="invoke":
+    if case in ("invoke","lookup"):
         q.cli("pause","--group","unit","--wait")
-        flag=q.root/"fixture-stop-after-invocation-create";private_file(flag,b"stop\n")
+        flag=q.root/("fixture-stop-after-invocation-create" if case=="invoke" else "fixture-unavailable-native-attempt");private_file(flag,b"stop\n")
         ident=generic(q);q.status(ident,"Queued");q.cli("start","--group","unit")
     else:
         flag=q.root/"fixture-stop-after-claim";private_file(flag,b"stop\n")
@@ -514,9 +514,10 @@ def interrupted(q,case):
     history=q.root/"envelopes";state=q.root/"home/.local/state"
     require(not (q.root/"executions.txt").exists() and not (state/"resource-outcomes"/(token+"-exit.json")).exists(),
             "interrupted protected attempt executed")
-    if case=="invoke":
+    if case in ("invoke","lookup"):
         files=[history/(token+".invoked")]
-        require(files[0].read_bytes()==b"" and not (history/(token+".attempt-observed")).exists()
+        observed=files[0].read_bytes()
+        require((observed==b"" if case=="invoke" else json.loads(observed)["token"]==token) and not (history/(token+".attempt-observed")).exists()
                 and not (history/(token+".claimed")).exists(),"partial invocation not held")
     else:
         files=[history/(token+".claimed"),state/("resource-v2-"+token+"-lease.json"),
@@ -540,6 +541,81 @@ def nonref_deploy(q):
     replay(q,ident,token,result);scan(q)
 
 
+
+def historical_token_reuse(q):
+    setup(q);worker=legacy_wrappers(q)
+    cwd=q.root/"legacy-work";cwd.mkdir(mode=0o700)
+    ident=generic(q,request=REQUEST);row=q.status(ident,"Stashed");token=native_token(row)
+    q.cli("remove",ident);require(not q.tasks(),"owned protected native row was not removed")
+    # Exact historical protected token remains independently reserved.
+    raw=q.add(str(worker),"heavy-run","--token",token,"--min-free-gib","15","--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
+              options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(cwd)))
+    q.status(raw,"Done",{"Failed":75})
+    require(not (cwd/"primary-started").exists() and not (q.root/"executions.txt").exists(),
+            "retired protected token authorized raw child")
+    scan(q)
+
+
+def observation_fault_entry(ident):
+    """Actual observers receive a previously authenticated snapshot after custody loss."""
+    import contextlib,io
+    from unittest.mock import patch
+    import resource_runtime as rt
+    os.umask(0o077)
+    rt.activate_protected_fixture_observer()
+    snapshot=rt.state()
+    telemetry=runpy.run_path(str(REPO/"resource-telemetry"))
+    status=runpy.run_path(str(REPO/"resource-status"))
+    root=rt.S/"resource-telemetry"
+    with telemetry["connect"](root) as db:
+        telemetry["collect"](db,snapshot,{},(100000000000,16000000000,1,0,1,1),time.time(),rt.S)
+        before=db.execute("SELECT * FROM jobs ORDER BY key").fetchall()
+        host_before=db.execute("SELECT * FROM host ORDER BY ts").fetchall()
+    key=rt.H.parent/"vault/mock-key1";saved=key.read_bytes();key.unlink()
+    original=sys.argv
+    try:
+        capture=io.StringIO()
+        with patch.object(rt,"state",return_value=snapshot),contextlib.redirect_stdout(capture):
+            sys.argv=[str(REPO/"resource-status"),"--json"]
+            require(status["main"]()==1,"stale protected status incorrectly succeeded")
+        document=json.loads(capture.getvalue())
+        require(document["recovery"]["queue_observation"]=="unavailable","stale protected status not unavailable")
+        with telemetry["connect"](root) as db:
+            try:telemetry["collect"](db,snapshot,{},(100000000000,16000000000,1,0,1,1),time.time(),rt.S)
+            except rt.Deferred:pass
+            else:raise RuntimeError("stale protected telemetry unexpectedly committed")
+            require(db.execute("SELECT * FROM jobs ORDER BY key").fetchall()==before
+                    and db.execute("SELECT * FROM host ORDER BY ts").fetchall()==host_before,
+                    "failed protected telemetry changed existing jobs/host")
+    finally:
+        sys.argv=original
+        private_file(key,saved)
+    print("protected observation fixed unavailable; existing telemetry unchanged")
+
+
+def marker_and_observer(q):
+    setup(q);worker=legacy_wrappers(q)
+    ident=generic(q,request=REQUEST);row=q.status(ident,"Stashed")
+    fault=subprocess.run([PYTHON,"-B",str(HERE),"--observation-fault",ident],cwd=q.root,env=q.env,
+                        capture_output=True,timeout=25)
+    D["absent_metadata"](fault.stdout+fault.stderr,CANARIES)
+    require(fault.returncode==0,"post-snapshot custody fault not held")
+    marker=q.root/"fixture-protected-v4";saved=marker.read_bytes();marker.unlink()
+    status=subprocess.run([PYTHON,"-B",str(REPO/"resource-status"),"--json"],cwd=q.root,env=q.env,
+                 capture_output=True,timeout=20)
+    D["absent_metadata"](status.stdout+status.stderr,CANARIES)
+    require(status.returncode==1 and json.loads(status.stdout)["recovery"]["queue_observation"]=="unavailable",
+            "lost activation marker fell back to raw status")
+    cwd=q.root/"legacy-work";cwd.mkdir(mode=0o700)
+    raw=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib","15","--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
+              options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(cwd)))
+    q.status(raw,"Done",{"Failed":75})
+    require(not (cwd/"primary-started").exists(),"lost activation marker allowed raw worker")
+    private_file(marker,saved)
+    require(generic(q,request=REQUEST)==ident and q.tasks()[ident]==row,"restored activation changed protected row")
+    scan(q)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
     a=p.parse_args()
@@ -548,10 +624,11 @@ def main():
                ("readonly",readonly),("deploy success",lambda q:deploy(q,"success")),
                ("deploy failure",lambda q:deploy(q,"failure")),("deploy drift",lambda q:deploy(q,"drift")),
                ("parallel success",parallel),("parallel primary ending",lambda q:parallel(q,True)),
-               ("parallel same repository",lambda q:parallel(q,same_repo=True)),
+               ("parallel ancestor overlap",lambda q:parallel(q,same_repo=True)),
                ("raw/native token collision",collisions),("identity continuity loss",identity_loss),("source raw guard",raw_guard),
                ("diagnostic partial",lambda q:diagnostic_fault(q,"partial")),("diagnostic key loss",lambda q:diagnostic_fault(q,"key")),
-               ("partial invocation",lambda q:interrupted(q,"invoke")),("claim crash",lambda q:interrupted(q,"claim")),("nonref deploy",nonref_deploy))
+               ("partial invocation",lambda q:interrupted(q,"invoke")),("claim crash",lambda q:interrupted(q,"claim")),("unavailable native lookup",lambda q:interrupted(q,"lookup")),("nonref deploy",nonref_deploy),
+               ("historical raw token reuse",historical_token_reuse),("marker and observer custody loss",marker_and_observer))
     for name,scenario in scenarios:
         with POC["queue"](POC["executable"](a.pueue),POC["executable"](a.pueued)) as q:scenario(q)
         print("Genuine protected native PASS: "+name,flush=True)
@@ -560,6 +637,7 @@ def main():
 if __name__=="__main__":
     try:
         if sys.argv[1:] in (["--legacy-register"],["--legacy-register-denied"]):legacy_register(sys.argv[1]=="--legacy-register-denied")
+        elif len(sys.argv)==3 and sys.argv[1]=="--observation-fault":observation_fault_entry(sys.argv[2])
         else:main()
     except Exception as err:
         where=":".join(f"{Path(f.filename).name}/{f.lineno}" for f in traceback.extract_tb(err.__traceback__))

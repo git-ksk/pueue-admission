@@ -214,19 +214,14 @@ def main(_opaque=None):
         except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,IndexError,ImportError,subprocess.SubprocessError,rt.Deferred):
             return block('protected delivery held')
     if _opaque is None and not rt.INSTALLED:
-        # Source-only mixed historical raw workers and observers use the
-        # exact private endpoint, never a default host daemon.
-        from pathlib import Path as _FixturePath
-        froot=rt.H.parent
-        if froot.parent==_FixturePath("/tmp").resolve() and froot.name.startswith("pqenv-") and os.path.lexists(froot/"fixture-protected-v4"):
-            try:
-                from resource_payload_fixture import protected_fixture_observer
-                protected_fixture_observer(rt,ad)
+        try:
+            rt.activate_protected_fixture_observer()
+            if getattr(rt.SOURCE_DELIVERY,"endpoint",None) is not None and hasattr(rt.SOURCE_DELIVERY.endpoint,"raw_worker_allowed"):
                 if a.kind not in ("audit","v2-run",*RUN_KINDS.values()):
                     return block('explicit protected submission required in fixture')
                 if a.kind!="audit":rt.SOURCE_DELIVERY.endpoint.raw_worker_allowed(a,cmd)
-            except (RuntimeError,ValueError,OSError,TypeError,KeyError,AttributeError,IndexError,ImportError):
-                return block('protected observation held')
+        except (RuntimeError,ValueError,OSError,TypeError,KeyError,AttributeError,IndexError,ImportError,rt.Deferred):
+            return block('protected observation held')
     worker=a.kind=='v2-run' or a.kind in RUN_KINDS.values()
     if ((worker and (a.config_digest!=rt.config_digest()
                      or not rt.config_options_current(argv[:split])))

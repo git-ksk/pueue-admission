@@ -92,7 +92,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  protected=transport is not None and hasattr(transport,'preflight_token') and getattr(transport,'ctx',None) is not None
  token=transport.new_token() if protected else uuid.uuid4().hex
  if protected:transport.preflight_token(token)
- elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd)
+ elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
  argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2',*rt.config_worker_args(),'--',*cmd]
  # Persist intent before the non-idempotent external action. A crash, lost
  # response or failed registry sync leaves the journal to block dispatch.

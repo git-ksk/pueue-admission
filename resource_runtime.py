@@ -35,11 +35,50 @@ def activate_source_delivery(delivery):
     if INSTALLED or SOURCE_DELIVERY is not None:raise Deferred('source delivery unavailable')
     SOURCE_DELIVERY=delivery
 
+def protected_fixture_needs_observer():
+    if INSTALLED:return False
+    root=H.parent
+    if root.parent!=pathlib.Path("/tmp").resolve() or not root.name.startswith("pqenv-"):return False
+    marker=root/"fixture-protected-v4"
+    def names(path):
+        try:fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        except FileNotFoundError:return set()
+        try:
+            st=os.fstat(fd)
+            if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700 or path.resolve()!=path:
+                raise Deferred('protected fixture activation unavailable')
+            return set(os.listdir(fd))
+        finally:os.close(fd)
+    try:
+        names(root)
+        if H!=root/"home":raise Deferred('protected fixture activation unavailable')
+        if os.path.lexists(marker):
+            if S!=H/".local/state":raise Deferred('protected fixture activation unavailable')
+            return True
+        entries=names(root/"home/.local/state")
+        if "resource-payload-delivery-identity.json" in entries or any(n.startswith("resource-payload-token-") for n in entries):
+            raise Deferred('protected fixture activation unavailable')
+        stored=names(root/"envelopes");output=names(root/"diagnostics")
+        if any(n.endswith(".direct-returned") for n in stored):raise Deferred('protected fixture activation unavailable')
+        # Historical source fixture v3 and earlier v4 research have their
+        # own exact local activation/continuity evidence, no manager proof.
+        old_v4=root/"fixture-managed-v4";historical_v4=False
+        if os.path.lexists(old_v4):
+            fd=os.open(old_v4,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,"rb") as stream:
+                st=os.fstat(stream.fileno())
+                historical_v4=(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and st.st_nlink==1
+                               and stat.S_IMODE(st.st_mode)==0o600 and stream.read(32)==b"managed-v4\n")
+            if not historical_v4:raise Deferred('protected fixture activation unavailable')
+        historical_v3=".key-continuity" in stored and ".identity-v4" not in stored
+        if (".identity-v4" in stored or output) and not (historical_v3 or historical_v4):
+            raise Deferred('protected fixture activation unavailable')
+    except OSError:raise Deferred('protected fixture activation unavailable') from None
+    return False
+
 def activate_protected_fixture_observer():
     if INSTALLED or SOURCE_DELIVERY is not None:return
-    root=H.parent
-    if (root.parent==pathlib.Path("/tmp").resolve() and root.name.startswith("pqenv-")
-            and os.path.lexists(root/"fixture-protected-v4")):
+    if protected_fixture_needs_observer():
         try:
             import resource_admission as ad
             from resource_payload_fixture import protected_fixture_observer

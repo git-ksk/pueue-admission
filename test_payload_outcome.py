@@ -276,6 +276,12 @@ class ParallelFenceObservation(unittest.TestCase):
     def setUp(self):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
         self.state=Path(temp.name);self.token="bd"*16;self.task="19"
+        original_state=rt.S
+        self.bin=self.state/"bin";self.bin.mkdir(mode=0o700)
+        stack=contextlib.ExitStack();self.addCleanup(stack.close)
+        stack.enter_context(patch.multiple(rt,S=self.state,B=self.bin,SOURCE_DELIVERY=object()))
+        self.assertEqual(rt.S.resolve(),self.state.resolve())
+        self.assertNotEqual(rt.S.resolve(),original_state.resolve())
         self.created=CREATED
         self.row={"id":int(self.task),"created_at":self.created,"group":"opportunistic",
                   "_protected_delivery":self.token,"_protected_route":"parallel",
@@ -290,12 +296,14 @@ class ParallelFenceObservation(unittest.TestCase):
         self.row["status"]={"Done":{"enqueued_at":CREATED,"start":CREATED,"end":CREATED,"result":"Success"}}
         self.lease=self.state/"resource-extra-lease.json"
         self.emergency=self.state/"resource-extra-emergency.json"
-        stack=contextlib.ExitStack();self.addCleanup(stack.close)
-        stack.enter_context(patch.multiple(rt,S=self.state,SOURCE_DELIVERY=object()))
-
-    def status(self):
+    def status(self,other_native=False):
+        tasks={self.task:self.row}
+        if other_native:
+            tasks["20"]={"id":20,"created_at":CREATED,"group":"opportunistic",
+                         "status":{"Running":{"enqueued_at":CREATED,"start":CREATED}},
+                         "command":shlex.join([str(self.bin/"resource-parallel"),"--token","ef"*16,"--","/usr/bin/true"])}
         return runpy.run_path(str(Path(__file__).with_name("resource-status")))["payload_observation"](
-            {"tasks":{self.task:self.row}},self.task)
+            {"tasks":tasks},self.task)
 
     def other(self):
         return {"task":"20","created_at":CREATED,"phase":"running","supervisor":101,
@@ -304,14 +312,17 @@ class ParallelFenceObservation(unittest.TestCase):
 
     def test_distinct_valid_extra_lease_not_attributed_to_old_child(self):
         rt.write_lease(self.lease,self.other())
-        status=self.status()
+        status=self.status(other_native=True)
         self.assertEqual((status["payload_state"],status["payload_exit_code"],status["cleanup_fence"]),
                          ("EXIT_OBSERVED",0,"NO_FENCE_OBSERVED"))
+        unknown=self.status()
+        self.assertEqual((unknown["payload_state"],unknown["cleanup_fence"]),("UNKNOWN","UNKNOWN"))
 
     def test_unknown_extra_identity_does_not_infer_clean_or_exit(self):
         for malformed in ({},{"task":"garbage","created_at":"garbage"},
                           {"task":"20","created_at":CREATED},
-                          {**self.other(),"supervisor_birth":""},{**self.other(),"health_protocol":True}):
+                          {**self.other(),"supervisor_birth":""},{**self.other(),"health_protocol":True},
+                          {**self.other(),"time":10**400}):
             rt.write_lease(self.lease,malformed)
             status=self.status()
             self.assertEqual((status["payload_state"],status["cleanup_fence"]),("UNKNOWN","UNKNOWN"))

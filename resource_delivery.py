@@ -146,13 +146,32 @@ class NativeDelivery:
         if not _TOKEN.fullmatch(token):raise reject()
         return token
 
+    def durable_tokens(self):
+        # Filename evidence is denial-only even before a key is available.
+        # An authenticated witness is checked separately under lane().
+        # A historical protected reservation never becomes a raw token.
+        result=set()
+        with PrivateRecords(self.rt.S)._directory() as fd:
+            for name in os.listdir(fd):
+                if name.startswith("resource-payload-token-"):
+                    match=_MANAGER_TOKEN.fullmatch(name)
+                    if not match:raise reject()
+                    result.add(match[1])
+        with PrivateRecords(self.history)._directory() as fd:
+            for name in os.listdir(fd):
+                match=re.fullmatch(r"([0-9a-f]{32})\.(?:reserved|bound|sealed|release|invoked|attempt-observed|entered|claimed|direct-returned)",name)
+                if match:result.add(match[1])
+        return result
+
     def token_inventory(self,raw):
         result={}
+        durable=self.durable_tokens()
         for ident,row in raw["tasks"].items():
             if type(row.get("id")) is not int or str(row["id"])!=ident:raise reject()
             protected=self.candidate(row)
             token=self.binding(ident,row)[0].token if protected else self.raw_token(row)
             if token is None:continue
+            if not protected and token in durable:raise reject()
             result.setdefault(token,[]).append((ident,row.get("created_at"),protected))
         for items in result.values():
             if any(item[2] for item in items) and len(items)!=1:raise reject()
@@ -189,10 +208,11 @@ class NativeDelivery:
     def new_token(self):
         return secrets.token_hex(16)
 
-    def preflight_token(self,token,*,own_registration=False):
+    def preflight_token(self,token,*,own_registration=False,after_raw_journal=False):
         import resource_park as park
         if type(token) is not str or not _TOKEN.fullmatch(token):raise reject()
-        if token in self.token_inventory(self.raw()) or any(rec.get("token")==token for rec in park.read().values()):
+        if (token in self.durable_tokens() or token in self.token_inventory(self.raw())
+                or any(rec.get("token")==token for rec in park.read().values())):
             raise reject()
         if os.path.lexists(self.rt.S/("resource-payload-token-"+token+".json")):raise reject()
         for root,names in (
@@ -205,6 +225,11 @@ class NativeDelivery:
             "resource-v2-"+token+"-lease.json","resource-v2-"+token+"-emergency.json",
             "resource-v2-"+token+"-recovery-emergency.json")):raise reject()
         if os.path.lexists(park.REGISTRATION):
+            if after_raw_journal:
+                from resource_payload import _strict_json
+                raw=_strict_json(self.endpoint.private(park.REGISTRATION,4096))
+                if type(raw) is not dict or raw.get("phase")!="registering" or raw.get("token")!=token:raise reject()
+                return
             if not own_registration or self.ctx is None or self.ctx.route!="park":raise reject()
             from resource_payload import _strict_json
             record=_strict_json(self.endpoint.private(park.REGISTRATION,4096))
@@ -213,7 +238,8 @@ class NativeDelivery:
             if type(record) is not dict or any(type(record.get(k)) is not type(v) or record[k]!=v for k,v in expected.items()):
                 raise reject()
 
-    def legacy_preflight(self,kind,label,cmd,cwd):
+    def legacy_preflight(self,kind,label,cmd,cwd,token):
+        self.preflight_token(token)
         self.endpoint.legacy_preflight(kind,label,cmd,cwd)
 
     def policy_digest(self):
@@ -421,14 +447,29 @@ class NativeDelivery:
     def parallel_sample(self):
         return self.endpoint.parallel_sample()
 
+    def authenticated_projection(self,row):
+        token=row.get("_protected_delivery")
+        if type(token) is not str or not _TOKEN.fullmatch(token):raise reject()
+        lane=self.lane();saved=lane._read_record(token+".bound")
+        native=ManagedBinding(**saved["native"])
+        bound=lane.bound_attempt(native);payload=lane.inspect(bound)
+        if (native.token!=token or type(row.get("id")) is not int or str(row["id"])!=native.task_id
+                or row.get("created_at")!=native.created_at or row.get("group")!=bound.context.native_group
+                or row.get("path")!=os.fsdecode(payload.cwd)
+                or self.rt.words(row)!=self.virtual(token,bound.context,payload)):
+            raise reject()
+        return lane,payload
+
     def telemetry_digests(self,row,argv):
-        if not row.get("_protected_delivery"):raise reject()
-        return self.lane().telemetry_digests(row,argv)
+        lane,payload=self.authenticated_projection(row)
+        if argv!=list(map(os.fsdecode,payload.argv)):raise reject()
+        return lane.telemetry_digests(row,argv)
 
     def fingerprint(self,row):
         if not row.get("_protected_delivery"):
             return self.ad.command_digest(row)
-        return self.lane().fingerprint(row)
+        lane,_=self.authenticated_projection(row)
+        return lane.fingerprint(row)
 
     def request_hash(self,kind,label,disk,floor,cmd,cwd):
         if self.ctx is None or self.ctx.route!="park":
@@ -482,6 +523,7 @@ class NativeDelivery:
     def add_parked(self,token,kind,label,disk,floor,cmd,cwd,argv):
         if self.ctx is None or self.ctx.route!="park":
             # Legacy raw registration stays in the verified native endpoint.
+            self.preflight_token(token,after_raw_journal=True)
             return self.endpoint.legacy_add(kind,label,argv,cwd)
         self.request_hash(kind,label,disk,floor,cmd,cwd)
         expected=self.virtual(token,self.ctx,self.payload)

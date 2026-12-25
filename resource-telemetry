@@ -37,7 +37,10 @@ def managed(t):
             repo_hash,command_hash=rt.SOURCE_DELIVERY.telemetry_digests(t,w[i+1:])
             return k,token,repo_hash,command_hash
         return k,token,digest(str(t.get('path',''))),digest(json.dumps(w[i+1:],ensure_ascii=False))
-    except (ValueError,KeyError,TypeError):return None
+    except (ValueError,KeyError,TypeError,RuntimeError):
+        if t.get('_source_opaque') or t.get('_protected_delivery'):
+            raise rt.Deferred('protected telemetry unavailable') from None
+        return None
 def job_key(i,t):return digest(str(i)+'|'+str(t.get('created_at','')))
 def state_fields(t):
     status=t['status']
@@ -164,5 +167,5 @@ def main():
     else:print(json.dumps(report(a.root),indent=2))
 if __name__=='__main__':
     try:main()
-    except (rt.Deferred,OSError,ValueError,subprocess.SubprocessError):
+    except (rt.Deferred,OSError,ValueError,RuntimeError,subprocess.SubprocessError):
         raise SystemExit(rt.refuse('telemetry unavailable')) from None
