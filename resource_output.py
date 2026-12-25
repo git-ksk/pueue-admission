@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import fcntl
 import hashlib
+import hmac
 import math
 import os
 from pathlib import Path
@@ -85,11 +86,11 @@ class UnavailableControl:
 
 class OutputControl:
     """Owner-private explicit output namespace, independent of payload history."""
-    def __init__(self,root,diagnostics,lane_reader,policy,clock=time.time):
+    def __init__(self,root,diagnostics,lane_reader,policy,clock=time.time,guard=lambda:None):
         self.root=ensure_dir(root)
         self.diagnostics=ensure_dir(diagnostics)
         self.lane_reader=lane_reader
-        self.policy=policy.validate();self.clock=clock
+        self.policy=policy.validate();self.clock=clock;self.guard=guard
 
     @contextlib.contextmanager
     def locked(self):
@@ -157,6 +158,7 @@ class OutputControl:
 
     def publish_capture(self,writer,records):
         with self.locked() as ctl:
+            self.guard()
             lane=self.lane_reader()
             key=writer._key();lane.verify_entered(writer.bound,writer.attempt)
             issued=self.now(lane,ctl,initialize=True)
@@ -181,6 +183,7 @@ class OutputControl:
                     if exists(fd,writer.bound.token+".diagnostic-"+channel):raise reject()
                 # One complete authenticated index appears last; partial capture never readable.
                 for channel in CHANNELS:
+                    self.guard()
                     PrivateRecords(self.diagnostics)._publish_record(fd,writer.bound.token+".diagnostic-"+channel,raw[channel])
             return "incomplete" if "incomplete" in status.values() else "truncated" if "truncated" in status.values() else "complete"
 
@@ -219,10 +222,145 @@ class OutputControl:
 
 
 class OutputService:
-    def __init__(self,delivery,policy,root,exports,clock=time.time):
-        self.delivery=delivery
+    def __init__(self,delivery,policy,root,exports,clock=time.time,guard=lambda:None):
+        self.delivery=delivery;self.guard=guard
         self.exports=ensure_dir(exports)
-        self.control=OutputControl(root,delivery.diagnostic_root,delivery.lane,policy,clock)
+        self.control=OutputControl(root,delivery.diagnostic_root,delivery.lane,policy,clock,guard)
+
+    @staticmethod
+    def export_proof(lane,request,data):
+        return hmac.new(lane._approval_key,b"output-export-v5\0"+_json(request)+b"\0"+data,hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def export_identity(st):
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o600 or st.st_nlink not in (1,2):
+            raise reject()
+        return {"dev":st.st_dev,"ino":st.st_ino,"uid":st.st_uid,"mode":stat.S_IMODE(st.st_mode)}
+
+    def checked_intent(self,lane,cfd,grant):
+        ctl=self.control
+        intent=ctl.signed(lane,cfd,grant+".export-intent")
+        if (type(intent) is not dict or set(intent)!={"schema","grant","request","temp","length","proof"}
+                or type(intent["schema"]) is not int or intent["schema"]!=5 or intent["grant"]!=grant
+                or intent["temp"]!=".export-"+grant+".pending" or type(intent["length"]) is not int
+                or not 0<=intent["length"]<=PREFIX or type(intent["proof"]) is not str or not HASH.fullmatch(intent["proof"])):
+            raise reject()
+        return intent
+
+    def pending_exports(self,lane,cfd,efd):
+        names=os.listdir(cfd);ctl=self.control
+        records={}
+        for name in names:
+            if not name.endswith((".export-intent",".export-file",".exported",".export-reconciled")):continue
+            match=re.fullmatch(r"([0-9a-f]{32})\.(export-intent|export-file|exported|export-reconciled)",name)
+            if not match:raise reject()
+            records.setdefault(match[1],set()).add(match[2])
+        for grant,fields in records.items():
+            if "export-intent" not in fields or len(fields&{"exported","export-reconciled"})!=1:raise reject()
+            intent=self.checked_intent(lane,cfd,grant)
+            if "exported" in fields:
+                if "export-file" not in fields or _json(ctl.signed(lane,cfd,grant+".exported"))!=_json(intent):raise reject()
+            else:
+                value=ctl.signed(lane,cfd,grant+".export-reconciled")
+                if _json(value) not in (_json({"intent":intent,"state":"ABORTED"}),_json({"intent":intent,"state":"PRESERVED"})):raise reject()
+        if any(name.startswith(".export-") for name in os.listdir(efd)):raise reject()
+
+    def publish_export(self,lane,cfd,efd,grant,request,data,permit,index):
+        ctl=self.control
+        name=request["name"]
+        temp=".export-"+grant+".pending"
+        if exists(efd,name) or exists(efd,temp):raise reject()
+        intent={"schema":5,"grant":grant,"request":request,"temp":temp,"length":len(data),
+                "proof":self.export_proof(lane,request,data)}
+        def final_authority():
+            self.guard()
+            current=self.request(request["task"],(request["enqueue"],request["start"]),"read",request["channel"],name)
+            now=ctl.now(lane,cfd)
+            if _json(current)!=_json(request) or not permit["issued"]<=now<min(permit["expires"],index["expires"]):raise reject()
+        final_authority()
+        ctl.publish(lane,cfd,grant+".export-intent",intent)
+        # Publish exact empty-file identity BEFORE any plaintext. A process
+        # killed during write/link may leave only this authorized temp and
+        # possibly its final basename. No later export/prune adopts it.
+        handle=PrivateRecords._open_new(efd,temp)
+        try:
+            identity=self.export_identity(os.fstat(handle))
+            if os.fstat(handle).st_size!=0 or os.fstat(handle).st_nlink!=1:raise reject()
+            os.fsync(handle);os.fsync(efd)
+            ctl.publish(lane,cfd,grant+".export-file",identity)
+            final_authority()
+            with os.fdopen(os.dup(handle),"wb") as stream:
+                stream.write(data);stream.flush();os.fsync(stream.fileno())
+            st=os.fstat(handle)
+            if (self.export_identity(st)!=identity or st.st_nlink!=1 or st.st_size!=len(data)
+                    or self.export_identity(os.stat(temp,dir_fd=efd,follow_symlinks=False))!=identity):raise reject()
+            final_authority()
+            os.link(temp,name,src_dir_fd=efd,dst_dir_fd=efd,follow_symlinks=False)
+            if (self.export_identity(os.stat(name,dir_fd=efd,follow_symlinks=False))!=identity
+                    or os.fstat(handle).st_nlink!=2):raise reject()
+            os.fsync(efd)
+            self.guard()
+            os.unlink(temp,dir_fd=efd);os.fsync(efd)
+            if os.fstat(handle).st_nlink!=1:raise reject()
+            ctl.publish(lane,cfd,grant+".exported",intent)
+        finally:os.close(handle)
+        # A success marker is written only after fsync of the final basename
+        # and temp removal. Any failure leaves the immutable used/intent.
+        return "EXPORTED"
+
+    def reconcile(self,task,attempt,channel,name,grant):
+        # Explicit terminal identity + exact already-consumed grant;
+        # no new plaintext creation or final-name deletion. A grant may have
+        # expired since crash: reconciliation removes only its witnessed temp.
+        if type(grant) is not str or not TOKEN.fullmatch(grant):raise reject()
+        ctl=self.control
+        with ctl.locked() as cfd:
+            self.guard();lane=self.delivery.lane();ctl.now(lane,cfd)
+            requested=self.request(task,attempt,"read",channel,name)
+            used=ctl.signed(lane,cfd,grant+".used")
+            permit=ctl.signed(lane,cfd,grant+".grant")
+            intent=self.checked_intent(lane,cfd,grant)
+            if (type(used) is not dict or set(used)!={"schema","request","epoch"} or type(used["schema"]) is not int or used["schema"]!=5
+                    or type(permit) is not dict or set(permit)!={"request","issued","expires","grant"} or permit["grant"]!=grant
+                    or not strict_epoch(permit["issued"])<=strict_epoch(used["epoch"])<strict_epoch(permit["expires"])
+                    or not 1<=permit["expires"]-permit["issued"]<=MAX_GRANT
+                    or _json(used["request"])!=_json(requested) or _json(permit["request"])!=_json(requested)
+                    or _json(intent["request"])!=_json(requested) or exists(cfd,grant+".exported")
+                    or exists(cfd,grant+".export-reconciled")):raise reject()
+            temp=intent["temp"]
+            with PrivateRecords(self.exports)._directory() as efd:
+                pending=exists(efd,temp);final=exists(efd,name)
+                witnessed=exists(cfd,grant+".export-file")
+                if not witnessed and (pending or final):raise reject()
+                identity=ctl.signed(lane,cfd,grant+".export-file") if witnessed else None
+                if witnessed and (type(identity) is not dict or set(identity)!={"dev","ino","uid","mode"}
+                        or any(type(v) is not int for v in identity.values()) or identity["uid"]!=os.geteuid()
+                        or identity["mode"]!=0o600):raise reject()
+                if pending:
+                    st=os.stat(temp,dir_fd=efd,follow_symlinks=False)
+                    if self.export_identity(st)!=identity or st.st_size>intent["length"] or st.st_nlink!=(2 if final else 1):raise reject()
+                if final:
+                    handle=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=efd)
+                    with os.fdopen(handle,"rb") as src:
+                        st=os.fstat(src.fileno());data=src.read(PREFIX+1)
+                        if (self.export_identity(st)!=identity or st.st_nlink!=(2 if pending else 1)
+                                or len(data)!=intent["length"] or st.st_size!=len(data)
+                                or file_id(os.fstat(src.fileno()))!=file_id(st)
+                                or file_id(os.stat(name,dir_fd=efd,follow_symlinks=False))!=file_id(st)
+                                or self.export_proof(lane,requested,data)!=intent["proof"]):raise reject()
+                elif not pending and witnessed:
+                    # Both names missing despite a witnessed creation is
+                    # operator uncertainty, not permission to reconstruct.
+                    raise reject()
+                self.guard()
+                if _json(self.request(task,attempt,"read",channel,name))!=_json(requested):raise reject()
+                if pending:
+                    if self.export_identity(os.stat(temp,dir_fd=efd,follow_symlinks=False))!=identity:raise reject()
+                    os.unlink(temp,dir_fd=efd)
+                os.fsync(efd)
+                state="PRESERVED" if final else "ABORTED"
+                ctl.publish(lane,cfd,grant+".export-reconciled",{"intent":intent,"state":state})
+                return state
 
     def terminal(self,task,attempt):
         import resource_waiting as waiting
@@ -273,7 +411,9 @@ class OutputService:
         if type(grant) is not str or not TOKEN.fullmatch(grant):raise reject()
         ctl=self.control
         with ctl.locked() as cfd:
-            lane=self.delivery.lane()
+            self.guard();lane=self.delivery.lane()
+            with PrivateRecords(self.exports)._directory() as efd:
+                self.pending_exports(lane,cfd,efd)
             now=ctl.now(lane,cfd)
             requested=self.request(task,attempt,action,channel,name)
             permit=ctl.signed(lane,cfd,grant+".grant")
@@ -293,16 +433,22 @@ class OutputService:
                 if _json(fresh)!=_json(requested):raise reject()
                 now=ctl.now(lane,cfd)
                 if not permit["issued"]<=now<permit["expires"] or (action=="read" and now>=index["expires"]) or (action=="prune" and now<index["expires"]):raise reject()
-                ctl.publish(lane,cfd,grant+".used",{"schema":5,"request":requested,"epoch":now})
+                self.guard()
                 if action=="read":
                     with PrivateRecords(self.exports)._directory() as efd:
-                        PrivateRecords(self.exports)._publish_record(efd,name,content[channel])
-                    return "EXPORTED"
+                        if exists(efd,name):raise reject()
+                        ctl.publish(lane,cfd,grant+".used",{"schema":5,"request":requested,"epoch":now})
+                        return self.publish_export(lane,cfd,efd,grant,requested,content[channel],permit,index)
+                ctl.publish(lane,cfd,grant+".used",{"schema":5,"request":requested,"epoch":now})
                 token=writer.bound.token
                 proof={"schema":5,"request":requested,"epoch":now,
                        "hashes":{ch:hashlib.sha256(raw[ch]).hexdigest() for ch in CHANNELS}}
                 ctl.publish(lane,cfd,token+".prune-intent",proof)
                 for ch in CHANNELS:
+                    self.guard()
+                    if _json(self.request(task,attempt,action,channel,name))!=_json(requested):raise reject()
+                    current_time=ctl.now(lane,cfd)
+                    if not permit["issued"]<=current_time<permit["expires"] or current_time<index["expires"]:raise reject()
                     filename=token+".diagnostic-"+ch
                     current,ident=read_at(dfd,filename)
                     if ident!=ids[ch] or current!=raw[ch]:raise reject()

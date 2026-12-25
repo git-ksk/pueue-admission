@@ -689,17 +689,34 @@ synthetic fixture; the generic CLI itself cannot grant access.
 Explicit export is to the designated private owner-only directory,
 0600 exclusive atomic publication and never stdout, shell history,
 native logs or telemetry. No overwrite of an existing destination.
-An explicitly authorized binary export intentionally contains plaintext
-and is the only such delivery artifact; cleanup/retention of requested
-exports needs a separate operator decision. The fixture checks the
-exact bytes, removes its own output, then scans all ordinary media.
-The CLI prints only a fixed structured state.
+Before any plaintext write a signed grant-specific intent records the
+exact temporary basename, final name and keyed content proof, followed
+by the empty file's owner/mode/inode witness. An interrupted write or
+link may retain plaintext in that private temporary file and possibly
+the approved final name; neither is an ordinary log or telemetry file.
+An unresolved intent/temporary entry fences subsequent export/prune.
+Explicit same-grant terminal-bound reconciliation removes only its
+exact witnessed temporary inode; a linked final basename is preserved
+only after authenticating its contents and never removed by this
+command. No re-export or silent adoption after a failure, including a
+directory fsync failure; indeterminate identities require operator
+inspection. Completed authorized exports intentionally contain plaintext
+and their operator retention is separate. The fixture checks exact
+binary data, reconciles its own interrupted exports, removes its own
+approved files and then scans all ordinary media. The CLI prints only a
+fixed structured state.
 
 The shared private access lock serializes capture publication, access
 and explicit expiry pruning; the authenticated wall-clock watermark
-holds on rollback or uncertainty. Storage pressure disables new
-diagnostic publication without evicting existing evidence or replacing
-the workload's exit observation. Exact expiry pruning authenticates
+holds on rollback or uncertainty. The policy marker, directory and configured scope are pinned
+within each operation and rechecked before capture/export/prune
+commit boundaries; this is not atomic revocation against a malicious
+same-UID process. Storage pressure disables new diagnostic publication
+without evicting evidence or replacing the workload exit observation.
+The 32 MiB limit is ciphertext-record size only, not physical free-disk
+admission or a bound on historical metadata/exported files. Filesystem
+publication failure can retain partial encrypted records, held rather
+than automatically reclaimed. Exact expiry pruning authenticates
 all three records and the terminal attempt, persists a one-shot
 authorization and prune intent before modification, unlinks only the
 three bound diagnostic records with directory sync, then records a
@@ -710,6 +727,8 @@ are not deleted; old-key retirement remains denied.
 
 This is a cooperative owner-private namespace and source-only mock
 authority, not a security boundary against the same UID, an arbitrary
-host process, host-wide backup rollback, or live Keychain policy.
+host process, forward wall-clock error, clock witness rollback, whole-storage backup
+rollback, or live Keychain policy. A trusted operational clock and
+metadata/export retention are still prerequisites.
 Global retention/capacity/authorization policy, actual installed
 access and maintenance approval remain separate release gates.

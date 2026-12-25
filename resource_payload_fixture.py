@@ -1328,15 +1328,30 @@ class ProtectedFixtureEndpoint(ConfiguredEndpoint):
         return True
 
     def output_settings(self):
+        from resource_output import OutputPolicy,ensure_dir,file_id,read_at,DIAGNOSTIC,MAGIC
         marker=self.root/"fixture-output-v5"
         if not os.path.lexists(marker):
-            if any(os.path.lexists(self.root/name) for name in ("output-control","output-exports")):raise reject()
+            if getattr(self,"_output_policy_pin",None) is not None or any(os.path.lexists(self.root/name) for name in ("output-control","output-exports")):
+                raise reject()
+            # Surviving v5 envelope is independent denial-only activation
+            # history, even if marker and control/export dirs disappeared.
+            from resource_diagnostics import _MAGIC as legacy_magic
+            with PrivateRecords(self.root/"diagnostics")._directory() as fd:
+                for name in os.listdir(fd):
+                    if not DIAGNOSTIC.fullmatch(name):raise reject()
+                    raw,_=read_at(fd,name)
+                    if raw.startswith(MAGIC) or not raw.startswith(legacy_magic):raise reject()
             return None
-        from resource_output import OutputPolicy,ensure_dir
-        mode=self.private(marker,64)
-        if mode not in (b"output-v5\n",b"output-v5-small\n"):raise reject()
+        before=file_id(marker.lstat());mode=self.private(marker,64)
+        if mode not in (b"output-v5\n",b"output-v5-small\n") or before!=file_id(marker.lstat()):raise reject()
         control=ensure_dir(self.root/"output-control")
         exports=ensure_dir(self.root/"output-exports")
+        def directory_id(path):
+            st=path.lstat()
+            return st.st_dev,st.st_ino,st.st_uid,st.st_mode
+        pin=(before,mode,directory_id(control),directory_id(exports))
+        if getattr(self,"_output_policy_pin",pin)!=pin:raise reject()
+        self._output_policy_pin=pin
         def fixture_clock():
             import time
             path=self.root/"fixture-output-clock"
@@ -1385,6 +1400,12 @@ class ProtectedSourceTransport(NativeDelivery):
 
     def diagnostics(self):
         capture=super().diagnostics()
+        if (self.endpoint.root/"fixture-output-revoke-on-publication").exists():
+            original=capture.vault.publish
+            def revoked(records):
+                (self.endpoint.root/"fixture-output-v5").unlink()
+                return original(records)
+            capture.vault.publish=revoked
         if (self.endpoint.root/"fixture-protected-diagnostic-partial").exists():
             from unittest.mock import patch
             original=capture.vault.publish

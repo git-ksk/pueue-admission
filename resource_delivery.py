@@ -752,11 +752,17 @@ class NativeDelivery:
     def deploy_launch(self,argv):
         return self.endpoint.deploy_launch(argv,self.prepared,self.ctx)
 
+    def output_guard(self,settings):
+        def checked():
+            fresh=self.endpoint.output_settings()
+            if fresh is None or fresh[:3]!=settings[:3]:raise reject()
+        return checked
+
     def output_service(self):
         from resource_output import OutputService
         settings=self.endpoint.output_settings()
         if settings is None:raise reject()
-        return OutputService(self,*settings)
+        return OutputService(self,*settings,guard=self.output_guard(settings))
 
     def diagnostics(self):
         from resource_output import OutputControl,UnavailableControl
@@ -765,7 +771,7 @@ class NativeDelivery:
             if settings is None:
                 return ProtectedCapture(self.diagnostic_root,self.lane,self.bound,self.attempt)
             policy,root,_,clock=settings
-            control=OutputControl(root,self.diagnostic_root,self.lane,policy,clock)
+            control=OutputControl(root,self.diagnostic_root,self.lane,policy,clock,self.output_guard(settings))
         except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError):
             # Unknown optional output policy never falls back to unapproved
             # retention and never changes the child launch/exit contract.

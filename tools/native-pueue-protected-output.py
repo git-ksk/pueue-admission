@@ -39,14 +39,27 @@ def fixture_entry(args):
     service=source_service()
     action,task,enqueued,started,stream,name,grant,mode=args
     attempt=(enqueued,started)
-    if mode=="export-fault":
+    if mode in ("export-fault","export-crash-before-link","export-crash-after-link"):
         link=os.link
         def fault(src,dst,*a,**kw):
-            if str(dst)==name:raise OSError("synthetic atomic destination publication failure")
+            if str(dst)==name:
+                if mode=="export-crash-before-link":os._exit(75)
+                if mode=="export-crash-after-link":
+                    link(src,dst,*a,**kw);os._exit(75)
+                raise OSError("synthetic atomic destination publication failure")
             return link(src,dst,*a,**kw)
         with patch.object(os,"link",fault):
             service.execute(task,attempt,action,stream,name,grant)
         raise RuntimeError("injected export failure not held")
+    if mode in ("policy-revoke-export","policy-revoke-prune"):
+        publish=service.control.publish
+        def revoke(lane,fd,basename,value):
+            publish(lane,fd,basename,value)
+            if basename.endswith(".export-file" if mode=="policy-revoke-export" else ".prune-intent"):
+                (service.delivery.endpoint.root/"fixture-output-v5").unlink()
+        with patch.object(service.control,"publish",revoke):
+            service.execute(task,attempt,action,stream,name,grant)
+        raise RuntimeError("withdrawn policy action not held")
     if mode=="prune-fault":
         unlink=os.unlink
         def fault(path,*a,**kw):
@@ -65,7 +78,7 @@ def fixture_entry(args):
             req={**req,"scope":{**req["scope"],"owner":req["scope"]["owner"]+1}}
         ctl.publish(lane,fd,grant+".grant",{"request":req,"issued":now,"expires":now+60,"grant":grant})
 
-def call(q,args,expected=0,fixture=False,env=None,cwd=None):
+def call(q,args,expected=0,fixture=False,env=None,cwd=None,state=None):
     path=HERE if fixture else REPO/"resource-output"
     command=[PYTHON,"-B",str(path),*(["--fixture"] if fixture else []),*args]
     response=subprocess.run(command,cwd=q.root if cwd is None else cwd,env=q.env if env is None else env,
@@ -73,7 +86,7 @@ def call(q,args,expected=0,fixture=False,env=None,cwd=None):
     H["D"]["absent_metadata"](response.stdout+response.stderr,H["CANARIES"])
     require(response.returncode==expected,"protected output CLI result mismatch")
     if not fixture:
-        require(json.loads(response.stdout)=={"state":"HOLD" if expected else ("PRUNED" if args[0]=="prune" else "EXPORTED")}
+        require(json.loads(response.stdout)=={"state":"HOLD" if expected else (state or ("PRUNED" if args[0]=="prune" else "EXPORTED"))}
                 and not response.stderr,"output CLI did not return fixed structured state")
 
 def pair(q,ident):
@@ -105,6 +118,18 @@ def finish(q,ident,kind="unit"):
     token,exit=H["terminal"](q,ident,0,kind)
     return token,exit
 
+def next_output(q):
+    # Generic child writes one exclusive completion marker per run. Only
+    # after its terminal receipt, remove the exact owned fixture marker.
+    marker=q.root/"fixture-diagnostic-output-drained"
+    st=marker.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+            and marker.read_bytes()==b"drained\n","prior synthetic output completion proof unavailable")
+    marker.unlink()
+
+def reconcile(q,ident,value,a,state,name="approved.bin"):
+    use(q,ident,value,a,action="reconcile",name=name,state=state)
+
 def evidence(q,token):
     state=q.root/"home/.local/state"
     paths=(state/"resource-outcomes"/(token+"-launch.json"),state/"resource-outcomes"/(token+"-exit.json"),
@@ -135,10 +160,28 @@ def direct(q):
     use(q,ident,value,a,expected=75)
     require(dst.is_symlink() and target.read_bytes()==b"unchanged\n","export overwrote existing destination")
     dst.unlink();target.unlink()
+    for fault in ("export-fault","export-crash-before-link","export-crash-after-link"):
+        value,a=grant(q,ident)
+        call(q,["read",ident,*a,"stdout","approved.bin",value,fault],75,fixture=True)
+        tmp=q.root/"output-exports"/(".export-"+value+".pending")
+        final=q.root/"output-exports/approved.bin"
+        require(tmp.exists() and stat.S_IMODE(tmp.lstat().st_mode)==0o600
+                and (q.root/"output-control"/(value+".export-file")).exists()
+                and final.exists()==(fault=="export-crash-after-link"),"missing crash-contained export proof")
+        retry,_=grant(q,ident)
+        use(q,ident,retry,a,expected=75)
+        use(q,ident,value,a,action="reconcile",stream="stderr",expected=75)
+        reconcile(q,ident,value,a,"PRESERVED" if final.exists() else "ABORTED")
+        require(not tmp.exists(),"owned pending export was not reconciled")
+        if final.exists():data(q,"approved.bin","stdout")
+        require(not list((q.root/"output-exports").iterdir()),"explicit reconciliation left unexpected output")
+        use(q,ident,value,a,expected=75)
+    policy=q.root/"fixture-output-v5";saved_policy=policy.read_bytes()
     value,a=grant(q,ident)
-    call(q,["read",ident,*a,"stdout","approved.bin",value,"export-fault"],75,fixture=True)
-    require(not list((q.root/"output-exports").iterdir()),"failed export left partial plaintext")
-    use(q,ident,value,a,expected=75)
+    call(q,["read",ident,*a,"stdout","approved.bin",value,"policy-revoke-export"],75,fixture=True)
+    tmp=q.root/"output-exports"/(".export-"+value+".pending")
+    require(tmp.exists() and tmp.stat().st_size==0 and not policy.exists(),"policy withdrawal exposed pending plaintext")
+    private_file(policy,saved_policy);reconcile(q,ident,value,a,"ABORTED")
     # Busy reader/pruner lock stays held; no output on contention.
     value,a=grant(q,ident)
     fd=os.open(q.root/"output-control/access.lock",os.O_RDWR|os.O_NOFOLLOW)
@@ -171,9 +214,21 @@ def direct(q):
     policy=q.root/"fixture-output-v5";mark=policy.read_bytes();policy.unlink()
     value,a=grant(q,ident,expected=75)
     use(q,ident,value,a,expected=75)
+    # Missing control/export dirs cannot silently restore the old writer
+    # while a v5 diagnostic record remains. Move owned dirs only, restore.
+    for n in ("output-control","output-exports"):(q.root/n).rename(q.root/(n+"-held"))
+    next_output(q)
     extra=H["generic"](q,diagnostics=True);extra_token,_=finish(q,extra)
     require(not (q.root/"diagnostics"/(extra_token+".diagnostic-index")).exists(),"lost output opt-in fell back to v4")
+    for n in ("output-control","output-exports"):(q.root/(n+"-held")).rename(q.root/n)
     private_file(policy,mark)
+    next_output(q)
+    revoke=q.root/"fixture-output-revoke-on-publication";private_file(revoke,b"fault\n")
+    late=H["generic"](q,diagnostics=True);late_token,_=finish(q,late)
+    require(not policy.exists() and not (q.root/"diagnostics"/(late_token+".diagnostic-index")).exists(),
+            "revoked capture publication succeeded")
+    revoke.unlink();private_file(policy,mark)
+    next_output(q)
     waiter=q.root/"fixture-diagnostic-wait";private_file(waiter,b"wait\n")
     live=H["generic"](q,diagnostics=True)
     running=q.status(live,"Running")["status"]["Running"]
@@ -181,6 +236,12 @@ def direct(q):
     val,attempt=grant(q,live,attempt=now_attempt,expected=75)
     use(q,live,val,attempt,expected=75)
     waiter.unlink();finish(q,live)
+    # The grant alone expires; the seven-day diagnostic remains available
+    # with a fresh grant. No host clock modification.
+    value,a=grant(q,ident)
+    private_file(q.root/"fixture-output-clock",str(int(time.time())+90).encode())
+    use(q,ident,value,a,expected=75)
+    do_read(q,ident,"fresh-grant.bin","stdout")
     H["scan"](q)
 
 def keyed(q):
@@ -194,6 +255,7 @@ def keyed(q):
     require(H["tick"](q)==ident,"keyed output dispatch mismatch")
     token,_=finish(q,ident)
     do_read(q,ident,"old-generation.bin","stderr")
+    next_output(q)
     new=H["generic"](q,request=H["P"]["ROTATED_REQUEST"],diagnostics=True)
     require(H["tick"](q)==new,"rotated output dispatch mismatch")
     next_token,_=finish(q,new)
@@ -209,7 +271,9 @@ def parallel(q):
                   PYTHON,"-B","-c",H["LEGACY_PRIMARY_CODE"],
                   options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(legacy)))
     row=q.status(primary,"Running")
-    Q["wait_for"](lambda:True if (legacy/"primary-started").exists() else None,"raw primary not started")
+    lease=q.root/"home/.local/state/resource-heavy-lease.json"
+    Q["wait_for"](lambda:True if (legacy/"primary-started").exists() and lease.exists()
+                   and json.loads(lease.read_text())["phase"]=="running" else None,"raw primary not started")
     child=H["generic"](q,"parallel",flags=("--alongside",primary,"--memory-mib","128","--reason",H["REASON"]),
                        parallel=True,diagnostics=True)
     token,_=finish(q,child,"parallel")
@@ -218,7 +282,7 @@ def parallel(q):
     private_file(legacy/"primary-release",b"release\n");q.status(primary,"Done","Success")
     H["scan"](q)
 
-def expiration(q,partial=False):
+def expiration(q,partial=False,revoke=False):
     H["setup"](q);enable(q)
     ident=H["generic"](q,diagnostics=True);token,_=finish(q,ident)
     old=evidence(q,token)
@@ -233,7 +297,15 @@ def expiration(q,partial=False):
     clock.write_text(str(past))
     use(q,ident,prune,a,action="prune",stream="",name="",expected=75)
     clock.write_text(str(past+MAX_TTL+100))
-    if partial:
+    if revoke:
+        policy=q.root/"fixture-output-v5";saved=policy.read_bytes()
+        call(q,["prune",ident,*a,"","",prune,"policy-revoke-prune"],75,fixture=True)
+        require(not policy.exists() and all((q.root/"diagnostics"/(token+".diagnostic-"+ch)).exists() for ch in CHANNELS)
+                and (q.root/"output-control"/(token+".prune-intent")).exists(),"withdrawn retention pruned output")
+        private_file(policy,saved)
+        new,_=grant(q,ident,action="prune",stream="",name="")
+        use(q,ident,new,a,action="prune",stream="",name="",expected=75)
+    elif partial:
         call(q,["prune",ident,*a,"","",prune,"prune-fault"],75,fixture=True)
         require(not (q.root/"diagnostics"/(token+".diagnostic-stdout")).exists()
                 and (q.root/"diagnostics"/(token+".diagnostic-index")).exists()
@@ -254,9 +326,17 @@ def failure(q,mode):
     if mode=="partial":private_file(marker,b"fail\n")
     a=H["generic"](q,diagnostics=True);token,_=finish(q,a)
     if mode=="budget":
+        records={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (q.root/"diagnostics").iterdir()}
+        require(set(records)=={token+".diagnostic-"+ch for ch in CHANNELS},"first budget capture did not complete")
+        do_read(q,a,"budget-first.bin","stdout")
+        next_output(q)
         b=H["generic"](q,diagnostics=True);token,_=finish(q,b)
-        require(not (q.root/"diagnostics"/(token+".diagnostic-index")).exists(),"budget exceeded")
+        require({p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (q.root/"diagnostics").iterdir()}==records,
+                "budget refusal evicted or altered first capture")
         a=b
+    else:
+        require((q.root/"diagnostics"/(token+".diagnostic-stdout")).exists()
+                and not (q.root/"diagnostics"/(token+".diagnostic-stderr")).exists(),"partial capture not exercised")
     require(not (q.root/"diagnostics"/(token+".diagnostic-index")).exists(),"failed output unexpectedly indexed")
     value,attempt=grant(q,a)
     use(q,a,value,attempt,expected=75)
@@ -269,6 +349,7 @@ def legacy(q):
     enable(q)
     value,a=grant(q,ident,expected=75)
     use(q,ident,value,a,expected=75)
+    next_output(q)
     newer=H["generic"](q,diagnostics=True);finish(q,newer)
     require({p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (q.root/"diagnostics").iterdir()}==old,
             "legacy output was migrated, deleted or implicitly adopted")
@@ -278,7 +359,7 @@ def main():
     p=argparse.ArgumentParser();p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True);a=p.parse_args()
     for name,fn in (("direct export and denied identities",direct),("keyed rotated generations",keyed),
                     ("parallel terminal export",parallel),("expired exact prune",expiration),
-                    ("partial prune quarantine",lambda q:expiration(q,True)),
+                    ("partial prune quarantine",lambda q:expiration(q,True)),("withdrawn retention policy HOLD",lambda q:expiration(q,revoke=True)),
                     ("capture partial hold",lambda q:failure(q,"partial")),("capture budget hold",lambda q:failure(q,"budget")),
                     ("historical v4 output retained",legacy)):
         with Q["queue"](Q["executable"](a.pueue),Q["executable"](a.pueued)) as q:fn(q)
