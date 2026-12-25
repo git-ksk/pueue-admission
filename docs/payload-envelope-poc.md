@@ -194,3 +194,42 @@ label and request ID in the observed native data/log/backup/status and
 manager registry/receipt surfaces. The source fixture remains an
 experiment only. Remove redundant experiment code or replace it with
 the final installed integration's actual acceptance paths before release.
+
+## Source-only integration checkpoint (after #40)
+
+The shared AEAD envelope and context implementation moved from two
+experiment-only modules into `resource_payload.py`. That module is
+**not in the installer inventory**; the existing manifest and offline
+rollback contract are unchanged. Only an explicit hidden source checkout
+fixture flag can import the optional cryptography dependency. An installed
+generation refuses the flag without importing the module. The default
+CLI, credential rejection, existing secret reference route and keyed park
+implementation are unchanged.
+
+The direct single-build probe now submits through the real
+`resource-submit` CLI and invokes the real `v2-run` worker entry. It
+requires the owned disposable fixture HOME/endpoint, exact fixed
+synthetic input, fixed class/estimates and test approval, and the
+authenticated native group/config/policy/task identity. It keeps argv,
+cwd, environment and free label out of native registration. The worker
+uses an authenticated in-memory row projection to preserve actual cwd
+compatibility/admission checks and the original worker launch fences.
+The one-shot claim occurs in the existing #40 native-attempt verification
+hook, before the final config/health/admission fence and actual spawn;
+the test key is rechecked at that boundary. Actual native start/enqueue
+evidence and recorded payload exit are checked; the replay test requires
+both an unchanged outcome and no second execution. The deterministic
+resource pressure probe is fixture-only; the outer managed job retains
+real host resource admission. Key change while delayed is a HOLD, not
+a retry.
+
+This remains a source-only candidate, not a usable public feature.
+The older parked adapter is retained only to reproduce the keyed park
+research until the integrated park route lands. Later production work
+must replace the test provider and fixture constants with independently
+validated custody, package the optional dependency and inventory with
+backward-compatible verification/rollback, handle every supported route
+and multi-peer state without in-memory-only adapters, and decide how to
+retain or discard arbitrary output safely. No current credential filter
+is removed, no live key or environment is created, and no installed
+configuration or queue is changed.

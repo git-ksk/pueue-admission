@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from payload_envelope_poc import Binding, Payload, PayloadUnavailable
-from payload_envelope_lane import BoundAttempt, FixtureLane
+from resource_payload import Binding, Payload, PayloadUnavailable
+from resource_payload import BoundAttempt, FixtureLane
 
 
 class DirectLaneTests(unittest.TestCase):
@@ -88,10 +88,21 @@ class DirectLaneTests(unittest.TestCase):
             open_file.assert_not_called()
 
     def test_park_context_is_not_direct_authority(self):
-        from payload_envelope_lane import PARK_APPROVAL
+        from resource_payload import PARK_APPROVAL
         ctx = self.lane.context(b"test-request", self.payload, "a"*64, "b"*64, approval=PARK_APPROVAL)
         self.assertNotEqual(ctx, self.context)
         self.lane.reserve(ctx, self.native.token)
         self.lane.bind_stashed(BoundAttempt(self.native, ctx), self.payload)
         with self.assertRaises(PayloadUnavailable):
             self.lane.inspect(self.bound)
+
+
+    def test_native_group_and_approval_bound(self):
+        actual = replace(self.context, native_group="build")
+        self.lane.reserve(actual, self.native.token)
+        self.lane.bind_stashed(BoundAttempt(self.native, actual), self.payload)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.inspect(self.bound)
+        from resource_payload import PARK_APPROVAL
+        with self.assertRaises(PayloadUnavailable):
+            replace(actual, approval=PARK_APPROVAL).record()

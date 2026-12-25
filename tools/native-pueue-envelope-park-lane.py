@@ -12,7 +12,8 @@ import sys
 from types import SimpleNamespace
 import traceback
 
-from payload_envelope_lane import BoundAttempt, PARK_APPROVAL
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from resource_payload import BoundAttempt, PARK_APPROVAL
 
 HERE = Path(__file__).resolve()
 D = runpy.run_path(str(HERE.with_name("native-pueue-envelope-direct-lane.py")))

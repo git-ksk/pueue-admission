@@ -16,8 +16,9 @@ import time
 import traceback
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from payload_envelope_poc import Binding, Payload
-from payload_envelope_lane import FixtureLane, BoundAttempt, KIND, DISK, FLOOR, APPROVAL, PARK_APPROVAL, reject
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from resource_payload import Binding, Payload
+from resource_payload import FixtureLane, BoundAttempt, KIND, DISK, FLOOR, APPROVAL, PARK_APPROVAL, reject
 
 HERE = Path(__file__).resolve()
 REPO = HERE.parents[1]
@@ -130,44 +131,8 @@ def expected(root):
                    os.fsencode(root / CWD), ENV)
 
 
-def submit(args):
-    cwd = Path.cwd()
-    root = cwd.parent
-    allowed_root(root)
-    require(cwd.name == CWD and len(args) >= 5 and args[:2] == ["--label", LABEL]
-            and args[2:4] == ["--request-id", REQUEST_ID] and args[4] == "--",
-            "scope is synthetic direct build only")
-    payload = Payload(tuple(map(os.fsencode, args[5:])), os.fsencode(cwd),
-                      {k: os.environb[k] for k in ENV})
-    require(payload == expected(root), "only fixed synthetic payload permitted")
-    rt, ad = runtime(root)
-    require(ad.valid_estimates(KIND, DISK, FLOOR), "invalid synthetic estimates")
-    rt.ensure_current_config()
-    store = IsolatedTestKeyProvider(root).open()
-    ctx = store.context(os.fsencode(REQUEST_ID), payload, rt.CONFIG.identity_digest,
-                        policy_digest(rt.CONFIG))
-    token = secrets.token_hex(16)
-    # Persist an intent before attempting native registration. If the native
-    # result is lost, the alias remains reserved; no second add is attempted.
-    with rt.Gate(wait=2):
-        store.reserve(ctx, token)
-        before = datetime.now().astimezone()
-        task = cli(root, ["add", "--stashed", "--group", "heavy", "--label", GENERIC,
-                          "--print-task-id", "--escape", "--", *wire(token)]).strip().decode("ascii")
-        snap = json.loads(cli(root, ["status", "--json"]))
-        bind, _ = native(root, token, "Stashed", snap)
-        require(bind.task_id == task and before <= datetime.fromisoformat(bind.created_at)
-                <= datetime.now().astimezone(), "uncertain registration identity")
-        store.bind_stashed(BoundAttempt(bind, ctx), payload)
-        rt.ensure_current_config()
-        again, _ = native(root, token, "Stashed", json.loads(cli(root, ["status", "--json"])))
-        require(again == bind, "stashed native identity changed")
-        cli(root, ["enqueue", task])
-    print(task, flush=True)
-    return 0
-
-
-def worker(token, parked=False):
+def worker(token, parked=True):
+    require(parked, "only the remaining park experiment uses this adapter")
     root = Path.cwd()
     allowed_root(root)
     rt, ad = runtime(root)
@@ -268,18 +233,28 @@ def scan(q):
             absent_metadata(raw)
 
 
-def scenario(q):
+def scenario(q, wrong_key=False):
     setup(q)
     marker = q.root / "fixture-low-headroom"
     private_file(marker, b"low\n")
-    argv = [PYTHON, "-B", str(HERE), "--submit", "--label", LABEL,
-            "--request-id", REQUEST_ID, "--", *list(map(os.fsdecode, expected(q.root).argv))]
+    argv = [PYTHON, "-B", str(REPO / "resource-submit"), "build", "--label", LABEL,
+            "--disk-mib", str(DISK), "--min-free-gib", str(FLOOR), "--fixture-opaque",
+            "--", *list(map(os.fsdecode, expected(q.root).argv))]
     env = {**q.env, **{os.fsdecode(k): os.fsdecode(v) for k, v in ENV.items()}}
+    default = [a for a in argv if a != "--fixture-opaque"]
+    blocked = subprocess.run(default, cwd=q.root / CWD, env=env, capture_output=True, timeout=10)
+    require(blocked.returncode == 75 and not q.tasks(), "default credential filter was bypassed")
+    wrong = list(argv)
+    wrong[-1] = "different-synthetic-input"
+    bad = subprocess.run(wrong, cwd=q.root / CWD, env=env, capture_output=True, timeout=10)
+    require(bad.returncode == 75 and not q.tasks(), "changed fixture input accepted")
     result = subprocess.run(argv, cwd=q.root / CWD, env=env, capture_output=True, timeout=10)
     require(result.returncode == 0, "isolated direct submit did not register")
     ident = result.stdout.strip().decode("ascii")
     row = q.status(ident, "Running")
-    token = shlex.split(row["command"])[-1]
+    words = shlex.split(row["command"])
+    token = words[words.index("--token")+1]
+    require("--fixture-opaque-worker" in words and row["path"]==str(q.root),"not the real source worker")
     waiting = q.root / "home/.local/state/resource-waiting" / (token + ".json")
 
     def waiting_for_resource():
@@ -297,6 +272,11 @@ def scenario(q):
                                capture_output=True, timeout=10)
     require(duplicate.returncode == 75 and len(q.tasks()) == 1,
             "same request registered a second task")
+    if wrong_key:
+        key=q.root/"vault"/"test-key"
+        replacement=q.root/"vault"/"fixture-replacement-key"
+        private_file(replacement,AESGCM.generate_key(bit_length=256))
+        os.replace(replacement,key)
     marker.unlink()
     deadline = time.monotonic() + 42
     observed = None
@@ -306,6 +286,17 @@ def scenario(q):
             observed = current
             break
         time.sleep(.2)
+    if wrong_key:
+        require(observed is not None and observed["status"]["Done"]["result"]=={"Failed":75}
+                and not (q.root/"executions.txt").exists()
+                and not (q.root/"envelopes"/(token+".claimed")).exists()
+                and not (q.root/"home/.local/state/resource-outcomes"/(token+"-exit.json")).exists(),
+                "replaced key allowed payload claim or execution")
+        scan(q)
+        q.stop()
+        scan(q)
+        print("Source direct wrong key after wait PASS: hold/no claim/no payload exit",flush=True)
+        return
     require(observed is not None and observed["status"]["Done"]["result"] == "Success"
             and observed["created_at"] == row["created_at"], "existing worker did not finish once")
     require((q.root / "executions.txt").read_bytes() == b"executed\n",
@@ -313,13 +304,29 @@ def scenario(q):
     require(json.loads(waiting.read_text())["phase"] == "terminal"
             and not (q.root / "home/.local/state" / ("resource-v2-" + token + "-lease.json")).exists(),
             "existing receipt/lease lifecycle not completed")
+    state_root=q.root/"home/.local/state"
+    outcome=json.loads((state_root/"resource-outcomes"/(token+"-exit.json")).read_text())
+    launch=json.loads((state_root/"resource-outcomes"/(token+"-launch.json")).read_text())
+    final_wait=json.loads(waiting.read_text())
+    require(outcome["exit_code"]==0 and all(outcome[k]==v for k,v in launch.items())
+            and outcome["native_start"]==observed["status"]["Done"]["start"]
+            and outcome["native_enqueued_at"]==observed["status"]["Done"]["enqueued_at"]
+            and outcome["task"]==ident and final_wait["result"]==0,
+            "#40 outcome evidence did not match actual payload and native attempt")
+    q.cli("restart","--in-place","--stashed",ident)
+    q.status(ident,"Stashed")
+    q.cli("enqueue",ident)
+    q.status(ident,"Done",{"Failed":75})
+    require((q.root/"executions.txt").read_bytes()==b"executed\n"
+            and json.loads((state_root/"resource-outcomes"/(token+"-exit.json")).read_text())==outcome,
+            "replay changed outcome or reran payload")
     POC["persisted"](q, ident, "Done")
     visible = q.cli("status", "--json").encode("utf-8")
     absent_metadata(visible)
     scan(q)
     q.stop()
     scan(q)
-    print("Direct build seam PASS: existing v2-run registration identity projection, actual "
+    print("Source direct build PASS: actual CLI/v2-run, #40 original outcome, existing "
           "resource wait and same-job resume, exact input, terminal receipt, lease cleanup; "
           "duplicate request blocked and synthetic history canaries absent.", flush=True)
 
@@ -331,15 +338,15 @@ def main():
     args = parser.parse_args()
     with POC["queue"](POC["executable"](args.pueue), POC["executable"](args.pueued)) as q:
         scenario(q)
+    with POC["queue"](POC["executable"](args.pueue), POC["executable"](args.pueued)) as q:
+        scenario(q, wrong_key=True)
     return 0
 
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) >= 2 and sys.argv[1] == "--submit":
-            sys.exit(submit(sys.argv[2:]))
-        if len(sys.argv) == 3 and sys.argv[1] in ("--worker", "--park-worker"):
-            sys.exit(worker(sys.argv[2], parked=sys.argv[1] == "--park-worker"))
+        if len(sys.argv) == 3 and sys.argv[1] == "--park-worker":
+            sys.exit(worker(sys.argv[2]))
         sys.exit(main())
     except Exception as err:
         # Test diagnostics only: no exception message, payload or raw output.

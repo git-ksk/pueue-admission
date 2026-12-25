@@ -19,7 +19,8 @@ import tempfile
 import traceback
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from payload_envelope_poc import Binding, Payload, PayloadUnavailable, Store
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from resource_payload import Binding, Payload, PayloadUnavailable, Store
 
 HERE = Path(__file__).resolve()
 PYTHON = os.path.abspath(sys.executable)  # Keep the disposable venv.

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from payload_envelope_poc import Binding, Payload, PayloadUnavailable, Store
+from resource_payload import Binding, Payload, PayloadUnavailable, Store
 
 
 class EnvelopeTests(unittest.TestCase):
@@ -112,7 +112,7 @@ class EnvelopeTests(unittest.TestCase):
 
     def test_claim_fsync_failure_holds_without_retry(self):
         self.store.seal(self.binding, self.payload)
-        with patch("payload_envelope_poc.os.fsync", side_effect=[None, OSError("fixture")]):
+        with patch("resource_payload.os.fsync", side_effect=[None, OSError("fixture")]):
             with self.assertRaisesRegex(PayloadUnavailable, "unavailable; hold"):
                 self.store.claim(self.binding)
         self.assertTrue(self.marker.exists())

@@ -143,10 +143,12 @@ def audit_locked(s=None):
     with os.fdopen(fd,'w') as f:json.dump({'seen':sorted(now)},f)
     os.replace(tmp,AUDIT)
     return 0
-def main():
+def main(_opaque=None):
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('kind',choices=[*ad.GROUP,'parallel','audit','freeze-build','v2-run',*RUN_KINDS.values()])
     ap.add_argument('--token');ap.add_argument('--label');ap.add_argument('--class',dest='job_class');ap.add_argument('--min-free-gib',type=float)
+    ap.add_argument('--fixture-opaque',action='store_true',help=argparse.SUPPRESS)
+    ap.add_argument('--fixture-opaque-worker',action='store_true',help=argparse.SUPPRESS)
     ap.add_argument('--parked',choices=['v2']);ap.add_argument('--request-id');ap.add_argument('--review-profile',choices=[ad.REVIEW_PROFILE])
     ap.add_argument('--cloud-run-secret-refs',action='store_true',
                     help='deploy only: use owner-only Cloud Run Secret Manager reference manifest')
@@ -173,6 +175,24 @@ def main():
     if a.review_profile and (a.kind not in ('review','v2-run') or (a.kind=='v2-run' and a.job_class!='review') or not ad.readonly_command(cmd)):return block('readonly review profile requires approved direct Codex argv')
     if a.review_profile and a.request_id:return block('combined keyed/profile intake not supported in pilot')
     if a.parked and a.kind!='v2-run':return block('parked marker only valid in v2 worker')
+    if a.fixture_opaque or a.fixture_opaque_worker:
+        # Source-only research gate. Installed/default routes never import the
+        # optional crypto dependency or accept these flags.
+        if (rt.INSTALLED or _opaque is not None or a.fixture_opaque==a.fixture_opaque_worker
+                or a.request_id or a.review_profile or a.parked or digest or a.cloud_run_secret_refs
+                or a.alongside or a.reason or a.memory_mib or a.config_digest
+                or a.disk_mib!=512 or a.min_free_gib!=15):
+            return block('isolated payload fixture unavailable')
+        if a.fixture_opaque:
+            if a.kind!='build' or a.job_class or a.token:return block('invalid fixture submission')
+        elif a.kind!='v2-run' or a.job_class!='build' or not a.token or not ad.TOKEN.fullmatch(a.token) or a.label or cmd:
+            return block('invalid fixture worker')
+        try:
+            import resource_payload as payload
+            fixture=payload.SourceFixture(rt,ad)
+            return fixture.submit(a.label,cmd,a.disk_mib,a.min_free_gib) if a.fixture_opaque else fixture.worker(a.token,main)
+        except (ImportError,RuntimeError,TypeError,ValueError,OSError,KeyError,subprocess.SubprocessError):
+            return block('isolated payload held')
     if a.kind=='audit':
         if cmd:ap.error('audit takes no command')
         if log_is_configured():
@@ -254,6 +274,8 @@ def main():
                                 return None
                             # No retry around supervise: once launched, even exit 75 is final.
                             filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
+                            if _opaque is not None:
+                                filters.update(exec_env=_opaque.prepared.env,quiet_child=True)
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
                             def verify_payload_identity():
                                 current_id,current=ad.own(rt.state(),kind,token)
@@ -264,6 +286,9 @@ def main():
                                         or pathlib.Path(current['path']).resolve()!=pathlib.Path.cwd().resolve()
                                         or rt.words(current)!=rt.words(t)):
                                     raise rt.Deferred('native launch attempt changed before spawn')
+                                if _opaque is not None:
+                                    try:_opaque.claim()
+                                    except (RuntimeError,ValueError,TypeError,OSError,KeyError):raise rt.Deferred('isolated payload claim held') from None
                             result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,verify_payload_identity=verify_payload_identity,**filters)
                             if receipt is not None:
                                 try:waiting.mark(receipt,'terminal',None,result=result)
