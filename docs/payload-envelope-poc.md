@@ -463,13 +463,20 @@ one nonblocking reader even after the retained **16 KiB per stream**
 prefix is full. Raw binary/Unicode output is not passed to Pueue; no
 unbounded transcript is accumulated. The reader has a bounded finish,
 and an incomplete or unavailable capture is a fixed structured status,
-not an instruction to retry or change the actual #40 payload exit or
-cleanup/lease proof. Abrupt process/power loss before diagnostic
+not an instruction to retry or replace the actual #40 payload exit or
+cleanup/lease proof. A drain/pipe failure can affect a child's writes
+(e.g. broken pipe), so this is a guarantee to record its real observed
+exit, not a guarantee that child behavior is independent of all I/O
+failures. Preparation is before the final native/config/health/admission
+and interruption checks; the quiet DEVNULL fallback is used for a
+preparation failure without changing launch authorization. Abrupt process/power loss before diagnostic
 publication can lose diagnostics; absence is not evidence of no execution.
 
 A separate AEAD domain uses the exact original encryption generation,
-native binding, enqueue/start observation, stream, sequence and context
-for each bounded encrypted prefix. Owner-only no-overwrite atomic files
+durable anchor continuity and authenticated worker key pin, native binding,
+enqueue/start observation, stream, sequence and context for each bounded
+encrypted prefix. A replacement key after child execution cannot publish
+diagnostics under a different same-ID generation. Owner-only no-overwrite atomic files
 are readable only when the authenticated index binds both streams and
 their expiry. Partial publication is not readable as a complete capture.
 The isolated test-only owner-prepared read permit binds exact native
@@ -493,8 +500,12 @@ diagnostic harness uses real source CLI/worker, both output pipes with
 binary data and output beyond pipe/prefix capacity, exact synthetic
 input including empty/non-UTF-8/Unicode args and an inherited-but-not-
 passed env value, actual protected status and telemetry functions,
-read-permit/expiry and key/ciphertext failures, partial publication,
-and cancellation/replay checks.
+read-permit/expiry, stream/index/attempt identity and key/ciphertext
+failures, rotated old/new key reads, partial publication, preparation
+interruption/emergency fence/DEVNULL fallback, key replacement after
+drained output, and cancellation/replay with owned child/supervisor
+exit checks. Diagnostic history with missing original bound/context
+holds instead of reverting to a fresh anchor or earlier generation.
 
     /absolute/path/to/venv/bin/python -B tools/native-pueue-envelope-diagnostics.py \
       --pueue /absolute/path/to/pueue --pueued /absolute/path/to/pueued

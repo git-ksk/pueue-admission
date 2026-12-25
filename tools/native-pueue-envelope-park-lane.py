@@ -309,6 +309,30 @@ def rotation(q,dispatch_fault=False):
     require(second in (old,new) and second!=first,"second generation not dispatched")
     second_result=done(q,second,initial[second]["created_at"],count=2)
     results={first:first_result,second:second_result}
+    from resource_payload import Binding,BoundAttempt,decode_context
+    from resource_payload_diagnostics import DiagnosticVault
+    import time
+    for ident,token in ((old,old_token),(new,new_token)):
+        b=json.loads((store/(token+".bound")).read_text())
+        bound=BoundAttempt(Binding(**b["native"]),decode_context(b["context"]))
+        result=results[ident];attempt=(result["native_enqueued_at"],result["native_start"])
+        diag=q.root/"diagnostics";viewer=DiagnosticVault(diag,provider,bound,attempt)
+        permit=diag/(token+".read-permit")
+        private_file(permit,json.dumps({"schema":1,"authority":"isolated-owner-read-v1",
+                     "identity":viewer.identity,"expires":time.time()+60}).encode())
+        data=viewer.fixture_read(D["read_private"],permit)
+        require(all(data[stream]["prefix"]==POC[stream.upper()] for stream in ("stdout","stderr")),
+                "rotation diagnostic generation read mismatch")
+        if ident==new:
+            altered=json.loads(json.dumps(active));altered["keys"][1]["status"]="locked"
+            manifest.write_text(json.dumps(altered))
+            try:viewer.fixture_read(D["read_private"],permit)
+            except PayloadUnavailable:pass
+            else:raise RuntimeError("locked generation diagnostic read succeeded")
+            manifest.write_text(json.dumps(active))
+            require(viewer.fixture_read(D["read_private"],permit)==data,
+                    "restored generation diagnostic data changed")
+        permit.unlink()
     restart(q)
     require(invoke(q,"--submit",kind="unit")==old
             and invoke(q,"--submit",kind="unit",request_id=ROTATED_REQUEST)==new

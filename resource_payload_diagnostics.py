@@ -21,8 +21,10 @@ _STREAMS=("stdout","stderr")
 
 
 class DiagnosticVault:
-    def __init__(self,root,provider,bound,attempt):
+    def __init__(self,root,provider,bound,attempt,key_guard=None):
         self.root=root
+        self.key_guard=key_guard
+        self.key_pin=None
         self.provider=provider
         self.bound=bound
         self.attempt=attempt
@@ -30,8 +32,16 @@ class DiagnosticVault:
         bound.aad()
 
     def _key(self):
+        if self.key_guard is not None:self.key_guard()
+        self.provider.verify_anchor()
         ctx=self.bound.context
-        return _derive(self.provider.get_decrypt_key(ctx.key_id,ctx.key_version),b"bounded-diagnostics-v1")
+        key=_derive(self.provider.get_decrypt_key(ctx.key_id,ctx.key_version),b"bounded-diagnostics-v1")
+        # Capture pins the authenticated worker generation before child
+        # start. A replacement same-ID key cannot seal output under new
+        # material after actual child execution.
+        if self.key_pin is not None and not hmac.compare_digest(hashlib.sha256(key).digest(),self.key_pin):
+            raise reject()
+        return key
 
     def _aad(self,channel):
         if channel not in (*_STREAMS,"index"):
@@ -150,8 +160,10 @@ class DiagnosticVault:
 
 class Capture:
     """One drain thread, two nonblocking streams, bounded retained memory."""
-    def __init__(self,root,provider,bound,attempt,fail_publish=False):
-        self.vault=DiagnosticVault(root,provider,bound,attempt)
+    def __init__(self,root,provider,bound,attempt,fail_publish=False,key_guard=None,prepare_hook=None):
+        self.vault=DiagnosticVault(root,provider,bound,attempt,key_guard=key_guard)
+        self.vault.key_pin=hashlib.sha256(self.vault._key()).digest()
+        self.prepare_hook=prepare_hook
         self.fail_publish=fail_publish
         self.readers={};self.writers={};self.thread=None;self.stop=threading.Event();self.ready=threading.Event()
         self.records={s:{"prefix":bytearray(),"total":0,"complete":False} for s in _STREAMS}
@@ -173,6 +185,7 @@ class Capture:
             self.thread.start()
             if not self.ready.wait(.5) or self.failed:
                 raise reject()
+            if self.prepare_hook is not None:self.prepare_hook()
             return dict(self.writers)
         except (OSError,RuntimeError,ValueError):
             self.abandon()

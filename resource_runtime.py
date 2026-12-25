@@ -369,17 +369,18 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                 base['launch_id']=attempt['launch_id']
                 # Persist the identity before spawn; keep existing launch fence.
                 write_lease(path,base);sync_directory(path.parent)
-                # Native state observation may block on its client. Keep the
-                # existing config/health/fence sample nearest the actual spawn.
+                if diagnostic_capture is not None:
+                    try:child_options.update(diagnostic_capture.prepare())
+                    except (OSError,RuntimeError,ValueError,TypeError):
+                        # The existing quiet-child DEVNULL policy remains safe.
+                        diagnostic_capture.abandon()
+                    if interrupted[0]:path.unlink();return refuse('interrupted before start')
+                # Preparation can block or observe a new signal/fence. Keep
+                # the existing identity/config/health check nearest spawn.
                 if verify_payload_identity is not None:verify_payload_identity()
                 ensure_current_config()
                 final_admission(path,admitted_leases)
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
-            if diagnostic_capture is not None:
-                try:child_options.update(diagnostic_capture.prepare())
-                except (OSError,RuntimeError,ValueError,TypeError):
-                    # The existing quiet-child DEVNULL policy remains safe.
-                    diagnostic_capture.abandon()
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
             if diagnostic_capture is not None:diagnostic_capture.launched()
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None

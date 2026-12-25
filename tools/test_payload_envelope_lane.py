@@ -330,3 +330,46 @@ class RotationTests(unittest.TestCase):
             with self.assertRaises(PayloadUnavailable):self.lane.bound_attempt(self.native)
             self.assertFalse((self.root/(self.native.token+".claimed")).exists())
             for p,data in originals.items():p.write_bytes(data)
+
+    def test_typed_context_and_intent_cannot_use_numeric_equivalence(self):
+        from resource_payload import _json
+        import json
+        self.lane.reserve(self.context,self.native.token)
+        self.lane.bind_stashed(self.bound,self.payload)
+        intent=self.root/(self.context.request_alias+".intent")
+        bound=self.root/(self.native.token+".bound")
+        saved=intent.read_bytes()
+        for field,value in (("key_version",True),("disk_mib",float(self.context.disk_mib)),
+                            ("floor_gib",float(self.context.floor_gib))):
+            obj=json.loads(saved);obj["context"][field]=value;intent.write_bytes(_json(obj))
+            with self.assertRaises(PayloadUnavailable):self.lane.bound_attempt(self.native)
+        intent.write_bytes(saved)
+        raw=bound.read_bytes();obj=json.loads(raw);obj["schema"]=2.0;bound.write_bytes(_json(obj))
+        with self.assertRaises(PayloadUnavailable):self.lane.bound_attempt(self.native)
+        bound.write_bytes(raw)
+        self.assertEqual(self.lane.bound_attempt(self.native),self.bound)
+
+    def test_diagnostic_key_continuity_and_orphan_history(self):
+        from resource_payload import IsolatedKeyProvider,SourceFixture,_json
+        from resource_payload_diagnostics import DiagnosticVault
+        vault=self.root.parent/"vault";vault.mkdir(mode=0o700)
+        diag=self.root.parent/"diagnostics";diag.mkdir(mode=0o700)
+        key=vault/"test-key";key.write_bytes(self.key);key.chmod(0o600)
+        fixture=SourceFixture.__new__(SourceFixture)
+        provider=IsolatedKeyProvider(fixture._private,key,self.root)
+        lane=FixtureLane(self.root,self.key,provider)
+        with lane.store._directory() as fd:
+            lane.store._publish_record(fd,".key-continuity",_json(provider.anchor_witness(self.key)))
+        lane.reserve(self.context,self.native.token)
+        lane.bind_stashed(self.bound,self.payload)
+        attempt=("2026-12-25T11:00:01+00:00","2026-12-25T11:00:02+00:00")
+        output=DiagnosticVault(diag,provider,self.bound,attempt)
+        records={s:{"prefix":bytearray(b"synthetic"),"total":9,"complete":True} for s in ("stdout","stderr")}
+        key.write_bytes(AESGCM.generate_key(bit_length=256))
+        with self.assertRaises(PayloadUnavailable):output.publish(records)
+        self.assertEqual(list(diag.iterdir()),[])
+        key.write_bytes(self.key)
+        self.assertEqual(output.publish(records),"complete")
+        for path in self.root.iterdir():
+            if path.name!=".key-continuity":path.unlink()
+        with self.assertRaises(PayloadUnavailable):provider.current_encrypt_key()

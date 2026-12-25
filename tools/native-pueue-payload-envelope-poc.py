@@ -365,8 +365,10 @@ def generic_payload(args,diagnostics=False):
         for _ in range(12):
             for stream,fill in ((sys.stdout,b"o"),(sys.stderr,b"e")):
                 stream.buffer.write(fill*65536);stream.buffer.flush()
-        if (root/"fixture-diagnostic-wait").exists():
-            time.sleep(30)
+        with (root/"fixture-diagnostic-output-drained").open("x") as marker:marker.write("drained\n")
+        deadline=time.monotonic()+30
+        while (root/"fixture-diagnostic-wait").exists() and time.monotonic()<deadline:
+            time.sleep(.05)
     else:
         sys.stdout.buffer.write(STDOUT)
         sys.stderr.buffer.write(STDERR)

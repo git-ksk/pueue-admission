@@ -92,15 +92,16 @@ def access(q,ident,case):
     now=time.time()
     private_file(permit,json.dumps({"schema":1,"authority":"isolated-owner-read-v1",
                  "identity":vault.identity,"expires":now+60}).encode())
-    if case=="publish-fault":
-        require((root/(token+".diagnostic-stdout")).is_file()
-                and not (root/(token+".diagnostic-index")).exists(),"partial encrypted output index incorrectly complete")
-        refused()
+    if case in ("publish-fault","prepare-fail","key-change"):
+        require((root/(token+".diagnostic-stdout")).is_file()==(case=="publish-fault")
+                and not (root/(token+".diagnostic-index")).exists(),"unavailable output index incorrectly complete")
+        refused();permit.unlink()
         return
     records=vault.fixture_read(fixture._private,permit,now=now)
     for stream,record in records.items():
         expected=STREAM_CANARIES[stream]+b"\0\xff"
-        require(len(record["prefix"])==PREFIX and record["prefix"].startswith(expected)
+        fill=b"o" if stream=="stdout" else b"e"
+        require(record["prefix"]==expected+fill*(PREFIX-len(expected))
                 and record["observed_bytes"]==PREFIX+12*65536 and record["status"]=="truncated",
                 "bounded prefix or stream drain mismatch")
     # Same exact output remains inaccessible without an active explicit
@@ -110,44 +111,102 @@ def access(q,ident,case):
     bad=json.loads(saved);bad["identity"]["task"]="999"
     permit.write_text(json.dumps(bad));refused(now=now)
     permit.write_bytes(saved)
+    invalid_expiry=json.loads(saved);invalid_expiry["expires"]=now+3600
+    permit.write_text(json.dumps(invalid_expiry));refused(now=now);permit.write_bytes(saved)
     permit.chmod(0o644);refused(now=now);permit.chmod(0o600)
     keypath=q.root/"vault"/"test-key";key=keypath.read_bytes();keypath.unlink()
     refused(now=now);private_file(keypath,key)
     path=root/(token+".diagnostic-stderr");cipher=path.read_bytes()
     path.write_bytes(cipher[:-1]+bytes([cipher[-1]^1]));refused(now=now);path.write_bytes(cipher)
+    other=root/(token+".diagnostic-stdout")
+    path.write_bytes(other.read_bytes());refused(now=now);path.write_bytes(cipher)
+    index=root/(token+".diagnostic-index");index_original=index.read_bytes()
+    index.write_bytes(index_original[:-1]+bytes([index_original[-1]^1]))
+    refused(now=now);index.write_bytes(index_original)
     require(vault.fixture_read(fixture._private,permit,now=now)==records,"restored fixture read mismatch")
     permit.unlink()
     refused(now=now)
 
 
+def child_ended(pid,birth):
+    import resource_runtime as runtime
+    row=runtime.proc_table().get(pid)
+    return True if row is None or row[2]!=birth or row[3].startswith("Z") else None
+
+
 def scenario(q,case):
     P["setup"](q)
     if case=="publish-fault":private_file(q.root/"fixture-diagnostics-fail-publish",b"fail\n")
-    if case=="cancel":private_file(q.root/"fixture-diagnostic-wait",b"wait\n")
+    if case in ("prepare-fail","prepare-signal","prepare-fence"):
+        private_file(q.root/("fixture-diagnostics-"+case),b"hold\n")
+    if case in ("cancel","key-change"):private_file(q.root/"fixture-diagnostic-wait",b"wait\n")
     ident=submit(q,parked=(case=="keyed"))
-    if case=="cancel":
+    if case in ("prepare-signal","prepare-fence"):
+        row=q.status(ident,"Done",{"Failed":75});token=P["task_token"](row)
+        state=q.root/"home/.local/state/resource-outcomes"
+        launch=state/(token+"-launch.json");exit_file=state/(token+"-exit.json")
+        require(launch.is_file() and not exit_file.exists() and not (q.root/"executions.txt").exists()
+                and not list((q.root/"diagnostics").iterdir()),"preparation fence allowed payload or diagnostics")
+        original=launch.read_bytes()
+        claim=q.root/"envelopes"/(token+".claimed")
+        claim_before=claim.read_bytes() if claim.exists() else None
+        require(case!="prepare-signal" or claim_before is None,"prepare signal crossed claim")
+        D["scan"](q,CANARIES)
+        (q.root/("fixture-diagnostics-"+case)).unlink()
+        if case=="prepare-fence":
+            (q.root/"home/.local/state/resource-fixture-diagnostics-emergency.json").unlink()
+        q.cli("restart","--in-place","--stashed",ident);q.status(ident,"Stashed")
+        q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
+        require(launch.read_bytes()==original and not exit_file.exists() and not (q.root/"executions.txt").exists()
+                and (claim.read_bytes() if claim.exists() else None)==claim_before,
+                "prepare fence replay mutated evidence")
+    elif case=="cancel":
         row=q.status(ident,"Running");token=P["task_token"](row)
-        POC["wait_for"](lambda:(q.root/"executions.txt").exists(),"payload not started")
-        q.cli("kill",ident);q.status(ident,"Done")
-        root=q.root/"home/.local/state/resource-outcomes"
-        exit_file=root/(token+"-exit.json")
-        launch=root/(token+"-launch.json")
+        POC["wait_for"](lambda:True if (q.root/"fixture-diagnostic-output-drained").exists() else None,
+                         "payload output not drained")
+        state_root=q.root/"home/.local/state"
+        root=state_root/"resource-outcomes";exit_file=root/(token+"-exit.json");launch=root/(token+"-launch.json")
+        lease=state_root/("resource-v2-"+token+"-lease.json")
+        def running():
+            if not lease.exists():return None
+            value=json.loads(lease.read_text())
+            return value if value.get("phase")=="running" else None
+        owned=POC["wait_for"](running,"diagnostic child lease unavailable")
         require(launch.is_file() and (q.root/"envelopes"/(token+".claimed")).exists(),
-                "cancelled launched task lost durable claim/launch")
+                "launched task missing durable claim/launch")
+        q.cli("kill",ident);q.status(ident,"Done")
+        (q.root/"fixture-diagnostic-wait").unlink()
+        POC["wait_for"](lambda:child_ended(owned["pgid"],owned["leader_birth"]),
+                         "owned diagnostic child still observed")
+        POC["wait_for"](lambda:child_ended(owned["supervisor"],owned["supervisor_birth"]),
+                         "owned diagnostic supervisor still observed")
+        require(launch.is_file() and (q.root/"envelopes"/(token+".claimed")).exists()
+                and (exit_file.exists() or lease.exists()),"cancelled launch lost outcome/fence")
         original=exit_file.read_bytes() if exit_file.exists() else None
         original_launch=launch.read_bytes()
-        (q.root/"fixture-diagnostic-wait").unlink()
+        D["scan"](q,CANARIES)
         q.cli("restart","--in-place","--stashed",ident);q.status(ident,"Stashed")
         q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
         require((q.root/"executions.txt").read_bytes()==b"executed\n"
                 and launch.read_bytes()==original_launch and (exit_file.read_bytes() if exit_file.exists() else None)==original,
                 "cancelled diagnostic attempt replayed or changed result")
     else:
+        if case=="key-change":
+            POC["wait_for"](lambda:True if (q.root/"fixture-diagnostic-output-drained").exists() else None,
+                             "output drain marker absent")
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            keypath=q.root/"vault"/"test-key";old=keypath.read_bytes()
+            keypath.write_bytes(AESGCM.generate_key(bit_length=256))
+            (q.root/"fixture-diagnostic-wait").unlink()
         row=q.status(ident,"Done","Success");token=P["task_token"](row)
+        if case=="key-change":
+            require(not list((q.root/"diagnostics").iterdir()),"replacement key encrypted diagnostic output")
+            keypath.write_bytes(old)
         require((q.root/"executions.txt").read_bytes()==b"executed\n","diagnostic execution count mismatch")
         proof=P["done"](q,ident,row["created_at"])
         access(q,ident,case)
         observe(q,ident,0)
+        D["scan"](q,CANARIES)
         q.cli("restart","--in-place","--stashed",ident);q.status(ident,"Stashed")
         q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
         state=q.root/"home/.local/state/resource-outcomes"
@@ -164,7 +223,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pueue",required=True);parser.add_argument("--pueued",required=True)
     args=parser.parse_args()
-    for case in ("direct","keyed","publish-fault","cancel"):
+    for case in ("direct","keyed","publish-fault","prepare-fail","key-change","prepare-signal","prepare-fence","cancel"):
         with POC["queue"](POC["executable"](args.pueue),POC["executable"](args.pueued)) as q:
             scenario(q,case)
 

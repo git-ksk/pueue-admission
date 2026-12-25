@@ -365,7 +365,7 @@ class FixtureLane:
         value=self._read_record(ctx.request_alias+".intent")
         try:
             if (type(value) is not dict or set(value)!={"schema","token","context"}
-                    or value["schema"]!=2 or type(value["token"]) is not str
+                    or type(value["schema"]) is not int or value["schema"]!=2 or type(value["token"]) is not str
                     or not _TOKEN.fullmatch(value["token"])):
                 raise reject()
             previous=decode_context(value["context"])
@@ -442,7 +442,10 @@ class FixtureLane:
         ctx = bound.context
         bound.aad()  # validate both context and native identity before any path access
         recorded = self._read_record(ctx.request_alias + ".intent")
-        if recorded != {"schema": 2, "token": bound.token, "context": ctx.record()}:
+        if (type(recorded) is not dict or set(recorded)!={"schema","token","context"}
+                or type(recorded["schema"]) is not int or recorded["schema"]!=2
+                or type(recorded["token"]) is not str or recorded["token"]!=bound.token
+                or _json(decode_context(recorded["context"]).record())!=_json(ctx.record())):
             raise reject()
 
     def bind_stashed(self, bound, payload):
@@ -464,8 +467,10 @@ class FixtureLane:
         native.aad()  # validate token before constructing any path
         try:
             data = self._read_record(native.token + ".bound")
-            if (set(data) != {"schema", "context", "native"} or data["schema"] != 2
-                    or data["native"] != asdict(native)):
+            if (type(data) is not dict or set(data) != {"schema", "context", "native"}
+                    or type(data["schema"]) is not int or data["schema"] != 2
+                    or type(data["native"]) is not dict or data["native"] != asdict(native)
+                    or any(type(data["native"][k]) is not type(v) for k,v in asdict(native).items())):
                 raise reject()
             ctx = decode_context(data["context"])
         except (TypeError, KeyError, ValueError):
@@ -607,6 +612,27 @@ class IsolatedKeyProvider:
         return key
 
     @staticmethod
+    def anchor_witness(key):
+        return {"schema":1,"key_id":"isolated-test-key","version":1,
+                "proof":hmac.new(key,b"pueue-admission/source-fixture-key-continuity-v1",hashlib.sha256).hexdigest()}
+
+    def verify_anchor(self):
+        if self.history is None:
+            raise reject()
+        try:
+            key=self._anchor()
+            expected=self.anchor_witness(key)
+            record=_strict_json(self.reader(self.history/".key-continuity",4096))
+            if (type(record) is not dict or set(record)!=set(expected)
+                    or any(type(record[k]) is not type(v) for k,v in expected.items())
+                    or any(record[k]!=expected[k] for k in ("schema","key_id","version"))
+                    or not hmac.compare_digest(record["proof"],expected["proof"])):
+                raise reject()
+            return key
+        except (OSError,ValueError,TypeError,KeyError,RecursionError):
+            raise reject() from None
+
+    @staticmethod
     def rotation_witness(anchor,rotated):
         if type(rotated) is not bytes or len(rotated)!=32 or rotated==anchor:
             raise reject()
@@ -662,6 +688,19 @@ class IsolatedKeyProvider:
                     raise reject()
             if set(artifacts)-set(bounds):
                 raise reject()
+            diagnostic_dir=self.history.parent/"diagnostics"
+            if os.path.lexists(diagnostic_dir):
+                fd=os.open(diagnostic_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                try:
+                    st=os.fstat(fd)
+                    if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700:
+                        raise reject()
+                    for name in os.listdir(fd):
+                        match=re.fullmatch(r"([0-9a-f]{32})\.(?:diagnostic-(?:stdout|stderr|index)|read-permit)",name)
+                        if match is None or match[1] not in bounds:
+                            raise reject()
+                finally:
+                    os.close(fd)
             # Reserve-first v1 intent without any payload/binding is the
             # existing registration transaction (including uncertain add).
             # It is not execution authority; the journal/reservation fence
@@ -820,8 +859,7 @@ class SourceFixture:
             return raw
 
     def _key_record(self,key):
-        proof=hmac.new(key,b"pueue-admission/source-fixture-key-continuity-v1",hashlib.sha256).hexdigest()
-        return {"schema":1,"key_id":self.provider.key_id,"version":self.provider.version,"proof":proof}
+        return self.provider.anchor_witness(key)
 
     def _key_history(self,key,*,allow_empty=False):
         root=self.root/"envelopes"
@@ -835,7 +873,8 @@ class SourceFixture:
             history=("resource-park-registration.json","resource-park-reconcile.json",
                      "resource-registration-index.json")
             dirs=("resource-parked","resource-waiting","resource-outcomes")
-            if (not allow_empty or list(root.iterdir()) or any(os.path.lexists(state/x) for x in history)
+            if (not allow_empty or list(root.iterdir())
+                    or list((self.root/"diagnostics").iterdir()) or any(os.path.lexists(state/x) for x in history)
                     or any(os.path.lexists(state/x) and (not (state/x).is_dir() or list((state/x).iterdir())) for x in dirs)
                     or any(p.name.endswith("-lease.json") for p in state.iterdir())):
                 raise reject()
@@ -1199,8 +1238,25 @@ class SourceFixture:
 
     def diagnostics(self):
         from resource_payload_diagnostics import Capture
+        self._current_lane()
         return Capture(self.root/"diagnostics",self.provider,self.bound,self.attempt,
+                       key_guard=self._current_lane,prepare_hook=self._diagnostic_prepare_hook,
                        fail_publish=(self.root/"fixture-diagnostics-fail-publish").exists())
+
+    def _diagnostic_prepare_hook(self):
+        # Only exact disposable source fixtures invoke these faults.
+        if (self.root/"fixture-diagnostics-prepare-fail").exists():
+            raise reject()
+        if (self.root/"fixture-diagnostics-prepare-signal").exists():
+            import signal
+            os.kill(os.getpid(),signal.SIGTERM)
+        if (self.root/"fixture-diagnostics-prepare-fence").exists():
+            fd=os.open(self.rt.S,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                Store._write_private(Store._open_new(fd,"resource-fixture-diagnostics-emergency.json"),b"fixture fence\n")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def fingerprint(self,row):
         if not row.get("_source_opaque"):
