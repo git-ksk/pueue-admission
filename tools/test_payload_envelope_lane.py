@@ -194,3 +194,90 @@ class DirectLaneTests(unittest.TestCase):
         (self.root/(self.native.token+".entered")).unlink()
         with self.assertRaises(PayloadUnavailable):
             self.lane.verify_entered(self.bound,first)
+
+
+class RotationTests(unittest.TestCase):
+    setUp = DirectLaneTests.setUp
+    # Keep the parent test fixture independent: only the rotation-specific
+    # tests here use the two-generation mock provider.
+    def test_generation_selection_and_old_request_identity(self):
+        from resource_payload import IsolatedKeyProvider, Store, SourceFixture, _derive, _json
+        import json
+        vault=self.root.parent/"vault";vault.mkdir(mode=0o700)
+        anchor=vault/"test-key";anchor.write_bytes(self.key);anchor.chmod(0o600)
+        fixture=SourceFixture.__new__(SourceFixture)
+        provider=IsolatedKeyProvider(fixture._private,anchor,self.root)
+        lane=FixtureLane(self.root,self.key,provider)
+        old=lane.select_key(self.context)
+        lane.reserve(old,self.native.token)
+        lane.bind_stashed(BoundAttempt(self.native,old),self.payload)
+        lane.authorize_release(BoundAttempt(self.native,old))
+        rotated=AESGCM.generate_key(bit_length=256)
+        path=vault/"test-key-v2";path.write_bytes(rotated);path.chmod(0o600)
+        witness=self.root/".key-v2-continuity"
+        with lane.store._directory() as fd:
+            lane.store._publish_record(fd,witness.name,_json(provider.rotation_witness(self.key,rotated)))
+        manifest=vault/"rotation.json"
+        valid={"schema":1,"current":2,"keys":[
+            {"key_id":provider.key_id,"version":1,"status":"active"},
+            {"key_id":provider.rotated_id,"version":2,"status":"active"}]}
+        manifest.write_text(json.dumps(valid));manifest.chmod(0o600)
+        self.assertEqual(provider.current_encrypt_key().version,2)
+        self.assertEqual(lane.select_key(self.context),old)
+        new=lane.select_key(lane.context(b"new-request",self.payload,"a"*64,"b"*64))
+        self.assertEqual(new.key_version,2)
+        self.assertNotEqual(new.request_alias,old.request_alias)
+        native2=replace(self.native,token="f"*32,task_id="2")
+        bound2=BoundAttempt(native2,new)
+        lane.reserve(new,native2.token);lane.bind_stashed(bound2,self.payload)
+        reopened=FixtureLane(self.root,self.key,provider)
+        for bound in (BoundAttempt(self.native,old),bound2):
+            self.assertEqual(reopened.inspect(bound),self.payload)
+        with self.assertRaises(PayloadUnavailable):
+            Store(self.root,_derive(self.key,b"envelope")).inspect(bound2)
+        with self.assertRaises(PayloadUnavailable):
+            Store(self.root,_derive(rotated,b"envelope")).inspect(BoundAttempt(self.native,old))
+        for version,key_id in ((1,provider.key_id),(2,provider.rotated_id)):
+            with self.assertRaises(PayloadUnavailable):provider.assert_retirable(key_id,version)
+        for status in ("locked","revoked"):
+            changed=json.loads(json.dumps(valid));changed["keys"][1]["status"]=status
+            manifest.write_text(json.dumps(changed))
+            with self.assertRaises(PayloadUnavailable):reopened.inspect(bound2)
+            self.assertEqual(reopened.inspect(BoundAttempt(self.native,old)),self.payload)
+        manifest.write_text('{"schema":1,"schema":1,"current":2,"keys":[]}')
+        with self.assertRaises(PayloadUnavailable):provider.current_encrypt_key()
+        manifest.write_text(json.dumps(valid))
+        with self.assertRaises(PayloadUnavailable):provider.get_decrypt_key(provider.rotated_id,3)
+        path.write_bytes(AESGCM.generate_key(bit_length=256))
+        with self.assertRaises(PayloadUnavailable):reopened.inspect(bound2)
+        path.write_bytes(rotated)
+        self.assertEqual(reopened.consume(bound2,self.payload),self.payload)
+        self.assertEqual(reopened.consume(BoundAttempt(self.native,old),self.payload),self.payload)
+        for entry in (manifest,witness,path):entry.unlink()
+        with self.assertRaises(PayloadUnavailable):
+            provider.current_encrypt_key()  # existing v2 intent prevents fallback
+
+    def test_invocation_fsync_uncertainty_holds(self):
+        from resource_payload import SourceFixture
+        import os
+        fixture=SourceFixture.__new__(SourceFixture)
+        fixture.root=self.root.parent
+        fixture._authority=lambda:({"queue":"a"*32},"b"*64)
+        original_fsync=os.fsync
+        for number,fail_at in enumerate((1,2)):
+            token=str(number)*32;calls=[]
+            def fail_once(fd):
+                calls.append(fd)
+                if len(calls)==fail_at:raise OSError("synthetic fsync loss")
+                return original_fsync(fd)
+            spec=(token,"build",512,15.0,False)
+            with patch("os.fsync",side_effect=fail_once):
+                with self.assertRaises(PayloadUnavailable):fixture._invocation(spec)
+            marker=self.root/(token+".invoked")
+            self.assertTrue(marker.is_file())
+            contents=marker.read_bytes()
+            with self.assertRaises(PayloadUnavailable):fixture._invocation(spec)
+            self.assertEqual(marker.read_bytes(),contents)
+            self.assertFalse((self.root/(token+".attempt-observed")).exists())
+            self.assertFalse((self.root/(token+".entered")).exists())
+            self.assertFalse((self.root/(token+".claimed")).exists())

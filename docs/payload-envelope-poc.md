@@ -378,3 +378,73 @@ Reserved opaque native label, exact source worker prefix or explicit
 opaque marker identifies an opaque candidate. A missing or mismatched
 marker is a HOLD, not a legacy raw fallback. Native tests include each
 candidate shape and explicit unsupported parallel opt-in rejection.
+
+## Finite custody checkpoint B (two-generation mock, not installation)
+
+The opt-in source lane now models an explicit read-only key-provider
+contract: current encryption key selection and exact key-ID/version
+decryption. Existing v1 envelopes retain their original AAD/wire and
+key interpretation. The private, owner-prepared synthetic v2 rotation
+witness is authenticated using a separately derived continuity domain.
+The exact key ID/version is part of the existing authenticated context.
+Only a new request selects the current encryption generation. An
+existing request uses its original intent's version, so alias and
+request-contract hash, native identity, release, claim and outcome
+continue across a graceful restart; changing the old request's actual
+input or estimate does not create an alternate job.
+
+The fixture uses the original v1 key as a compatibility identity anchor
+for alias, proof, contract, native fingerprint and authorization domains.
+It is **not** a production retirement scheme: v1 cannot be retired, and
+no generation is destructively retired by this mock. All retained,
+pending, uncertain and completed evidence blocks retirement until an
+accepted compaction/migration contract exists. Production requires an
+independent stable identity/authorization key separate from rotating
+encryption material. A new encryption generation does not reset any
+claim or registration marker. A missing, corrupt, duplicate/ambiguous,
+unknown, locked or revoked key record or mismatching ciphertext holds
+with a fixed reason; no alternative generation is tried. The mock can
+continue decrypting a valid old envelope even when the new encryption
+key is unavailable, but the existing queue-wide authenticated projection
+may conservatively hold dispatch if any required row cannot resolve.
+The synthetic rotation is prepared with the disposable daemon stopped;
+there is no claim of atomic live key revocation or concurrent operator
+rotation. Missing paired metadata or observed v2 history cannot silently
+revert to v1. Coordinated same-UID deletion/rollback of all evidence and
+key material remains outside the fixture's guarantee.
+
+For a validated private worker invocation a separate denial-only
+invocation marker is created and synced **before** native status lookup,
+including when lookup cannot supply an observed attempt. It is distinct
+from native observation, authenticated entry, claim, launch and result.
+A partial existing marker or uncertain fsync remains a HOLD. The
+isolated tests inject interrupted creation, fsync uncertainty and a lost
+observation after durable invocation; they retain the original marker,
+release and original enqueue/start evidence if observed. An in-place
+native restart cannot launch from those retained records and does not
+create new launch/exit receipts. This is not a transactional guarantee
+across the daemon and worker filesystems: if native execution is never
+invoked, the private endpoint cannot be validated, or a crash happens
+before a durable invocation marker exists, missing observation is not
+proof of non-execution. Do not manually or automatically retry an
+ambiguous native attempt. Complete loss/rollback of durable state is a
+separate unresolved operational boundary, not permission to reset it.
+
+Run the same isolated direct, park and route probes above; the park probe
+now exercises old/new generation jobs, same ID and changed parameters,
+graceful restart, exact outcomes, key metadata failures, denial of
+retirement, and a failed dispatcher reconciliation that stays held after
+key restoration. The route probe includes interruption before invocation
+fsync and loss of the native observation after invocation fsync.
+
+Packaging/custody remains a release gate (#38): the opt-in lab uses pinned
+`cryptography==46.0.5` on the test Mac arm64/Python 3.14 environment.
+Before enabling a real path, verify a trusted reproducible
+binary/dependency distribution for supported Python/macOS/architectures,
+declare and validate the dependency before install, and retain explicit
+old/new inventory/manifest, upgrade and rollback compatibility without
+silently adopting unavailable historical keys. The current installer
+inventory and generation rollback have not been changed. No actual
+Keychain provider, ACL, sign-in, unattended access, real credential or
+production key/rotation is installed or tested. Parallel remains HOLD;
+output retention and all-media acceptance remain separate checkpoint C.

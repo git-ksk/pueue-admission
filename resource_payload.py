@@ -41,6 +41,17 @@ def _json(value):
     return json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("ascii")
 
 
+def _strict_json(value):
+    def object_pairs(pairs):
+        result={}
+        for key,item in pairs:
+            if key in result:
+                raise ValueError("ambiguous metadata")
+            result[key]=item
+        return result
+    return json.loads(value,object_pairs_hook=object_pairs)
+
+
 @dataclass(frozen=True)
 class Binding:
     queue: str
@@ -243,6 +254,11 @@ def reject():
     return PayloadUnavailable("isolated delivery held")
 
 
+def valid_key_reference(key_id,version):
+    return type(key_id) is str and type(version) is int and (
+        (key_id,version) in (("isolated-test-key",1),("isolated-rotated-key",2)))
+
+
 @dataclass(frozen=True)
 class Context:
     request_alias: str
@@ -271,7 +287,7 @@ class Context:
                                              or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}",self.review_profile)))
                 or (self.kind=="deploy" and (self.approval!=APPROVAL or not _SHA.fullmatch(self.cloud_ref_digest)))
                 or (self.kind!="deploy" and self.cloud_ref_digest)
-                or self.key_id != "isolated-test-key" or type(self.key_version) is not int or self.key_version != 1
+                or not valid_key_reference(self.key_id,self.key_version)
                 or self.native_group not in ((("heavy","build") if self.approval==APPROVAL else ("heavy",))
                     if self.kind=="build" else ({"unit":"unit","review":"cloud-review"}.get(self.kind,"heavy"),))):
             raise reject()
@@ -301,7 +317,8 @@ def _derive(master, name):
 class FixtureLane:
     """Testing helper; injected key only, no live credential lookup or install."""
 
-    def __init__(self, path, fixture_key):
+    def __init__(self, path, fixture_key, provider=None):
+        self.provider=provider
         self.store = Store(path, _derive(fixture_key, b"envelope"))
         self._alias_key = _derive(fixture_key, b"request-alias")
         self._payload_key = _derive(fixture_key, b"payload-proof")
@@ -309,6 +326,41 @@ class FixtureLane:
         self._release_key = _derive(fixture_key, b"delivery-release")
         self._request_key = _derive(fixture_key, b"request-contract")
         self._entry_key = _derive(fixture_key, b"accepted-entry")
+
+    def _payload_store(self,bound):
+        ctx=bound.context
+        ctx.record()
+        if self.provider is None:
+            if (ctx.key_id,ctx.key_version)!=("isolated-test-key",1):
+                raise reject()
+            return self.store
+        key=self.provider.get_decrypt_key(ctx.key_id,ctx.key_version)
+        return Store(self.store.root,_derive(key,b"envelope"))
+
+    def select_key(self,ctx):
+        # Stable alias/contract identity survives encryption rotation. An
+        # accepted or uncertain request always refers to its original key.
+        ctx.record()
+        try:
+            with self.store._directory() as fd:
+                os.stat(ctx.request_alias+".intent",dir_fd=fd,follow_symlinks=False)
+        except FileNotFoundError:
+            key=self.provider.current_encrypt_key()
+            return replace(ctx,key_id=key.key_id,key_version=key.version)
+        value=self._read_record(ctx.request_alias+".intent")
+        try:
+            if (type(value) is not dict or set(value)!={"schema","token","context"}
+                    or value["schema"]!=2 or type(value["token"]) is not str
+                    or not _TOKEN.fullmatch(value["token"])):
+                raise reject()
+            previous=Context(**value["context"])
+            previous.record()
+            if previous.request_alias!=ctx.request_alias:
+                raise reject()
+            self.provider.get_decrypt_key(previous.key_id,previous.key_version)
+            return replace(ctx,key_id=previous.key_id,key_version=previous.key_version)
+        except (TypeError,ValueError,KeyError):
+            raise reject() from None
 
     def _proof(self, payload):
         return hmac.new(self._payload_key, _encode_payload(payload), hashlib.sha256).hexdigest()
@@ -363,8 +415,8 @@ class FixtureLane:
                             or after.st_mtime_ns != info.st_mtime_ns
                             or after.st_ctime_ns != info.st_ctime_ns or after.st_nlink != 1):
                         raise reject()
-                    return json.loads(value)
-        except (OSError, ValueError, TypeError):
+                    return _strict_json(value)
+        except (OSError, ValueError, TypeError, RecursionError):
             raise reject() from None
 
     def check_intent(self, bound):
@@ -378,7 +430,7 @@ class FixtureLane:
         self.check_intent(bound)
         if not hmac.compare_digest(bound.context.payload_proof, self._proof(payload)):
             raise reject()
-        self.store.seal(bound, payload)
+        self._payload_store(bound).seal(bound, payload)
         # A caller enqueues only after both the sealed record and this
         # release witness were synced. Not an authority for manual starts.
         try:
@@ -463,12 +515,12 @@ class FixtureLane:
 
     def inspect(self, bound):
         self.check_intent(bound)
-        return self._verify_payload(bound, self.store.inspect(bound))
+        return self._verify_payload(bound, self._payload_store(bound).inspect(bound))
 
     def consume(self, bound, prepared):
         if self.bound_attempt(bound.native) != bound:
             raise reject()
-        actual = self._verify_payload(bound, self.store.claim(bound))
+        actual = self._verify_payload(bound, self._payload_store(bound).claim(bound))
         if actual != prepared:
             raise reject()
         return actual
@@ -506,21 +558,139 @@ def attempt_record(native,attempt):
             "created_at":native.created_at,"native_enqueued_at":attempt[0],"native_start":attempt[1]}
 
 
+@dataclass(frozen=True,repr=False)
+class KeyMaterial:
+    key_id: str
+    version: int
+    key: bytes
+
+
 class IsolatedKeyProvider:
-    """Read-only key lookup interface. No key generation, mutation or live custody."""
+    """Explicit two-generation mock; read-only worker, no host custody.
+
+    Existing v1 remains the immutable compatibility identity anchor. The
+    private owner-prepared mock rotation record is not an installation or
+    Keychain interface. Missing/ambiguous/unavailable records hold.
+    """
     key_id="isolated-test-key"
     version=1
+    rotated_id="isolated-rotated-key"
 
-    def __init__(self,reader,path):
-        self.reader,self.path=reader,path
+    def __init__(self,reader,path,history=None):
+        from pathlib import Path
+        self.reader,self.path=reader,Path(path)
+        self.history=Path(history) if history is not None else None
 
-    def get(self,key_id,version):
-        if key_id!=self.key_id or type(version) is not int or version!=self.version:
-            raise reject()
+    def _anchor(self):
         key=self.reader(self.path,32)
         if type(key) is not bytes or len(key)!=32:
             raise reject()
         return key
+
+    @staticmethod
+    def rotation_witness(anchor,rotated):
+        if type(rotated) is not bytes or len(rotated)!=32 or rotated==anchor:
+            raise reject()
+        tag=hmac.new(_derive(anchor,b"rotation-continuity"),rotated,hashlib.sha256).hexdigest()
+        return {"schema":1,"key_id":"isolated-rotated-key","version":2,"proof":tag}
+
+    def _rotation(self):
+        if self.history is None:
+            return None
+        witness=self.history/".key-v2-continuity"
+        manifest=self.path.parent/"rotation.json"
+        # Legacy v1 is permitted ONLY in an unambiguously pre-rotation
+        # namespace. The independently durable witness prevents missing
+        # selection metadata from silently reverting to v1.
+        if not os.path.lexists(witness) and not os.path.lexists(manifest):
+            if os.path.lexists(self.path.parent/"test-key-v2"):
+                raise reject()
+            # Missing both rotation metadata files cannot silently adopt v1
+            # over an observed v2 intent. This is not rollback detection
+            # when all evidence itself has been deleted/restored together.
+            try:
+                for path in self.history.glob("*.intent"):
+                    saved=_strict_json(self.reader(path,4096))
+                    if type(saved) is not dict or saved.get("schema")!=2:
+                        raise reject()
+                    ctx=Context(**saved["context"])
+                    ctx.record()
+                    if ctx.key_version!=1:
+                        raise reject()
+            except (OSError,ValueError,TypeError,KeyError,RecursionError):
+                raise reject() from None
+            return None
+        try:
+            observed=_strict_json(self.reader(witness,4096))
+            state=_strict_json(self.reader(manifest,4096))
+            if (type(observed) is not dict or set(observed)!={"schema","key_id","version","proof"}
+                    or type(observed["schema"]) is not int or observed["schema"]!=1
+                    or observed["key_id"]!=self.rotated_id or type(observed["version"]) is not int
+                    or observed["version"]!=2 or type(observed["proof"]) is not str
+                    or not _SHA.fullmatch(observed["proof"])
+                    or type(state) is not dict or set(state)!={"schema","current","keys"}
+                    or type(state["schema"]) is not int or state["schema"]!=1
+                    or type(state["current"]) is not int or state["current"]!=2
+                    or type(state["keys"]) is not list or len(state["keys"])!=2):
+                raise reject()
+            mapping={}
+            for rec in state["keys"]:
+                if (type(rec) is not dict or set(rec)!={"key_id","version","status"}
+                        or not valid_key_reference(rec["key_id"],rec["version"])
+                        or rec["version"] in mapping or rec["status"] not in ("active","locked","revoked")):
+                    raise reject()
+                mapping[rec["version"]]=rec["status"]
+            if set(mapping)!={1,2}:
+                raise reject()
+            return observed,mapping
+        except (OSError,ValueError,TypeError,KeyError,RecursionError):
+            raise reject() from None
+
+    def get_decrypt_key(self,key_id,version):
+        if not valid_key_reference(key_id,version):
+            raise reject()
+        try:
+            anchor=self._anchor()
+            rotation=self._rotation()
+            if rotation is None:
+                if version!=1:
+                    raise reject()
+                return anchor
+            witness,states=rotation
+            if states[1]!="active" or states[version]!="active":
+                raise reject()
+            if version==1:
+                return anchor
+            key=self.reader(self.path.parent/"test-key-v2",32)
+            expected=self.rotation_witness(anchor,key)
+            if not hmac.compare_digest(witness["proof"],expected["proof"]):
+                raise reject()
+            return key
+        except (OSError,ValueError,TypeError,RecursionError):
+            raise reject() from None
+
+    def current_encrypt_key(self):
+        rotated=self._rotation() is not None
+        key_id,version=(self.rotated_id,2) if rotated else (self.key_id,1)
+        return KeyMaterial(key_id,version,self.get_decrypt_key(key_id,version))
+
+    def get(self,key_id,version):
+        return self.get_decrypt_key(key_id,version)
+
+    def assert_retirable(self,key_id,version):
+        """No destructive key operation. Conservatively retain all evidence."""
+        if not valid_key_reference(key_id,version) or version==1 or self.history is None:
+            raise reject()
+        # Pending, completed, malformed, and unknown states all retain the
+        # old key while a reference or unresolved durable artifact exists.
+        # This mock deliberately does not prove safe history compaction.
+        if list(self.history.iterdir()):
+            raise reject()
+        # This fixed two-generation experiment has no inactive generation
+        # with zero references and the mock has no deletion authority.
+        raise reject()
+
+
 
 
 class SourceFixture:
@@ -541,11 +711,11 @@ class SourceFixture:
         self.observed=None
         if worker_spec is not None:
             self.observed=self._observe_attempt(worker_spec)
-        self.provider=IsolatedKeyProvider(self._private,self.root/"vault"/"test-key")
+        self.provider=IsolatedKeyProvider(self._private,self.root/"vault"/"test-key",self.root/"envelopes")
         key=self.provider.get(self.provider.key_id,self.provider.version)
         self.key_digest=hashlib.sha256(key).digest()
         self._key_history(key,allow_empty=True)
-        self.lane = FixtureLane(self.root / "envelopes", key)
+        self.lane = FixtureLane(self.root / "envelopes", key,self.provider)
         self.ctx=self.payload=None
         # No ordinary native call can escape from the fixture.
         import resource_park
@@ -633,7 +803,7 @@ class SourceFixture:
         if not hmac.compare_digest(hashlib.sha256(current).digest(),self.key_digest):
             raise reject()
         self._key_history(current)
-        return FixtureLane(self.root/"envelopes",current)
+        return FixtureLane(self.root/"envelopes",current,self.provider)
 
     def _policy_digest(self):
         import resource_config as rc
@@ -715,6 +885,38 @@ class SourceFixture:
     def _wire(self,token,ctx):
         return self._wire_spec(token,ctx.kind,ctx.disk_mib,ctx.floor_gib,ctx.approval==PARK_APPROVAL)
 
+    def _invocation(self,spec):
+        # A worker invocation is itself uncertain execution evidence even
+        # if the native status lookup that follows never succeeds. Publish
+        # a denial-only marker before that lookup. No token alone authorizes
+        # execution. The exact native row/release/claim still gate launch.
+        token,kind,disk,floor,parked=spec
+        if type(token) is not str or not _TOKEN.fullmatch(token):
+            raise reject()
+        meta,digest=self._authority()
+        record={"schema":1,"token":token,"queue":meta["queue"],"queue_config":digest,
+                "kind":kind,"disk_mib":disk,"floor_gib":float(floor),"parked":parked}
+        try:
+            fd=os.open(self.root/"envelopes",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                st=os.fstat(fd)
+                if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700:
+                    raise reject()
+                handle=Store._open_new(fd,token+".invoked")
+                if (self.root/"fixture-stop-after-invocation-create").exists():
+                    os.close(handle)
+                    os._exit(75)
+                Store._write_private(handle,_json(record))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            raise reject() from None
+        # Simulated lost response AFTER both fsyncs only in this disposable
+        # namespace. The invocation fence remains; no automatic retry.
+        if (self.root/"fixture-unavailable-native-attempt").exists():
+            raise reject()
+
     def _observe_attempt(self,spec):
         # Before key lookup, after strict private endpoint and exact safe
         # native stub verification. This owner-only one-shot observation
@@ -725,6 +927,7 @@ class SourceFixture:
         token,kind,disk,floor,parked=spec
         if Path.cwd()!=self.root or not self.ad.valid_estimates(kind,disk,floor):
             raise reject()
+        self._invocation(spec)
         matches=[]
         for ident,row in self._raw()["tasks"].items():
             if token not in shlex.split(row["command"]):
@@ -864,8 +1067,7 @@ class SourceFixture:
     def _validate_context(self,ctx,row):
         ctx.record()
         if (ctx.manager_config!=self.rt.CONFIG.identity_digest or ctx.policy!=self._policy_digest()
-                or ctx.native_group!=row["group"] or ctx.key_id!=self.provider.key_id
-                or ctx.key_version!=self.provider.version
+                or ctx.native_group!=row["group"]
                 or not self.ad.valid_estimates(ctx.kind,ctx.disk_mib,ctx.floor_gib)):
             raise reject()
 
@@ -1016,12 +1218,14 @@ class SourceFixture:
                 raise reject()  # direct fixture has one deliberately bounded opaque request
             group=self.ad.GROUP[kind] if request_id is not None else self.ad.submit_group(kind,snap)
             self._establish_key()
-            self.ctx=self._current_lane().context(os.fsencode(request_id) if request_id is not None else FIXTURE_REQUEST,
+            lane=self._current_lane()
+            self.ctx=lane.context(os.fsencode(request_id) if request_id is not None else FIXTURE_REQUEST,
                     payload,self.rt.CONFIG.identity_digest,self._policy_digest(),
                     approval=PARK_APPROVAL if request_id is not None else APPROVAL,
                     kind=kind,disk=disk,floor=float(floor),group=group,
                     key_id=self.provider.key_id,key_version=self.provider.version,review_profile=review_profile,
                     cloud_ref_digest=ref_digest)
+            self.ctx=lane.select_key(self.ctx)
             self.payload=payload
             if request_id is not None:
                 ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)

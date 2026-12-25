@@ -38,7 +38,7 @@ def setup(q):
 
 
 def restart(q):
-    q.stop()
+    if q.child is not None:q.stop()
     D["scan"](q,GEN_CANARIES)
     q.start()
     orig = q.root / "worker-authority.json"
@@ -48,12 +48,12 @@ def restart(q):
     os.replace(fresh, orig)
 
 
-def invoke(q,action,expected_code=0,*,different=False,kind="build",disk=DISK):
+def invoke(q,action,expected_code=0,*,different=False,kind="build",disk=DISK,request_id=REQUEST_ID):
     submit=action=="--submit"
     args=[PYTHON,"-B",str(D["REPO"]/"resource-submit")]
     if submit:
         args += [kind,"--fixture-opaque","--label",GEN_LABEL,
-                 "--request-id",REQUEST_ID,"--disk-mib",str(disk),"--min-free-gib",str(FLOOR),
+                 "--request-id",request_id,"--disk-mib",str(disk),"--min-free-gib",str(FLOOR),
                  "--",PYTHON,"-B",str(POC["HERE"]),"--payload-generic",*map(os.fsdecode,GEN_ARGS)]
         if different:
             args[-1]="different-synthetic-payload"
@@ -61,7 +61,7 @@ def invoke(q,action,expected_code=0,*,different=False,kind="build",disk=DISK):
         args += ["audit","--fixture-opaque-tick"]
     env={**q.env,**{os.fsdecode(k):os.fsdecode(v) for k,v in GEN_ENV.items()}}
     result=subprocess.run(args,cwd=q.root/(GEN_CWD if submit else ""),env=env,capture_output=True,timeout=20)
-    D["absent_metadata"](result.stdout+result.stderr,GEN_CANARIES)
+    D["absent_metadata"](result.stdout+result.stderr,(*GEN_CANARIES,ROTATED_REQUEST.encode()))
     require(result.returncode==expected_code,"isolated keyed command exit mismatch")
     return result.stdout.strip().decode("ascii")
 
@@ -75,10 +75,10 @@ def rec(q, ident):
     return json.loads((q.root / "home/.local/state/resource-parked" / (ident + ".json")).read_text())
 
 
-def done(q, ident, created):
+def done(q, ident, created, count=1):
     row = q.status(ident, "Done", "Success")
     require(row["created_at"] == created, "terminal native identity changed")
-    require((q.root / "executions.txt").read_bytes() == b"executed\n",
+    require((q.root / "executions.txt").read_bytes() == b"executed\n"*count,
             "parked payload execution count changed")
     token = task_token(row)
     waiting = q.root / "home/.local/state/resource-waiting" / (token + ".json")
@@ -212,15 +212,128 @@ def unauthorized(q):
     D["scan"](q,GEN_CANARIES)
 
 
+ROTATED_REQUEST=REQUEST_ID+"-rotation-new"
+
+def rotation(q,dispatch_fault=False):
+    from resource_payload import IsolatedKeyProvider,FixtureLane,PayloadUnavailable
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    setup(q)
+    marker=q.root/"fixture-low-headroom";private_file(marker,b"low\n")
+    old=invoke(q,"--submit",kind="unit")
+    old_row=q.status(old,"Stashed");old_token=task_token(old_row)
+    original=rec(q,old)
+    vault=q.root/"vault";store=q.root/"envelopes"
+    anchor=D["read_private"](vault/"test-key",32)
+    rotated=AESGCM.generate_key(bit_length=256)
+    q.stop()
+    # Owner-prepared test-only rotation: no active worker/dispatcher, no
+    # host keychain. Durable witness precedes manifest publication.
+    lane=FixtureLane(store,anchor)
+    private_file(vault/"test-key-v2",rotated)
+    with lane.store._directory() as fd:
+        lane.store._publish_record(fd,".key-v2-continuity",json.dumps(
+            IsolatedKeyProvider.rotation_witness(anchor,rotated)).encode())
+    manifest=vault/"rotation.json"
+    active={"schema":1,"current":2,"keys":[
+        {"key_id":"isolated-test-key","version":1,"status":"active"},
+        {"key_id":"isolated-rotated-key","version":2,"status":"active"}]}
+    private_file(manifest,json.dumps(active).encode())
+    provider=IsolatedKeyProvider(D["read_private"],vault/"test-key",store)
+    require(provider.current_encrypt_key().version==2,"rotation selection not updated")
+    for version,keyid in ((1,"isolated-test-key"),(2,"isolated-rotated-key")):
+        try:provider.assert_retirable(keyid,version)
+        except PayloadUnavailable:pass
+        else:raise RuntimeError("retirement accepted while evidence exists")
+    restart(q)
+    require(invoke(q,"--submit",kind="unit")==old and len(q.tasks())==1
+            and rec(q,old)==original,"rotation changed old request identity")
+    invoke(q,"--submit",75,kind="unit",different=True)
+    invoke(q,"--submit",75,kind="unit",disk=DISK+1)
+    new=invoke(q,"--submit",kind="unit",request_id=ROTATED_REQUEST)
+    new_row=q.status(new,"Stashed");new_token=task_token(new_row)
+    require(new!=old and len(q.tasks())==2,"rotated request did not create unique job")
+    def keyref(token):
+        ctx=json.loads((store/(token+".bound")).read_text())["context"]
+        return ctx["key_id"],ctx["key_version"]
+    require(keyref(old_token)==("isolated-test-key",1)
+            and keyref(new_token)==("isolated-rotated-key",2),"new/old envelope key binding mismatch")
+    before=q.tasks();new_rec=rec(q,new)
+    if dispatch_fault:
+        (vault/"test-key-v2").write_bytes(AESGCM.generate_key(bit_length=256))
+        invoke(q,"--tick",75)
+        journal=q.root/"home/.local/state/resource-park-reconcile.json"
+        require(journal.is_file() and q.tasks()==before and not (q.root/"executions.txt").exists(),
+                "key failure during reconciliation lost HOLD")
+        evidence=journal.read_bytes()
+        (vault/"test-key-v2").write_bytes(rotated)
+        restart(q)
+        invoke(q,"--tick",75)
+        invoke(q,"--submit",75,kind="unit",request_id=ROTATED_REQUEST)
+        require(q.tasks()==before and journal.read_bytes()==evidence
+                and not (q.root/"executions.txt").exists(),"uncertain reconciliation retried after key restore")
+        q.stop();D["scan"](q,(*GEN_CANARIES,ROTATED_REQUEST.encode()))
+        return
+    # Unavailable current key cannot be silently replaced or retried.
+    for fault in ("locked","revoked","ambiguous","corrupt","unknown","wrong-key","missing-manifest"):
+        if fault in ("locked","revoked"):
+            altered=json.loads(json.dumps(active));altered["keys"][1]["status"]=fault
+            manifest.write_text(json.dumps(altered))
+        elif fault=="ambiguous":
+            altered=json.loads(json.dumps(active));altered["keys"][1]=altered["keys"][0]
+            manifest.write_text(json.dumps(altered))
+        elif fault=="corrupt":
+            manifest.write_bytes(b"{")
+        elif fault=="unknown":
+            altered={**active,"current":3};manifest.write_text(json.dumps(altered))
+        elif fault=="wrong-key":
+            (vault/"test-key-v2").write_bytes(AESGCM.generate_key(bit_length=256))
+        else:manifest.unlink()
+        invoke(q,"--submit",75,kind="unit",request_id=ROTATED_REQUEST)
+        require(q.tasks()==before and rec(q,old)==original and rec(q,new)==new_rec
+                and not (q.root/"executions.txt").exists(),"invalid key metadata granted enqueue/retry")
+        if manifest.exists():manifest.write_text(json.dumps(active))
+        else:private_file(manifest,json.dumps(active).encode())
+        (vault/"test-key-v2").write_bytes(rotated)
+    restart(q)
+    require(invoke(q,"--submit",kind="unit")==old
+            and invoke(q,"--submit",kind="unit",request_id=ROTATED_REQUEST)==new
+            and len(q.tasks())==2,"two-generation request recovery changed ids")
+    marker.unlink()
+    first=invoke(q,"--tick")
+    require(first in (old,new),"no original task released")
+    initial={old:old_row,new:new_row}
+    first_result=done(q,first,initial[first]["created_at"])
+    second=invoke(q,"--tick")
+    require(second in (old,new) and second!=first,"second generation not dispatched")
+    second_result=done(q,second,initial[second]["created_at"],count=2)
+    results={first:first_result,second:second_result}
+    restart(q)
+    require(invoke(q,"--submit",kind="unit")==old
+            and invoke(q,"--submit",kind="unit",request_id=ROTATED_REQUEST)==new
+            and invoke(q,"--tick")=="" and len(q.tasks())==2,"completed rotation request replayed")
+    state=q.root/"home/.local/state/resource-outcomes"
+    for ident,token in ((old,old_token),(new,new_token)):
+        q.cli("restart","--in-place","--stashed",ident);q.status(ident,"Stashed")
+        q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
+        require(json.loads((state/(token+"-exit.json")).read_text())==results[ident],
+                "original rotation result changed on native restart")
+    require((q.root/"executions.txt").read_bytes()==b"executed\n"*2,"rotation replay executed payload")
+    q.stop()
+    D["scan"](q,(*GEN_CANARIES,ROTATED_REQUEST.encode()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pueue", required=True)
     parser.add_argument("--pueued", required=True)
     args = parser.parse_args()
-    for scenario in (ordinary, lost_add, lost_enqueue, unauthorized):
+    for scenario in (ordinary, lost_add, lost_enqueue, unauthorized, rotation):
         with POC["queue"](POC["executable"](args.pueue), POC["executable"](args.pueued)) as q:
             scenario(q)
         print("Keyed park fixture PASS: " + scenario.__name__, flush=True)
+    with POC["queue"](POC["executable"](args.pueue),POC["executable"](args.pueued)) as q:
+        rotation(q,dispatch_fault=True)
+    print("Keyed park fixture PASS: rotated key reconciliation HOLD",flush=True)
 
 
 if __name__ == "__main__":

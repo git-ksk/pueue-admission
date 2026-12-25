@@ -216,7 +216,7 @@ def scan(q,manifest=None):
 def deploy(q,case):
     manifest=setup(q,"deploy")
     original_manifest=manifest.read_bytes()
-    parked_cases=("drift","missing-sdk","replaced-sdk","missing-key","tamper")
+    parked_cases=("drift","missing-sdk","replaced-sdk","missing-key","tamper","invocation-create","unavailable-attempt")
     if case in parked_cases:
         q.cli("pause","--group","heavy","--wait")
     if case=="headroom":
@@ -245,21 +245,36 @@ def deploy(q,case):
         elif case=="tamper":
             saved_cipher=sealed.read_bytes()
             sealed.write_bytes(saved_cipher[:-1]+bytes([saved_cipher[-1]^1]))
+        elif case in ("invocation-create","unavailable-attempt"):
+            fault_name={"invocation-create":"fixture-stop-after-invocation-create",
+                        "unavailable-attempt":"fixture-unavailable-native-attempt"}[case]
+            private_file(q.root/fault_name,b"halt\n")
         q.cli("start","--group","heavy")
     if case in (*parked_cases,"headroom"):
         row=q.status(ident,"Done",{"Failed":75})
         state=q.root/"home/.local/state";store=q.root/"envelopes"
         observed=store/(token+".attempt-observed");entry=store/(token+".entered")
-        require(observed.is_file() and not (q.root/"executions.txt").exists()
+        invoked=store/(token+".invoked")
+        early=case in ("invocation-create","unavailable-attempt")
+        require(invoked.is_file() and observed.is_file()==(not early) and not (q.root/"executions.txt").exists()
                 and not (store/(token+".claimed")).exists()
                 and not (state/"resource-outcomes"/(token+"-exit.json")).exists()
                 and not (state/"resource-outcomes"/(token+"-launch.json")).exists(),
                 "prelaunch failure did not leave conservative observed fence")
-        observation=json.loads(observed.read_text())
-        require(observation["task"]==ident and observation["created_at"]==row["created_at"]
-                and observation["native_start"]==row["status"]["Done"]["start"],"observed native attempt mismatch")
+        if not early:
+            observation=json.loads(observed.read_text())
+            require(observation["task"]==ident and observation["created_at"]==row["created_at"]
+                    and observation["native_start"]==row["status"]["Done"]["start"]
+                    and observation["native_enqueued_at"]==row["status"]["Done"]["enqueued_at"],
+                    "observed native attempt mismatch")
+        elif case=="invocation-create":
+            require(invoked.read_bytes()==b"","partial invocation fence unexpectedly complete")
+        else:
+            require(json.loads(invoked.read_text())["token"]==token,"invocation marker identity mismatch")
         require(entry.exists()==(case in ("drift","headroom")), "entry fence did not match release check")
-        prior=observed.read_bytes();prior_entry=entry.read_bytes() if entry.exists() else None
+        prior=observed.read_bytes() if observed.exists() else None
+        prior_entry=entry.read_bytes() if entry.exists() else None
+        prior_invoked=invoked.read_bytes()
         release=store/(token+".release");prior_release=release.read_bytes()
         # Restore the exact prior state, then exercise native in-place
         # restart after entry/pre-auth denial. No new release or spawn.
@@ -274,11 +289,15 @@ def deploy(q,case):
             private_file(key,saved_key)
         if saved_cipher is not None:
             sealed.write_bytes(saved_cipher)
+        if early:(q.root/fault_name).unlink()
         q.cli("restart","--in-place","--stashed",ident); q.status(ident,"Stashed")
         q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
         require(not (q.root/"executions.txt").exists() and not (store/(token+".claimed")).exists()
-                and observed.read_bytes()==prior and release.read_bytes()==prior_release
-                and (entry.read_bytes() if entry.exists() else None)==prior_entry,
+                and (observed.read_bytes() if observed.exists() else None)==prior
+                and invoked.read_bytes()==prior_invoked and release.read_bytes()==prior_release
+                and (entry.read_bytes() if entry.exists() else None)==prior_entry
+                and not (state/"resource-outcomes"/(token+"-launch.json")).exists()
+                and not (state/"resource-outcomes"/(token+"-exit.json")).exists(),
                 "restored condition allowed native replay or modified original entry")
         invoke(q,"deploy",want=75)
         require(len(q.tasks())==1,"deploy resubmitted after terminal hold")
@@ -314,7 +333,7 @@ def main():
     with POC["queue"](client,daemon) as q:review(q)
     for case in ("false-marker","missing-marker","reserved-label"):
         with POC["queue"](client,daemon) as q:malformed_wire(q,case)
-    for case in ("success","failure","drift","headroom","missing-sdk","replaced-sdk","missing-key","tamper"):
+    for case in ("success","failure","drift","headroom","missing-sdk","replaced-sdk","missing-key","tamper","invocation-create","unavailable-attempt"):
         with POC["queue"](client,daemon) as q:deploy(q,case)
 
 
