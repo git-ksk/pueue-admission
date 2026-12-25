@@ -211,6 +211,30 @@ class PayloadOutcome(unittest.TestCase):
         self.done(75)
         self.assertEqual(self.status()["payload_state"],"UNKNOWN")
 
+    def test_last_health_check_follows_native_recheck(self):
+        marker=self.root/"never-run-after-health-change"
+        events=[]
+        def native():
+            events.append("native")
+        def config():
+            events.append("config")
+        def final(*args):
+            events.append("health")
+            if events.count("health")==2:
+                self.assertEqual(events[-3:],["native","config","health"])
+                raise rt.Deferred("fixture fence changed during native observation")
+        with patch.object(rt,"ensure_current_config",side_effect=config),patch.object(rt,"final_admission",side_effect=final):
+            with rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+                with self.assertRaises(rt.Deferred):
+                    rt.supervise([sys.executable,"-c","open(%r,'w').close()"%str(marker)],
+                                 self.slot,fd,gate,task=TASK,created=CREATED,
+                                 payload_identity=self.receipt,verify_payload_identity=native)
+        self.assertEqual(events.count("health"),2)
+        self.assertFalse(marker.exists())
+        self.assertFalse(rt.lease_path(self.slot).exists())
+        self.done(75)
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+
     def test_original_leader_birth_sample_precedes_reap_and_pid_reuse(self):
         from unittest.mock import Mock
         child=Mock(pid=123,returncode=0)

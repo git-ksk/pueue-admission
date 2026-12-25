@@ -359,9 +359,11 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                 base['launch_id']=attempt['launch_id']
                 # Persist the identity before spawn; keep existing launch fence.
                 write_lease(path,base);sync_directory(path.parent)
+                # Native state observation may block on its client. Keep the
+                # existing config/health/fence sample nearest the actual spawn.
+                if verify_payload_identity is not None:verify_payload_identity()
                 ensure_current_config()
                 final_admission(path,admitted_leases)
-                if verify_payload_identity is not None:verify_payload_identity()
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
