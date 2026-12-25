@@ -1327,6 +1327,25 @@ class ProtectedFixtureEndpoint(ConfiguredEndpoint):
                 raise reject()
         return True
 
+    def output_settings(self):
+        marker=self.root/"fixture-output-v5"
+        if not os.path.lexists(marker):
+            if any(os.path.lexists(self.root/name) for name in ("output-control","output-exports")):raise reject()
+            return None
+        from resource_output import OutputPolicy,ensure_dir
+        mode=self.private(marker,64)
+        if mode not in (b"output-v5\n",b"output-v5-small\n"):raise reject()
+        control=ensure_dir(self.root/"output-control")
+        exports=ensure_dir(self.root/"output-exports")
+        def fixture_clock():
+            import time
+            path=self.root/"fixture-output-clock"
+            if not os.path.lexists(path):return time.time()
+            raw=self.private(path,32).decode("ascii")
+            if not re.fullmatch(r"[1-9][0-9]{0,11}",raw):raise reject()
+            return int(raw)
+        return OutputPolicy(budget=65536 if mode==b"output-v5-small\n" else 32*1024*1024),control,exports,fixture_clock
+
     def sample(self,ad):return self.fixture.sample()
 
     def parallel_sample(self):

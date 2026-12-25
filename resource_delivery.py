@@ -752,8 +752,25 @@ class NativeDelivery:
     def deploy_launch(self,argv):
         return self.endpoint.deploy_launch(argv,self.prepared,self.ctx)
 
+    def output_service(self):
+        from resource_output import OutputService
+        settings=self.endpoint.output_settings()
+        if settings is None:raise reject()
+        return OutputService(self,*settings)
+
     def diagnostics(self):
-        return ProtectedCapture(self.diagnostic_root,self.lane,self.bound,self.attempt)
+        from resource_output import OutputControl,UnavailableControl
+        try:
+            settings=self.endpoint.output_settings()
+            if settings is None:
+                return ProtectedCapture(self.diagnostic_root,self.lane,self.bound,self.attempt)
+            policy,root,_,clock=settings
+            control=OutputControl(root,self.diagnostic_root,self.lane,policy,clock)
+        except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError):
+            # Unknown optional output policy never falls back to unapproved
+            # retention and never changes the child launch/exit contract.
+            control=UnavailableControl()
+        return ProtectedCapture(self.diagnostic_root,self.lane,self.bound,self.attempt,control)
 
     def diagnostics_authorized(self,capture):
         return type(capture) is ProtectedCapture and capture.vault.bound==self.bound and capture.vault.attempt==self.attempt
@@ -871,6 +888,10 @@ class ConfiguredEndpoint:
             stdin=self.subprocess.DEVNULL,capture_output=True,timeout=4)
         if result.returncode:raise reject()
         return result.stdout
+
+    def output_settings(self):
+        # No production retention or export activation in this candidate.
+        return None
 
     def legacy_preflight(self,kind,label,cmd,cwd):
         pass

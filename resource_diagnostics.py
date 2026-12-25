@@ -19,7 +19,7 @@ _STREAMS=("stdout","stderr")
 
 
 class DiagnosticWriter:
-    def __init__(self,root,lane_reader,bound,attempt):
+    def __init__(self,root,lane_reader,bound,attempt,control=None):
         if type(bound) is not ManagedAttempt:raise reject()
         self.root=root
         self.lane_reader=lane_reader
@@ -27,6 +27,7 @@ class DiagnosticWriter:
         self.attempt=attempt
         self.identity=attempt_record(bound.native,attempt)
         self.key_pin=None
+        self.control=control
 
     def _key(self):
         lane=self.lane_reader()
@@ -45,6 +46,7 @@ class DiagnosticWriter:
         return _MAGIC+nonce+AESGCM(key).encrypt(nonce,_json(record),self._aad(channel))
 
     def publish(self,records):
+        if self.control is not None:return self.control.publish_capture(self,records)
         key=self._key();store=PrivateRecords(self.root)
         expires=time.time()+TTL;hashes={};statuses={}
         for channel in _STREAMS:
@@ -165,5 +167,5 @@ class CaptureCore:
 
 
 class ProtectedCapture(CaptureCore):
-    def __init__(self,root,lane_reader,bound,attempt):
-        super().__init__(DiagnosticWriter(root,lane_reader,bound,attempt))
+    def __init__(self,root,lane_reader,bound,attempt,control=None):
+        super().__init__(DiagnosticWriter(root,lane_reader,bound,attempt,control))

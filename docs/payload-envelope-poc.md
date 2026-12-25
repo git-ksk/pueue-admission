@@ -661,3 +661,55 @@ same-UID hostile access, complete namespace rollback, actual Keychain ACL
 or live service/application acceptance. Actual SDK identity across worker
 processes and the live endpoint/configuration are separately unaccepted.
 The candidate is not a release.
+
+### Explicit output access and bounded retention candidate (source-only)
+
+The packaged `resource-output` command is **unavailable by default**;
+there is no installed authorization or Keychain activation. An optional
+source fixture policy emits a separately versioned v5 authenticated
+index and stream records, preserving the older v4 capture format.
+The candidate policy retains at most 16 KiB per stream (original byte
+count and completeness separately authenticated), expires after seven
+days, and has a cooperative 32 MiB encrypted diagnostic storage budget.
+The synthetic smaller budget tests refusal without eviction. Neither
+budget nor TTL is an approved live service policy.
+
+Only an exact native Done incarnation and enqueue/start pair, matching
+managed claim, authenticated entered/context/key generation, terminal
+waiting receipt, launch and actual child outcome, and no unresolved own
+lease/emergency qualify for access. Every stream and complete index
+must authenticate and match its digest. Incomplete, expired, replaced,
+orphaned, partially pruned and unknown outputs hold. Older v4 outputs
+are not opened, adopted, migrated or removed by the v5 command.
+The one-time authorization is scoped to the owner, deployment, native
+attempt, action, stream and safe destination basename and expires within
+120 seconds. Approval issuance exists only in the non-packaged
+synthetic fixture; the generic CLI itself cannot grant access.
+
+Explicit export is to the designated private owner-only directory,
+0600 exclusive atomic publication and never stdout, shell history,
+native logs or telemetry. No overwrite of an existing destination.
+An explicitly authorized binary export intentionally contains plaintext
+and is the only such delivery artifact; cleanup/retention of requested
+exports needs a separate operator decision. The fixture checks the
+exact bytes, removes its own output, then scans all ordinary media.
+The CLI prints only a fixed structured state.
+
+The shared private access lock serializes capture publication, access
+and explicit expiry pruning; the authenticated wall-clock watermark
+holds on rollback or uncertainty. Storage pressure disables new
+diagnostic publication without evicting existing evidence or replacing
+the workload's exit observation. Exact expiry pruning authenticates
+all three records and the terminal attempt, persists a one-shot
+authorization and prune intent before modification, unlinks only the
+three bound diagnostic records with directory sync, then records a
+permanent tombstone. Interrupted or partially removed records require
+operator reconciliation, not automatic retry. The manager's intent,
+claim, lease/history, outcome, identity and encryption key records
+are not deleted; old-key retirement remains denied.
+
+This is a cooperative owner-private namespace and source-only mock
+authority, not a security boundary against the same UID, an arbitrary
+host process, host-wide backup rollback, or live Keychain policy.
+Global retention/capacity/authorization policy, actual installed
+access and maintenance approval remain separate release gates.
