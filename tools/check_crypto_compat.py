@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from resource_payload import Binding,Payload,Store,_derive,PayloadUnavailable
+from resource_payload_fixture import Binding,Payload,Store,_derive,PayloadUnavailable
 import cryptography
 
 mode,root,direction,version=sys.argv[1:]

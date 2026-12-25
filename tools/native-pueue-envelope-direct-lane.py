@@ -17,8 +17,8 @@ import traceback
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from resource_payload import Binding, Payload
-from resource_payload import FixtureLane, BoundAttempt, KIND, DISK, FLOOR, APPROVAL, PARK_APPROVAL, FIXTURE_REQUEST, reject
+from resource_payload_fixture import Binding, Payload
+from resource_payload_fixture import FixtureLane, BoundAttempt, KIND, DISK, FLOOR, APPROVAL, PARK_APPROVAL, FIXTURE_REQUEST, reject
 
 HERE = Path(__file__).resolve()
 REPO = HERE.parents[1]
@@ -82,8 +82,8 @@ def scan(q,extra=(),source_files=()):
         absent_metadata(raw,extra)
 
 
-def scenario(q, wrong_key=False, no_release=False, cancelled=False, claim_crash=False):
-    setup(q)
+def scenario(q, wrong_key=False, no_release=False, cancelled=False, claim_crash=False, prepare=setup):
+    prepare(q)
     marker = q.root / "fixture-low-headroom"
     private_file(marker, b"low\n")
     argv = [PYTHON, "-B", str(REPO / "resource-submit"), "build", "--label", LABEL,

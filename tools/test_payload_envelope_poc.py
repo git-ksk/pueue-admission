@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from resource_payload import Binding, Payload, PayloadUnavailable, Store
+from resource_payload_fixture import Binding, Payload, PayloadUnavailable, Store
 
 
 class EnvelopeTests(unittest.TestCase):

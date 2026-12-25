@@ -215,7 +215,7 @@ def unauthorized(q):
 ROTATED_REQUEST=REQUEST_ID+"-rotation-new"
 
 def rotation(q,dispatch_fault=False):
-    from resource_payload import IsolatedKeyProvider,FixtureLane,PayloadUnavailable
+    from resource_payload_fixture import IsolatedKeyProvider,FixtureLane,PayloadUnavailable
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     setup(q)
     marker=q.root/"fixture-low-headroom";private_file(marker,b"low\n")
@@ -309,7 +309,7 @@ def rotation(q,dispatch_fault=False):
     require(second in (old,new) and second!=first,"second generation not dispatched")
     second_result=done(q,second,initial[second]["created_at"],count=2)
     results={first:first_result,second:second_result}
-    from resource_payload import Binding,BoundAttempt,decode_context
+    from resource_payload_fixture import Binding,BoundAttempt,decode_context
     from resource_payload_diagnostics import DiagnosticVault
     import time
     for ident,token in ((old,old_token),(new,new_token)):

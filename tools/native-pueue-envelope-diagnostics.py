@@ -14,7 +14,7 @@ import traceback
 
 HERE=Path(__file__).resolve();REPO=HERE.parents[1]
 sys.path.insert(0,str(REPO))
-from resource_payload import Binding,BoundAttempt,decode_context,IsolatedKeyProvider,PayloadUnavailable,SourceFixture
+from resource_payload_fixture import Binding,BoundAttempt,decode_context,IsolatedKeyProvider,PayloadUnavailable,SourceFixture
 from resource_payload_diagnostics import DiagnosticVault,PREFIX
 P=runpy.run_path(str(HERE.with_name("native-pueue-envelope-park-lane.py")))
 D=P["D"];POC=P["POC"];require,private_file=P["require"],P["private_file"]

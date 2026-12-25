@@ -11,7 +11,7 @@ import time
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from resource_payload import Store,_derive,_json,_strict_json,attempt_record,reject
+from resource_payload_fixture import Store,_derive,_json,_strict_json,attempt_record,reject
 
 PREFIX=16*1024
 MAX_TOTAL=(1<<63)-1

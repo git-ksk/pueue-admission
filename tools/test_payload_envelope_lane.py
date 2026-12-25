@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from resource_payload import Binding, Payload, PayloadUnavailable
-from resource_payload import BoundAttempt, FixtureLane
+from resource_payload_fixture import Binding, Payload, PayloadUnavailable
+from resource_payload_fixture import BoundAttempt, FixtureLane
 
 
 class DirectLaneTests(unittest.TestCase):
@@ -88,7 +88,7 @@ class DirectLaneTests(unittest.TestCase):
             open_file.assert_not_called()
 
     def test_park_context_is_not_direct_authority(self):
-        from resource_payload import PARK_APPROVAL
+        from resource_payload_fixture import PARK_APPROVAL
         ctx = self.lane.context(b"test-request", self.payload, "a"*64, "b"*64, approval=PARK_APPROVAL)
         self.assertNotEqual(ctx, self.context)
         self.lane.reserve(ctx, self.native.token)
@@ -103,7 +103,7 @@ class DirectLaneTests(unittest.TestCase):
         self.lane.bind_stashed(BoundAttempt(self.native, actual), self.payload)
         with self.assertRaises(PayloadUnavailable):
             self.lane.inspect(self.bound)
-        from resource_payload import PARK_APPROVAL
+        from resource_payload_fixture import PARK_APPROVAL
         with self.assertRaises(PayloadUnavailable):
             replace(actual, approval=PARK_APPROVAL).record()
 
@@ -122,7 +122,7 @@ class DirectLaneTests(unittest.TestCase):
             self.lane.verify_release(self.bound)
 
     def test_key_change_during_projection_is_held_before_claim(self):
-        from resource_payload import SourceFixture, IsolatedKeyProvider
+        from resource_payload_fixture import SourceFixture, IsolatedKeyProvider
         from types import SimpleNamespace
         import hashlib
         fixture=SourceFixture.__new__(SourceFixture)
@@ -158,7 +158,7 @@ class DirectLaneTests(unittest.TestCase):
 
 
     def test_route_authority_metadata_is_bound(self):
-        from resource_payload import PARK_APPROVAL
+        from resource_payload_fixture import PARK_APPROVAL
         profile=replace(self.context,kind="review",native_group="cloud-review",review_profile="astra-readonly")
         profile.record()
         with self.assertRaises(PayloadUnavailable):
@@ -174,7 +174,7 @@ class DirectLaneTests(unittest.TestCase):
 
 
     def test_first_native_entry_is_fenced_and_authenticated(self):
-        from resource_payload import attempt_record, _json
+        from resource_payload_fixture import attempt_record, _json
         first=("2026-12-25T11:00:01+00:00","2026-12-25T11:00:02+00:00")
         second=("2026-12-25T11:00:03+00:00","2026-12-25T11:00:04+00:00")
         self.lane.reserve(self.context,self.native.token)
@@ -201,7 +201,7 @@ class RotationTests(unittest.TestCase):
     # Keep the parent test fixture independent: only the rotation-specific
     # tests here use the two-generation mock provider.
     def test_generation_selection_and_old_request_identity(self):
-        from resource_payload import IsolatedKeyProvider, Store, SourceFixture, _derive, _json
+        from resource_payload_fixture import IsolatedKeyProvider, Store, SourceFixture, _derive, _json
         import json
         vault=self.root.parent/"vault";vault.mkdir(mode=0o700)
         anchor=vault/"test-key";anchor.write_bytes(self.key);anchor.chmod(0o600)
@@ -264,7 +264,7 @@ class RotationTests(unittest.TestCase):
             provider.current_encrypt_key()  # orphan encrypted/claim evidence
 
     def test_invocation_fsync_uncertainty_holds(self):
-        from resource_payload import SourceFixture
+        from resource_payload_fixture import SourceFixture
         import os
         fixture=SourceFixture.__new__(SourceFixture)
         fixture.root=self.root.parent
@@ -289,7 +289,7 @@ class RotationTests(unittest.TestCase):
             self.assertFalse((self.root/(token+".claimed")).exists())
 
     def test_legacy_history_requires_exact_remaining_record_pairs(self):
-        from resource_payload import IsolatedKeyProvider, SourceFixture
+        from resource_payload_fixture import IsolatedKeyProvider, SourceFixture
         import os
         vault=self.root.parent/"vault";vault.mkdir(mode=0o700)
         key=vault/"test-key";key.write_bytes(self.key);key.chmod(0o600)
@@ -311,7 +311,7 @@ class RotationTests(unittest.TestCase):
         with self.assertRaises(PayloadUnavailable):provider.current_encrypt_key()
 
     def test_raw_context_requires_all_explicit_fields(self):
-        from resource_payload import decode_context,_json
+        from resource_payload_fixture import decode_context,_json
         import json
         raw=self.context.record()
         self.assertEqual(decode_context(raw),self.context)
@@ -332,7 +332,7 @@ class RotationTests(unittest.TestCase):
             for p,data in originals.items():p.write_bytes(data)
 
     def test_typed_context_and_intent_cannot_use_numeric_equivalence(self):
-        from resource_payload import _json
+        from resource_payload_fixture import _json
         import json
         self.lane.reserve(self.context,self.native.token)
         self.lane.bind_stashed(self.bound,self.payload)
@@ -350,7 +350,7 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(self.lane.bound_attempt(self.native),self.bound)
 
     def test_diagnostic_key_continuity_and_orphan_history(self):
-        from resource_payload import IsolatedKeyProvider,SourceFixture,_json
+        from resource_payload_fixture import IsolatedKeyProvider,SourceFixture,_json
         from resource_payload_diagnostics import DiagnosticVault
         vault=self.root.parent/"vault";vault.mkdir(mode=0o700)
         diag=self.root.parent/"diagnostics";diag.mkdir(mode=0o700)

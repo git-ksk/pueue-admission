@@ -20,7 +20,7 @@ import traceback
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from resource_payload import Binding, Payload, PayloadUnavailable, Store
+from resource_payload_fixture import Binding, Payload, PayloadUnavailable, Store
 
 HERE = Path(__file__).resolve()
 PYTHON = os.path.abspath(sys.executable)  # Keep the disposable venv.
@@ -376,7 +376,7 @@ def generic_payload(args,diagnostics=False):
 
 
 def fake_route(action,args):
-    from resource_payload import (FIXTURE_REVIEW_PROMPT,FIXTURE_DEPLOY_SERVICE,
+    from resource_payload_fixture import (FIXTURE_REVIEW_PROMPT,FIXTURE_DEPLOY_SERVICE,
                                   FIXTURE_DEPLOY_PROJECT,FIXTURE_DEPLOY_REGION)
     import time
     cwd=Path.cwd();root=cwd.parent

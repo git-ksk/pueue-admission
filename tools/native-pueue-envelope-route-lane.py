@@ -15,7 +15,7 @@ import traceback
 HERE=Path(__file__).resolve()
 REPO=HERE.parents[1]
 sys.path.insert(0,str(REPO))
-from resource_payload import (FIXTURE_REVIEW_PROMPT,FIXTURE_DEPLOY_SERVICE,NATIVE_LABEL,
+from resource_payload_fixture import (FIXTURE_REVIEW_PROMPT,FIXTURE_DEPLOY_SERVICE,NATIVE_LABEL,
                               FIXTURE_DEPLOY_PROJECT,FIXTURE_DEPLOY_REGION,FixtureLane)
 D=runpy.run_path(str(HERE.with_name("native-pueue-envelope-direct-lane.py")))
 POC=D["POC"]
@@ -118,7 +118,7 @@ def legacy_entry(args):
     # Never route a real legacy task or a different command through this
     # harness. The actual existing worker observes the real private daemon
     # via the source adapter and uses its real Guard for host checks.
-    from resource_payload import SourceFixture
+    from resource_payload_fixture import SourceFixture
     import resource_runtime as rt
     import resource_admission as ad
     cwd=Path.cwd();root=cwd.parent
@@ -166,7 +166,7 @@ def review(q):
     # The readonly lease is keyed rather than the old unkeyed prompt digest.
     raw_row=dict(running)
     data=json.loads((q.root/"envelopes"/(token+".bound")).read_text())
-    from resource_payload import Binding,BoundAttempt,Context
+    from resource_payload_fixture import Binding,BoundAttempt,Context
     bound=BoundAttempt(Binding(**data["native"]),Context(**data["context"]))
     lane=FixtureLane(q.root/"envelopes",D["read_private"](q.root/"vault"/"test-key",32))
     p=lane.inspect(bound)

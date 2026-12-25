@@ -278,6 +278,8 @@ assert Path(cryptography.__file__).resolve().is_relative_to(active/'deps')
         ans=subprocess.run([PYTHON,"-I","-B","-c",loader,str(new),str(fake),lane],
                            cwd=new,env={"HOME":str(home),"PATH":"/usr/bin:/bin"},capture_output=True,timeout=30)
         require(ans.returncode==0,"mixed interpreter dependency guard failed")
+    require((new/"resource_payload.py").is_file() and not (new/"resource_payload_fixture.py").exists()
+            and not (new/"resource_payload_diagnostics.py").exists(),"fixture adapter shipped in managed artifact")
     q.start();owned_client(q,home)
     require(q.status(ident,"Done","Success")==terminal and q.status(manual,"Stashed")==manual_initial
             and q.status(direct,"Done","Success")==final_direct,

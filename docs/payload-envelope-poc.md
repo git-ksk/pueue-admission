@@ -523,3 +523,60 @@ shell/process histories, arbitrary child-owned logs, unobserved backups
 or all transforms. Production parallel, real deployment, scoped
 custody, identity-anchor retirement, installer/crypto packaging (#38)
 and final actual installed acceptance remain HOLD; #41 is not closed.
+
+## Common managed v4 core checkpoint (production activation still disabled)
+
+The historical v3 source-only format is now confined to the non-packaged
+`resource_payload_fixture.py` adapter (and its fixture diagnostics module).
+The old codec, HKDF domain, native AAD, envelope header and evidence readers
+remain unchanged for that test contract. The new installed artifact contains
+only the common private-record, AEAD and managed delivery core in
+`resource_payload.py`; it does not contain the fixture adapters or their
+activation/key/fault hooks. Installed routes and source invocations outside the explicit
+private harness still reject fixture activation. There is no installed protected-route flag yet.
+
+Managed v4 binds an explicit owner/application/deployment scope, opaque
+identity-key reference and distinct encryption generation reference,
+request alias and HMAC payload proof, generation commitment, typed route,
+class/group, estimates, configuration and policy digests, protected approval
+context, readonly profile, reference-manifest digest and parallel
+primary/child binding digests, plus the exact native queue/token/task/birth
+identity. Route metadata is not an admission bypass or a new execution
+authority: producer release and worker claim require an injected authority,
+and the actual route must apply the existing resource, config, lease,
+approval, native-attempt and final admission checks. Unavailable custody and
+authority default to HOLD; no OS key lookup or generation occurs by import.
+
+A scoped HKDF identity domain derives independent alias, payload,
+registration, authorization, telemetry and metadata-authentication keys.
+The encryption generation key must be distinct from the identity key by
+both identity and bytes. AEAD uses a separate scoped domain, and the v4
+header and AAD cannot be read as v3. The owner-only metadata has authenticated
+name/context records, immutable intent, bound, release and entry receipts,
+durable generation witnesses, and a one-shot claim. Old accepted requests
+retain their original encryption generation under rotation; new requests
+use the current one. A lost or replaced generation, missing continuity,
+unknown metadata, uncertain reservation or an old native attempt must hold
+rather than be silently re-encrypted, re-registered or replayed. Identity
+keys can outlive encryption generations. The custody interface separates
+read operations from create/rotate/retire. This checkpoint conservatively
+retains every generation because complete route/output references and
+authorized retirement have not been accepted; it performs no destructive
+retirement and makes no claim about an actual Keychain implementation.
+
+An explicit disposable file-backed mock exercises real source
+`resource-submit` direct and keyed park admission/worker entry with the v4
+core. Its private owner test marker and scoped mock key files are not
+production configuration. Existing v3 route/rotation/output fixtures remain
+the compatibility gate. The v4 native test covers same-ID/no-duplicate,
+old/new generation selection after isolated daemon restart, exact native
+outcome and lease state, no replay and observed native/manager canaries.
+The common codec tests cover all typed route contexts, but actual v4
+legacy/readonly/deploy/Cloud Run/parallel transport is **not** accepted by
+these tests. The v4 seam still uses the narrow harmless direct/park source
+adapter. Its diagnostics are the earlier isolated bounded capture, not an
+authorized production viewer or retention policy. Whole-directory rollback,
+malicious same-UID changes, atomic revocation and real OS key ACLs remain
+outside these fixtures. No live install, daemon, key, API, policy or default
+path changes; #41 stays open until all actual routes, output custody,
+maintenance and live acceptance are complete.

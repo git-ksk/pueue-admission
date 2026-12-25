@@ -27,7 +27,7 @@ LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config
                 "resource_ledger.py","resource_m1_dispatch.py","resource_markers.py","resource_park.py",
                 "resource_platform.py","resource_recovery.py","resource_runtime.py","resource_waiting.py")
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py",
-    "resource_payload_diagnostics.py","install.py","LICENSE","requirements-encryption-macos-arm64.txt")
+    "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,
@@ -346,12 +346,12 @@ def selfcheck(folder):
     import cryptography,cffi,pycparser,_cffi_backend
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.backends.openssl.backend import backend
-    from resource_payload import _derive
+    from resource_payload import derive_key
     for m in (cryptography,cffi,pycparser,_cffi_backend):
         if not Path(m.__file__).resolve().is_relative_to(folder/"deps"):raise stop()
     for meta in WHEELS.values():
         if md.version(meta["name"])!=meta["version"]:raise stop()
-    key=_derive(b"a"*32,b"isolated-package-selfcheck");nonce=b"n"*12
+    key=derive_key(b"a"*32,b"isolated-package-selfcheck");nonce=b"n"*12
     cipher=AESGCM(key)
     sealed=cipher.encrypt(nonce,b"synthetic",b"fixture")
     if cipher.decrypt(nonce,sealed,b"fixture")!=b"synthetic":raise stop()
