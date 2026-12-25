@@ -95,6 +95,7 @@ def own(s,kind,token):
     if len(matches)!=1 or matches[0][1].get('group')!=os.environ.get('PUEUE_GROUP'):raise rt.Deferred('cannot identify v2 task')
     return matches[0]
 def snapshot():
+    if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.sample()
     try:
         pressure=HOST.pressure()
         return HOST.disk_free_bytes()/2**30,pressure,HOST.load_averages()[:2]

@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-MAGIC = b"pueue-payload-poc-v1\0"
+MAGIC = b"pueue-payload-poc-v2\0"
 NONCE_SIZE = 12
 MAX_RECORD = 256 * 1024
 _HEX32 = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -72,6 +72,7 @@ class Payload:
     argv: tuple
     cwd: bytes
     env: dict
+    label: bytes = b""
 
 
 def _bytes_arg(value):
@@ -82,7 +83,7 @@ def _encode_payload(payload):
     if (not isinstance(payload, Payload) or not isinstance(payload.argv, tuple)
             or not payload.argv or not all(_bytes_arg(x) for x in payload.argv)
             or not payload.argv[0] or not _bytes_arg(payload.cwd)
-            or not os.path.isabs(payload.cwd) or not isinstance(payload.env, dict)
+            or not os.path.isabs(payload.cwd) or not _bytes_arg(payload.label) or not isinstance(payload.env, dict)
             or not all(_bytes_arg(k) and k and b"=" not in k and _bytes_arg(v)
                        for k, v in payload.env.items())):
         raise _fail()
@@ -92,7 +93,7 @@ def _encode_payload(payload):
 
     encoded = _json([
         [b64(a) for a in payload.argv], b64(payload.cwd),
-        [[b64(k), b64(v)] for k, v in payload.env.items()],
+        [[b64(k), b64(v)] for k, v in sorted(payload.env.items())], b64(payload.label),
     ])
     if len(encoded) > MAX_RECORD - len(MAGIC) - NONCE_SIZE - 16:
         raise _fail()
@@ -105,7 +106,7 @@ def _decode_payload(encoded):
             raise _fail()
         return base64.b64decode(text, validate=True)
 
-    argv, cwd, pairs = json.loads(encoded)
+    argv, cwd, pairs, label = json.loads(encoded)
     if not isinstance(argv, list) or not isinstance(pairs, list):
         raise _fail()
     env = {}
@@ -116,7 +117,7 @@ def _decode_payload(encoded):
         if key in env:
             raise _fail()
         env[key] = value
-    result = Payload(tuple(map(b64, argv)), b64(cwd), env)
+    result = Payload(tuple(map(b64, argv)), b64(cwd), env, b64(label))
     if _encode_payload(result) != encoded:
         raise _fail()
     return result
@@ -229,8 +230,8 @@ class Store:
             raise _fail() from None
 
 
-APPROVAL = "isolated-synthetic-direct-build-v1"
-PARK_APPROVAL = "isolated-synthetic-keyed-park-build-v1"
+APPROVAL = "isolated-synthetic-direct-v2"
+PARK_APPROVAL = "isolated-synthetic-keyed-park-v2"
 KIND = "build"
 DISK = 512
 FLOOR = 15
@@ -253,15 +254,19 @@ class Context:
     floor_gib: int = FLOOR
     approval: str = APPROVAL
     native_group: str = "heavy"
+    key_id: str = "isolated-test-key"
+    key_version: int = 1
 
     def record(self):
         if (not all(type(x) is str and _SHA.fullmatch(x) for x in (
                 self.request_alias, self.payload_proof, self.manager_config, self.policy))
-                or self.kind != KIND or type(self.disk_mib) is not int or self.disk_mib != DISK
-                or type(self.floor_gib) is not int or self.floor_gib != FLOOR
+                or self.kind not in ("build","heavy","unit","review","emulator","simulator")
+                or type(self.disk_mib) is not int or not 0 < self.disk_mib <= 102400
+                or type(self.floor_gib) not in (int,float) or not 10 <= self.floor_gib < 10000
                 or self.approval not in (APPROVAL, PARK_APPROVAL)
-                or self.native_group not in ("heavy", "build")
-                or (self.approval == PARK_APPROVAL and self.native_group != "heavy")):
+                or self.key_id != "isolated-test-key" or type(self.key_version) is not int or self.key_version != 1
+                or self.native_group not in ((("heavy","build") if self.approval==APPROVAL else ("heavy",))
+                    if self.kind=="build" else ({"unit":"unit","review":"cloud-review"}.get(self.kind,"heavy"),))):
             raise reject()
         return asdict(self)
 
@@ -276,7 +281,7 @@ class BoundAttempt:
         return self.native.token
 
     def aad(self):
-        return self.native.aad() + b"\0opaque-direct-lane-v2\0" + _json(self.context.record())
+        return self.native.aad() + b"\0opaque-delivery-v3\0" + _json(self.context.record())
 
 
 def _derive(master, name):
@@ -294,18 +299,24 @@ class FixtureLane:
         self._alias_key = _derive(fixture_key, b"request-alias")
         self._payload_key = _derive(fixture_key, b"payload-proof")
         self._native_key = _derive(fixture_key, b"park-fingerprint")
-        self._release_key = _derive(fixture_key, b"direct-release")
+        self._release_key = _derive(fixture_key, b"delivery-release")
+        self._request_key = _derive(fixture_key, b"request-contract")
 
     def _proof(self, payload):
         return hmac.new(self._payload_key, _encode_payload(payload), hashlib.sha256).hexdigest()
 
-    def context(self, request_id, payload, config_digest, policy_digest, *, approval=APPROVAL):
+    def context(self, request_id, payload, config_digest, policy_digest, *, approval=APPROVAL,
+                kind=KIND,disk=DISK,floor=FLOOR,group="heavy",key_id="isolated-test-key",key_version=1):
         if type(request_id) is not bytes or not request_id or len(request_id) > 256:
             raise reject()
         alias = hmac.new(self._alias_key, request_id, hashlib.sha256).hexdigest()
-        ctx = Context(alias, self._proof(payload), config_digest, policy_digest, approval=approval)
+        ctx = Context(alias, self._proof(payload), config_digest, policy_digest, kind=kind,disk_mib=disk,
+                      floor_gib=floor,approval=approval,native_group=group,key_id=key_id,key_version=key_version)
         ctx.record()
         return ctx
+
+    def request_digest(self,ctx):
+        return hmac.new(self._request_key,_json(ctx.record()),hashlib.sha256).hexdigest()
 
     def reserve(self, ctx, token):
         """One reservation per alias; unknown native add outcome stays held."""
@@ -384,7 +395,7 @@ class FixtureLane:
         return bound
 
     def _release_record(self,bound):
-        if bound.context.approval!=APPROVAL:
+        if bound.context.approval not in (APPROVAL,PARK_APPROVAL):
             raise reject()
         tag=hmac.new(self._release_key,bound.aad(),hashlib.sha256).hexdigest()
         return {"schema":1,"tag":tag}
@@ -443,6 +454,23 @@ FIXTURE_ENV = {b"LC_ALL": b"C", b"PYTHONCOERCECLOCALE": b"0",
 NATIVE_LABEL = "opaque-source-build-fixture"
 
 
+class IsolatedKeyProvider:
+    """Read-only key lookup interface. No key generation, mutation or live custody."""
+    key_id="isolated-test-key"
+    version=1
+
+    def __init__(self,reader,path):
+        self.reader,self.path=reader,path
+
+    def get(self,key_id,version):
+        if key_id!=self.key_id or type(version) is not int or version!=self.version:
+            raise reject()
+        key=self.reader(self.path,32)
+        if type(key) is not bytes or len(key)!=32:
+            raise reject()
+        return key
+
+
 class SourceFixture:
     """Explicit native test delivery lane, restricted to isolated source."""
     def __init__(self, rt, ad):
@@ -457,17 +485,15 @@ class SourceFixture:
         self._check_root()
         self.authority_snapshot=None
         self._authority()
-        key=self._private(self.root / "vault" / "test-key", 32)
+        self.provider=IsolatedKeyProvider(self._private,self.root/"vault"/"test-key")
+        key=self.provider.get(self.provider.key_id,self.provider.version)
         self.key_digest=hashlib.sha256(key).digest()
         self.lane = FixtureLane(self.root / "envelopes", key)
-        self.payload = Payload(tuple(map(os.fsencode, (
-            self.python, "-B", str(self.source / "tools/native-pueue-payload-envelope-poc.py"),
-            "--payload"))) + FIXTURE_ARGS, os.fsencode(self.root / FIXTURE_CWD), FIXTURE_ENV)
-        self.ctx = self.lane.context(FIXTURE_REQUEST, self.payload, rt.CONFIG.identity_digest,
-                                     self._policy_digest())
+        self.ctx=self.payload=None
         # No ordinary native call can escape from the fixture.
         import resource_park
         rt.P = resource_park.P = str(self.root / "intentionally-unavailable-native-client")
+        rt.activate_source_delivery(self)
 
     def _check_root(self):
         from pathlib import Path
@@ -502,7 +528,7 @@ class SourceFixture:
             return raw
 
     def _current_lane(self):
-        current=self._private(self.root / "vault" / "test-key", 32)
+        current=self.provider.get(self.provider.key_id,self.provider.version)
         if not hmac.compare_digest(hashlib.sha256(current).digest(),self.key_digest):
             raise reject()
         return FixtureLane(self.root / "envelopes",current)
@@ -578,126 +604,261 @@ class SourceFixture:
             raise reject()
         return r.stdout
 
-    def _wire(self, token):
-        # No raw input, label, env, cwd, or key is forwarded.
-        return [self.python, "-B", str(self.source / "resource-submit"), "v2-run",
-                "--class", KIND, "--token", token, "--disk-mib", str(DISK),
-                "--min-free-gib", str(FLOOR), "--fixture-opaque-worker"]
+    def _wire(self,token,ctx):
+        # Only safe metadata; payload fields are protected by the envelope.
+        return [self.python,"-B",str(self.source/"resource-submit"),"v2-run",
+                "--class",ctx.kind,"--token",token,"--disk-mib",str(ctx.disk_mib),
+                "--min-free-gib",str(float(ctx.floor_gib)),
+                *(["--parked","v2"] if ctx.approval==PARK_APPROVAL else []),
+                "--fixture-opaque-worker"]
+
+    def _virtual(self,token,ctx,payload):
+        return [str(self.rt.B/"resource-submit"),"v2-run","--class",ctx.kind,
+                "--token",token,"--disk-mib",str(ctx.disk_mib),"--min-free-gib",
+                str(float(ctx.floor_gib)),*(["--parked","v2"] if ctx.approval==PARK_APPROVAL else []),
+                "--",*map(os.fsdecode,payload.argv)]
 
     def _raw(self):
-        return json.loads(self._cli(["status", "--json"]))
+        return json.loads(self._cli(["status","--json"]))
 
-    def _native(self, raw, token, phase):
+    def _binding(self,ident,row):
         import shlex
-        meta, digest = self._authority()
-        matches = []
-        for ident, row in raw["tasks"].items():
-            if type(row["id"]) is not int or str(row["id"]) != ident:
-                raise reject()
-            words = shlex.split(row["command"])
-            if token not in words:
+        meta,digest=self._authority()
+        if (type(row.get("id")) is not int or str(row["id"])!=ident
+                or row.get("command")!=row.get("original_command")
+                or row.get("path")!=str(self.root) or row.get("label")!=NATIVE_LABEL
+                or type(row.get("status")) is not dict or len(row["status"])!=1
+                or next(iter(row["status"])) not in ("Stashed","Queued","Running","Paused","Done")):
+            raise reject()
+        words=shlex.split(row["command"])
+        if "--token" not in words or words.count("--token")!=1:
+            raise reject()
+        token=words[words.index("--token")+1]
+        bind=Binding(meta["queue"],token,ident,row["created_at"],digest)
+        bind.aad()
+        return bind,words
+
+    def _validate_payload(self,p):
+        from pathlib import Path
+        _encode_payload(p)
+        prefix=tuple(map(os.fsencode,(self.python,"-B",
+                    str(self.source/"tools/native-pueue-payload-envelope-poc.py"))))
+        if (p.argv[:3]!=prefix or len(p.argv)<4 or p.argv[3] not in (b"--payload",b"--payload-generic")
+                or len(p.argv)>20 or any(len(x)>1024 for x in p.argv)
+                or not p.label.startswith(FIXTURE_LABEL.encode()) or len(p.label)>256
+                or set(p.env)!=set(FIXTURE_ENV)
+                or p.env[b"LC_ALL"]!=b"C" or p.env[b"PYTHONCOERCECLOCALE"]!=b"0"
+                or any(len(v)>1024 for v in p.env.values())):
+            raise reject()
+        cwd=Path(os.fsdecode(p.cwd)); st=cwd.lstat()
+        if (cwd.parent!=self.root or not cwd.name.startswith(FIXTURE_CWD) or cwd.resolve()!=cwd
+                or not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700):
+            raise reject()
+        if p.argv[3]==b"--payload" and (p.argv[4:]!=FIXTURE_ARGS or p.env!=FIXTURE_ENV
+                                        or cwd!=self.root/FIXTURE_CWD):
+            raise reject()
+        return p
+
+    def _validate_context(self,ctx,row):
+        ctx.record()
+        if (ctx.manager_config!=self.rt.CONFIG.identity_digest or ctx.policy!=self._policy_digest()
+                or ctx.native_group!=row["group"] or ctx.key_id!=self.provider.key_id
+                or ctx.key_version!=self.provider.version
+                or not self.ad.valid_estimates(ctx.kind,ctx.disk_mib,ctx.floor_gib)):
+            raise reject()
+
+    def _inspect_row(self,ident,row):
+        native,words=self._binding(ident,row)
+        current=self._current_lane()
+        bound=current.bound_attempt(native)
+        self._validate_context(bound.context,row)
+        if words!=self._wire(native.token,bound.context):
+            raise reject()
+        return bound,self._validate_payload(current.inspect(bound))
+
+    def _native(self,raw,token,ctx,phase):
+        import shlex
+        matches=[]
+        for ident,row in raw["tasks"].items():
+            if token not in shlex.split(row["command"]):
                 continue
-            group = row["group"]
-            if (group not in self.ad.allowed_groups(KIND) or words != self._wire(token)
-                    or row["command"] != row["original_command"] or row["path"] != str(self.root)
-                    or row["label"] != NATIVE_LABEL or type(row["status"]) is not dict
-                    or set(row["status"])!={phase}
-                    or (phase == "Stashed" and row["status"] != {"Stashed": {"enqueue_at": None}})):
+            native,words=self._binding(ident,row)
+            self._validate_context(ctx,row)
+            if native.token!=token or words!=self._wire(token,ctx) or set(row["status"])!={phase}:
                 raise reject()
-            bind = Binding(meta["queue"], token, ident, row["created_at"], digest)
-            bind.aad()
-            matches.append((bind, row))
-        if len(matches) != 1:
+            if phase=="Stashed" and row["status"]!={"Stashed":{"enqueue_at":None}}:
+                raise reject()
+            matches.append((native,row))
+        if len(matches)!=1:
             raise reject()
         return matches[0]
 
-    def submit(self, label, cmd, disk, floor):
-        from pathlib import Path
-        import secrets
-        if (label != FIXTURE_LABEL or tuple(map(os.fsencode, cmd)) != self.payload.argv
-                or os.fsencode(Path.cwd()) != self.payload.cwd or disk != DISK or floor != FLOOR
-                or not self.ad.valid_estimates(KIND, disk, floor)
-                or any(os.environb.get(k) != v for k, v in FIXTURE_ENV.items())):
+    def snapshot(self,raw=None):
+        # Explicit in-process adaptation used by the existing runtime,
+        # admission and dispatcher; no raw payload is sent back to Pueue.
+        import shlex
+        raw=self._raw() if raw is None else raw; rows={}
+        for ident,row in raw["tasks"].items():
+            bound,payload=self._inspect_row(ident,row)
+            words=self._virtual(bound.token,bound.context,payload)
+            projected=shlex.join(words)
+            rows[ident]={**row,"command":projected,"original_command":projected,"path":os.fsdecode(payload.cwd)}
+        return {**raw,"tasks":rows}
+
+    def sample(self):
+        return (10 if (self.root/"fixture-low-headroom").exists() else 30,1,(1,1))
+
+    def fingerprint(self,row):
+        return self._current_lane().fingerprint(row)
+
+    def request_hash(self,kind,label,disk,floor,cmd,cwd):
+        if self.ctx is None or self.ctx.approval!=PARK_APPROVAL:
+            raise reject()
+        p=Payload(tuple(map(os.fsencode,cmd)),os.fsencode(cwd),self.payload.env,os.fsencode(label))
+        if ((kind,disk,float(floor))!=(self.ctx.kind,self.ctx.disk_mib,self.ctx.floor_gib)
+                or p!=self.payload):
+            raise reject()
+        return self._current_lane().request_digest(self.ctx)
+
+    def _add(self,token,ctx,payload):
+        self.rt.ensure_current_config()
+        current=self._current_lane()
+        current.reserve(ctx,token)
+        before=datetime.now().astimezone()
+        ident=self._cli(["add","--stashed","--group",ctx.native_group,"--label",NATIVE_LABEL,
+                        "--print-task-id","--escape","--",*self._wire(token,ctx)]).strip().decode("ascii")
+        bind,row=self._native(self._raw(),token,ctx,"Stashed")
+        if (bind.task_id!=ident or not before<=datetime.fromisoformat(bind.created_at)<=datetime.now().astimezone()):
+            raise reject()
+        current.bind_stashed(BoundAttempt(bind,ctx),payload)
+        if (self.root/"fixture-drop-add-ack").exists():
+            raise self.subprocess.TimeoutExpired("isolated add",3)
+        return bind
+
+    def add_parked(self,token,kind,label,disk,floor,cmd,cwd,argv):
+        self.request_hash(kind,label,disk,floor,cmd,cwd)
+        if argv!=self._virtual(token,self.ctx,self.payload):
+            raise reject()
+        return self._add(token,self.ctx,self.payload).task_id
+
+    def _release(self,bind,ctx):
+        self.rt.ensure_current_config()
+        fresh,_=self._native(self._raw(),bind.token,ctx,"Stashed")
+        if fresh!=bind or (self.root/"fixture-stop-before-release").exists():
             raise reject()
         self.rt.ensure_current_config()
-        token=secrets.token_hex(16)
-        with self.rt.Gate(wait=2):
-            snap=self._raw()
-            if snap["tasks"] or not self.ad.group_ok(snap):
-                raise reject()
-            group=self.ad.submit_group(KIND, snap)
-            self.ctx=replace(self.ctx,native_group=group)
-            self.lane=self._current_lane()
-            self.lane.reserve(self.ctx, token)
-            before=datetime.now().astimezone()
-            ident=self._cli(["add","--stashed","--group",group,"--label",NATIVE_LABEL,
-                            "--print-task-id","--escape","--",*self._wire(token)]).strip().decode("ascii")
-            bind,row=self._native(self._raw(),token,"Stashed")
-            if (bind.task_id != ident or group != row["group"]
-                    or not before <= datetime.fromisoformat(bind.created_at) <= datetime.now().astimezone()):
-                raise reject()
-            self.lane.bind_stashed(BoundAttempt(bind,self.ctx),self.payload)
+        current=self._current_lane()
+        current.authorize_release(BoundAttempt(bind,ctx))
+        self._cli(["enqueue",bind.task_id])
+        if (self.root/"fixture-drop-enqueue-ack").exists():
+            raise self.subprocess.TimeoutExpired("isolated enqueue",3)
+
+    def enqueue_parked(self,ident):
+        import resource_park as park
+        snap=self.snapshot();row=snap["tasks"][ident]
+        rec=park.read()[ident]
+        raw=self._raw()["tasks"][ident]
+        bound,payload=self._inspect_row(ident,raw)
+        ctx=bound.context
+        if (ctx.approval!=PARK_APPROVAL or rec["phase"]!="dispatching"
+                or rec.get("authorized") is not True or rec.get("token")!=bound.token
+                or rec.get("request_id")!=ctx.request_alias or rec.get("request_hash")!=self._current_lane().request_digest(ctx)
+                or rec.get("fingerprint")!=self.fingerprint(row)):
+            raise reject()
+        self._release(bound.native,ctx)
+
+    def submit(self,kind,label,cmd,disk,floor,request_id=None):
+        import resource_park as park
+        from pathlib import Path
+        if not self.ad.valid_estimates(kind,disk,floor):
+            raise reject()
+        cwd=Path.cwd()
+        env={k:os.environb[k] for k in FIXTURE_ENV}
+        payload=self._validate_payload(Payload(tuple(map(os.fsencode,cmd)),os.fsencode(cwd),env,os.fsencode(label)))
+        if request_id is not None and (not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",request_id)
+                or re.search(r"(?i)^(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|ASIA)",request_id)):
+            raise reject()
+        with self.rt.Gate(wait=2),park.tick_budget(seconds=15):
             self.rt.ensure_current_config()
-            fresh, row=self._native(self._raw(),token,"Stashed")
-            if fresh != bind or row["group"] != group:
+            snap=self.snapshot()
+            if not self.ad.group_ok(snap):
                 raise reject()
-            # A bound stash is not release authorization. The negative
-            # fixture deliberately stops before the durable release intent.
-            if (self.root/"fixture-stop-before-release").exists():
-                raise reject()
-            self.rt.ensure_current_config()
-            current=self._current_lane()
-            current.authorize_release(BoundAttempt(bind,self.ctx))
-            self._cli(["enqueue",ident])
+            if request_id is None and snap["tasks"]:
+                raise reject()  # direct fixture has one deliberately bounded request
+            group=self.ad.GROUP[kind] if request_id is not None else self.ad.submit_group(kind,snap)
+            self.ctx=self._current_lane().context(os.fsencode(request_id) if request_id is not None else FIXTURE_REQUEST,
+                    payload,self.rt.CONFIG.identity_digest,self._policy_digest(),
+                    approval=PARK_APPROVAL if request_id is not None else APPROVAL,
+                    kind=kind,disk=disk,floor=float(floor),group=group,
+                    key_id=self.provider.key_id,key_version=self.provider.version)
+            self.payload=payload
+            if request_id is not None:
+                ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)
+                if ident is None:
+                    raise reject()
+            else:
+                bind=self._add(secrets.token_hex(16),self.ctx,payload)
+                self._release(bind,self.ctx)
+                ident=bind.task_id
         print(ident,flush=True)
         return 0
 
-    def worker(self, token, main):
-        import shlex,sys
+    def tick(self):
+        import resource_park as park
+        ident=park.tick()
+        if ident is not None:
+            print(ident,flush=True)
+        return 0
+
+    def worker(self,token,main,kind,disk,floor,parked):
+        import sys
         from pathlib import Path
         import resource_waiting as waiting
         if Path.cwd()!=self.root:
             raise reject()
-        native,row=self._native(self._raw(),token,"Running")
-        self.ctx=replace(self.ctx,native_group=row["group"])
-        bound=self.lane.bound_attempt(native)
-        self.lane.verify_release(bound)
-        prepared=self.lane.inspect(bound)
-        if bound.context!=self.ctx or prepared!=self.payload:
+        matches=[]
+        for ident,row in self._raw()["tasks"].items():
+            import shlex
+            if token in shlex.split(row["command"]):
+                bound,prepared=self._inspect_row(ident,row)
+                matches.append((bound,prepared,row))
+        if len(matches)!=1:
             raise reject()
-        group=row["group"]
+        bound,prepared,row=matches[0];ctx=bound.context
+        if (bound.token!=token or (kind,disk,float(floor))!=(ctx.kind,ctx.disk_mib,ctx.floor_gib)
+                or parked!=(ctx.approval==PARK_APPROVAL) or set(row["status"])!={"Running"}):
+            raise reject()
+        self._current_lane().verify_release(bound)
         attempt=waiting.native_attempt(row["status"])
         if attempt is None:
             raise reject()
-        virtual=[str(self.rt.B/"resource-submit"),"v2-run","--class",KIND,"--token",token,
-                 "--disk-mib",str(DISK),"--min-free-gib",str(FLOOR),"--",*map(os.fsdecode,prepared.argv)]
-        def project(*,env=None,timeout=10):
-            raw=self._raw()
-            fresh,current=self._native(raw,token,"Running")
-            if (fresh!=native or current["group"]!=group
-                    or waiting.native_attempt(current["status"])!=attempt):
-                raise reject()
-            projected=shlex.join(virtual)
-            return {**raw,"tasks":{**raw["tasks"],native.task_id:{**current,
-                    "command":projected,"original_command":projected,"path":os.fsdecode(prepared.cwd)}}}
-        self.rt.state=project
-        self.ad.snapshot=lambda:(10 if (self.root/"fixture-low-headroom").exists() else 30,1,(1,1))
+        self.ctx,self.payload,self.bound,self.prepared,self.attempt=ctx,prepared,bound,prepared,attempt
         self.rt.ensure_current_config()
-        project()
         os.chdir(prepared.cwd)
-        sys.argv=virtual
-        self.bound,self.prepared,self.project=bound,prepared,project
+        sys.argv=self._virtual(token,ctx,prepared)
         return main(self)
 
+    def project(self):
+        import resource_waiting as waiting
+        raw=self._raw()
+        fresh,row=self._native(raw,self.bound.token,self.ctx,"Running")
+        if fresh!=self.bound.native or waiting.native_attempt(row["status"])!=self.attempt:
+            raise reject()
+        return self.snapshot(raw)["tasks"][fresh.task_id]
+
     def claim(self):
-        # Called at the existing post-outcome, pre-spawn verification hook
-        # while launch_serial and the start gate remain held.
         self.rt.ensure_current_config()
-        self.project()
+        row=self.project()
         if self.bound.context!=self.ctx or self._policy_digest()!=self.ctx.policy:
             raise reject()
+        if self.ctx.approval==PARK_APPROVAL:
+            import resource_park as park
+            park.worker_authorized(self.bound.native.task_id,row,list(map(os.fsdecode,self.prepared.argv)),
+                                   self.ctx.kind,self.bound.token)
         current=self._current_lane()
         current.verify_release(self.bound)
         actual=current.consume(self.bound,self.prepared)
         if actual!=self.payload or os.fsencode(os.getcwd())!=actual.cwd:
+            raise reject()
+        if (self.root/"fixture-stop-after-claim").exists():
             raise reject()

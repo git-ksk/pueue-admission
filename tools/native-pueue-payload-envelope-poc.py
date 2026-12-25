@@ -341,6 +341,25 @@ def protected_scenario(q):
           "no canaries in native status or present saved state, backup and task/daemon logs.", flush=True)
 
 
+def generic_payload(args):
+    cwd=Path.cwd()
+    root=cwd.parent
+    fixture_root(root)
+    require(cwd.name.startswith(CWD),"invalid generic fixture cwd")
+    # Actual byte-exact argv/cwd/env is verified only against a private
+    # synthetic reference; nothing from it is sent to the native queue.
+    raw=b"\0".join([os.fsencode(cwd),*map(os.fsencode,args),
+                   *(k+b"="+os.environb[k] for k in sorted(ENV))])
+    reference=read_private(root/"fixture-generic-reference",64)
+    require(hashlib.sha256(raw).hexdigest().encode()==reference and sys.stdin.read(1)=="",
+            "generic fixture exact input mismatch")
+    with (root/"executions.txt").open("ab") as count:
+        count.write(b"executed\n")
+    sys.stdout.buffer.write(STDOUT)
+    sys.stderr.buffer.write(STDERR)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pueue", required=True)
@@ -355,12 +374,14 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 2 and sys.argv[1] in ("--worker", "--payload", "--environment-control"):
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--worker", "--payload", "--environment-control", "--payload-generic"):
         try:
             if sys.argv[1] == "--worker" and len(sys.argv) == 3:
                 sys.exit(fixture_worker(sys.argv[2]))
             if sys.argv[1] == "--payload":
                 sys.exit(fixture_payload(sys.argv[2:]))
+            if sys.argv[1] == "--payload-generic":
+                sys.exit(generic_payload(sys.argv[2:]))
             if sys.argv[1] == "--environment-control" and len(sys.argv) == 2:
                 fixture_root(Path.cwd().parent)
                 require(Path.cwd().name == CWD and all(os.environb.get(k) == v for k, v in ENV.items()),

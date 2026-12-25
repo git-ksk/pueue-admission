@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Isolated keyed build park seam; no production install or new authority."""
 import argparse
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -9,11 +8,9 @@ import runpy
 import shlex
 import subprocess
 import sys
-from types import SimpleNamespace
 import traceback
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from resource_payload import BoundAttempt, PARK_APPROVAL
 
 HERE = Path(__file__).resolve()
 D = runpy.run_path(str(HERE.with_name("native-pueue-envelope-direct-lane.py")))
@@ -24,138 +21,25 @@ KIND, DISK, FLOOR, LABEL, REQUEST_ID, CWD, ENV, PYTHON = (
 )
 
 
-class ParkLane:
-    """Actual park intake/dispatch with explicit synthetic wire adaptation.
-
-    The stock source files remain untouched. Raw payload appears only on
-    the in-process side of this adapter. The old registration hash,
-    fingerprint and request key are replaced here, not in live code.
-    """
-
-    def __init__(self, root):
-        self.root = root
-        self.rt, self.ad = D["runtime"](root)
-        import resource_park as park
-        import resource_dispatch as dispatch
-        self.park = park
-        self.lane = D["IsolatedTestKeyProvider"](root).open()
-        self.payload = D["expected"](root)
-        self.ctx = self.lane.context(os.fsencode(REQUEST_ID), self.payload,
-                                     self.rt.CONFIG.identity_digest,
-                                     D["policy_digest"](self.rt.CONFIG),
-                                     approval=PARK_APPROVAL)
-        self.cmd = list(map(os.fsdecode, self.payload.argv))
-        self.cwd = Path(os.fsdecode(self.payload.cwd))
-        self.rt.state = self.projected_state
-        self.ad.snapshot = lambda: (10 if (root / "fixture-low-headroom").exists() else 30,
-                                    1, (1, 1))
-        dispatch.fingerprint = self.lane.fingerprint
-        park.request_hash = self.request_hash
-        write_intent = park.write_registration_intent
-
-        def safe_intent(intent):
-            require(intent.get("request_id") == self.ctx.request_alias
-                    and intent.get("class") == KIND and intent.get("group") == "heavy",
-                    "unexpected park intent")
-            # Never retain the old raw payload's unkeyed hash.
-            return write_intent({**intent, "payload_hash": self.ctx.payload_proof})
-        park.write_registration_intent = safe_intent
-        park.subprocess = SimpleNamespace(check_output=self.add, run=self.enqueue)
-
-    def request_hash(self, kind, label, disk, floor, cmd, cwd):
-        require((kind, label, disk, floor, list(cmd), Path(cwd)) ==
-                (KIND, LABEL, DISK, FLOOR, self.cmd, self.cwd), "request payload changed")
-        return self.ctx.payload_proof
-
-    def virtual(self, token):
-        return [str(self.rt.B / "resource-submit"), "v2-run", "--class", KIND,
-                "--token", token, "--disk-mib", str(DISK), "--min-free-gib", str(FLOOR),
-                "--parked", "v2", "--", *self.cmd]
-
-    def projected_state(self, *, env=None, timeout=10):
-        raw = json.loads(D["cli"](self.root, ["status", "--json"]))
-        require(len(raw["tasks"]) <= 1, "single fixture task only")
-        result = {}
-        for ident, row in raw["tasks"].items():
-            words = shlex.split(row["command"])
-            require(len(words) == 5, "unexpected native command")
-            token = words[-1]
-            phase = next(iter(row["status"]))
-            require(phase in ("Stashed", "Queued", "Running", "Done"), "unsupported native phase")
-            native, observed = D["native"](self.root, token, phase, raw, True)
-            bound = self.lane.bound_attempt(native)
-            require(bound.context == self.ctx and self.lane.inspect(bound) == self.payload,
-                    "park context or payload changed")
-            projected = shlex.join(self.virtual(token))
-            result[ident] = {**observed, "command": projected, "original_command": projected,
-                             "path": str(self.cwd)}
-        return {**raw, "tasks": result}
-
-    def add(self, args, *, env, text, timeout):
-        # This is the one synthetic native wire seam. It intercepts only the
-        # stock register_locked stashed add, verifies its full virtual request,
-        # and sends an opaque stub with a private cwd and safe environment.
-        require(args[:10] == [self.park.P, "add", "-s", "-g", "heavy", "-p",
-                              "-l", LABEL, "-e", "--"], "unexpected add options")
-        virtual = args[10:]
-        token = virtual[5]
-        require(virtual == self.virtual(token), "unexpected raw parked payload")
-        self.lane.reserve(self.ctx, token)
-        before = datetime.now().astimezone()
-        ident = D["cli"](self.root, ["add", "--stashed", "--group", "heavy",
-                         "--label", D["GENERIC"], "--print-task-id", "--escape",
-                         "--", *D["wire"](token, True)]).strip().decode("ascii")
-        raw = json.loads(D["cli"](self.root, ["status", "--json"]))
-        native, _ = D["native"](self.root, token, "Stashed", raw, True)
-        require(native.task_id == ident and before <= datetime.fromisoformat(native.created_at)
-                <= datetime.now().astimezone(), "add identity uncertain")
-        self.lane.bind_stashed(BoundAttempt(native, self.ctx), self.payload)
-        if (self.root / "fixture-drop-add-ack").exists():
-            raise subprocess.TimeoutExpired("isolated add", 3)
-        return ident
-
-    def enqueue(self, args, *, check, env, timeout, capture_output):
-        require(len(args) == 3 and args[:2] == [self.park.P, "enqueue"],
-                "unexpected native enqueue")
-        ident = args[2]
-        self.rt.ensure_current_config()
-        projected = self.projected_state()
-        row = projected["tasks"][ident]
-        rec = self.park.read()[ident]
-        require(rec["phase"] == "dispatching" and rec["fingerprint"] == self.lane.fingerprint(row)
-                and row["status"] == {"Stashed": {"enqueue_at": None}},
-                "missing dispatch fence")
-        D["cli"](self.root, ["enqueue", ident])
-        if (self.root / "fixture-drop-enqueue-ack").exists():
-            raise subprocess.TimeoutExpired("isolated enqueue", 3)
-
-    def submit(self, args):
-        require(Path.cwd() == self.cwd and args[:5] == ["--label", LABEL, "--request-id",
-                REQUEST_ID, "--"] and args[5:] == self.cmd, "fixed synthetic intake only")
-        require({k: os.environb[k] for k in ENV} == ENV, "unexpected synthetic env")
-        require(self.ad.valid_estimates(KIND, DISK, FLOOR), "resource estimate invalid")
-        with self.rt.Gate(wait=2), self.park.tick_budget(seconds=15):
-            self.rt.ensure_current_config()
-            ident = self.park.auto_intake(KIND, LABEL, DISK, FLOOR, self.cmd,
-                                         self.cwd, self.rt.state(),
-                                         request_id=self.ctx.request_alias)
-        require(ident is not None, "unexpected direct fallback")
-        print(ident, flush=True)
-
-    def tick(self):
-        ident = self.park.tick()
-        if ident is not None:
-            print(ident, flush=True)
+GEN_ARGS=(b"",b"SEALED_SYNTHETIC_ARG_CANARY-generic",b"synthetic \xff\n","日本語".encode())
+GEN_ENV={**ENV,b"ENVELOPE_TEST_VALUE":b"SEALED_SYNTHETIC_ENV_CANARY-generic"}
+GEN_LABEL=LABEL+"-generic"
+GEN_CWD=CWD+"-generic"
+GEN_CANARIES=(GEN_ARGS[1],GEN_ARGS[2],GEN_ENV[b"ENVELOPE_TEST_VALUE"],GEN_LABEL.encode(),GEN_CWD.encode())
 
 
 def setup(q):
     D["setup"](q)
+    (q.root/GEN_CWD).mkdir(mode=0o700)
+    import hashlib
+    values=[os.fsencode(q.root/GEN_CWD),*GEN_ARGS,*(k+b"="+GEN_ENV[k] for k in sorted(GEN_ENV))]
+    private_file(q.root/"fixture-generic-reference",hashlib.sha256(b"\0".join(values)).hexdigest().encode())
     private_file(q.root / "home/.local/state/resource-auto-intake-enabled", b"enabled\n")
 
 
 def restart(q):
     q.stop()
-    D["scan"](q)
+    D["scan"](q,GEN_CANARIES)
     q.start()
     orig = q.root / "worker-authority.json"
     current = json.loads(D["read_private"](orig, 4096))
@@ -164,19 +48,27 @@ def restart(q):
     os.replace(fresh, orig)
 
 
-def invoke(q, action, expected_code=0, *, different=False):
-    args = [PYTHON, "-B", str(HERE), action]
-    if action == "--submit":
-        args += ["--label", LABEL, "--request-id", REQUEST_ID, "--",
-                 *map(os.fsdecode, D["expected"](q.root).argv)]
+def invoke(q,action,expected_code=0,*,different=False,kind="build",disk=DISK):
+    submit=action=="--submit"
+    args=[PYTHON,"-B",str(D["REPO"]/"resource-submit")]
+    if submit:
+        args += [kind,"--fixture-opaque","--label",GEN_LABEL,
+                 "--request-id",REQUEST_ID,"--disk-mib",str(disk),"--min-free-gib",str(FLOOR),
+                 "--",PYTHON,"-B",str(POC["HERE"]),"--payload-generic",*map(os.fsdecode,GEN_ARGS)]
         if different:
-            args[-1] = "different-synthetic-payload"
-    env = {**q.env, **{os.fsdecode(k): os.fsdecode(v) for k, v in ENV.items()}}
-    result = subprocess.run(args, cwd=q.root / (CWD if action == "--submit" else ""),
-                            env=env, capture_output=True, timeout=20)
-    D["absent_metadata"](result.stdout + result.stderr)
-    require(result.returncode == expected_code, "isolated keyed command exit mismatch")
+            args[-1]="different-synthetic-payload"
+    else:
+        args += ["audit","--fixture-opaque-tick"]
+    env={**q.env,**{os.fsdecode(k):os.fsdecode(v) for k,v in GEN_ENV.items()}}
+    result=subprocess.run(args,cwd=q.root/(GEN_CWD if submit else ""),env=env,capture_output=True,timeout=20)
+    D["absent_metadata"](result.stdout+result.stderr,GEN_CANARIES)
+    require(result.returncode==expected_code,"isolated keyed command exit mismatch")
     return result.stdout.strip().decode("ascii")
+
+
+def task_token(row):
+    words=shlex.split(row["command"])
+    return words[words.index("--token")+1]
 
 
 def rec(q, ident):
@@ -188,29 +80,30 @@ def done(q, ident, created):
     require(row["created_at"] == created, "terminal native identity changed")
     require((q.root / "executions.txt").read_bytes() == b"executed\n",
             "parked payload execution count changed")
-    token = shlex.split(row["command"])[-1]
+    token = task_token(row)
     waiting = q.root / "home/.local/state/resource-waiting" / (token + ".json")
     require(json.loads(waiting.read_text())["phase"] == "terminal"
             and not (q.root / "home/.local/state" / ("resource-v2-" + token + "-lease.json")).exists(),
             "existing receipt/lease lifecycle did not complete")
-    D["absent_metadata"](POC["persisted"](q, ident, "Done"))
-    D["absent_metadata"](q.cli("status", "--json").encode())
+    D["absent_metadata"](POC["persisted"](q, ident, "Done"),GEN_CANARIES)
+    D["absent_metadata"](q.cli("status", "--json").encode(),GEN_CANARIES)
 
 
 def ordinary(q):
     setup(q)
     marker = q.root / "fixture-low-headroom"
     private_file(marker, b"low\n")
-    ident = invoke(q, "--submit")
+    ident = invoke(q, "--submit",kind="unit")
     initial = q.status(ident, "Stashed")
     require(rec(q, ident)["phase"] == "parked", "stock registry not parked")
     require(invoke(q, "--tick") == "", "low headroom dispatched")
     restart(q)
     require(q.status(ident, "Stashed")["created_at"] == initial["created_at"],
             "stashed identity not retained")
-    require(invoke(q, "--submit") == ident and len(q.tasks()) == 1,
+    require(invoke(q, "--submit",kind="unit") == ident and len(q.tasks()) == 1,
             "same request did not return the same registered ID")
-    invoke(q, "--submit", 75, different=True)
+    invoke(q, "--submit", 75, different=True,kind="unit")
+    invoke(q, "--submit", 75, kind="unit",disk=DISK+1)
     require(invoke(q, "--tick") == "" and not (q.root / "executions.txt").exists(),
             "resource hold lost after daemon restart")
     marker.unlink()
@@ -218,7 +111,7 @@ def ordinary(q):
     done(q, ident, initial["created_at"])
     require(rec(q, ident)["phase"] == "dispatched", "dispatch not made durable")
     restart(q)
-    require(invoke(q, "--submit") == ident and len(q.tasks()) == 1
+    require(invoke(q, "--submit",kind="unit") == ident and len(q.tasks()) == 1
             and invoke(q, "--tick") == "", "completed request replayed")
     q.cli("restart", "--in-place", "--stashed", ident)
     q.status(ident, "Stashed")
@@ -226,7 +119,7 @@ def ordinary(q):
     q.status(ident, "Done", {"Failed": 75})
     require((q.root / "executions.txt").read_bytes() == b"executed\n", "native replay executed")
     q.stop()
-    D["scan"](q)
+    D["scan"](q,GEN_CANARIES)
 
 
 def lost_add(q):
@@ -247,7 +140,7 @@ def lost_add(q):
     require(len(q.tasks()) == 1 and q.status(ident, "Stashed")
             and not (q.root / "executions.txt").exists(), "uncertain add replayed")
     q.stop()
-    D["scan"](q)
+    D["scan"](q,GEN_CANARIES)
 
 
 def lost_enqueue(q):
@@ -265,14 +158,14 @@ def lost_enqueue(q):
             and invoke(q, "--tick") == "", "uncertain enqueue replayed")
     done(q, ident, initial["created_at"])
     q.stop()
-    D["scan"](q)
+    D["scan"](q,GEN_CANARIES)
 
 
 def unauthorized(q):
     setup(q)
     ident = invoke(q, "--submit")
     row = q.status(ident, "Stashed")
-    token = shlex.split(row["command"])[-1]
+    token = task_token(row)
     # Explicitly exercise the existing parked authorization gate. Only our
     # disposable queue is touched, and there has been no dispatch intent.
     q.cli("enqueue", ident)
@@ -287,7 +180,7 @@ def unauthorized(q):
             "manually released task was not held by the existing reconciliation")
     require(not (q.root / "executions.txt").exists(), "held task executed")
     q.stop()
-    D["scan"](q)
+    D["scan"](q,GEN_CANARIES)
 
 
 def main():
@@ -303,17 +196,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) >= 2 and sys.argv[1] in ("--submit", "--tick"):
-            action, *args = sys.argv[1:]
-            cwd = Path.cwd()
-            lane = ParkLane(cwd.parent if action == "--submit" else cwd)
-            if action == "--submit":
-                lane.submit(args)
-            else:
-                require(not args, "invalid tick invocation")
-                lane.tick()
-        else:
-            main()
+        main()
     except Exception as err:
         # Never print payload-containing exceptions or child output.
         where = ":".join(f"{Path(frame.filename).name}/{frame.lineno}"

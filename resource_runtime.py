@@ -28,6 +28,13 @@ GROUPS=('heavy','default','opportunistic')
 class Deferred(Exception):pass
 class LockBusy(Deferred):pass
 
+# Explicitly activated only by the verified source-only delivery fixture.
+SOURCE_DELIVERY=None
+def activate_source_delivery(delivery):
+    global SOURCE_DELIVERY
+    if INSTALLED or SOURCE_DELIVERY is not None:raise Deferred('source delivery unavailable')
+    SOURCE_DELIVERY=delivery
+
 def ensure_current_config():
     # A process uses one validated generation. Never reload its policy/paths
     # in place: old pending work must be drained with the original settings.
@@ -61,6 +68,7 @@ def lock(path):
         yield fd
     finally:os.close(fd)
 def state(*,env=None,timeout=10):
+    if SOURCE_DELIVERY is not None:return SOURCE_DELIVERY.snapshot()
     result=json.loads(subprocess.check_output([P,'status','-j'],env=env,text=True,timeout=timeout))
     if not isinstance(result,dict) or not isinstance(result.get('tasks'),dict):
         raise Deferred('invalid native queue snapshot')
