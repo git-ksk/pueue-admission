@@ -11,3 +11,94 @@ Before publishing:
 - Close the milestone only after publication and verification. Never silently replace a published tag or artifact.
 
 This is a planned process; no release or production deployment is authorized by this document.
+
+## v0.1.1 verified encrypted-delivery dependency package candidate
+
+This is the **limited prerequisite** of #38 for #41, not a completion of
+the full #38 v0.2.0 publication/migration scope. A reviewed commit is
+packaged from exact Git blobs (not the working tree), including package
+code, pinned source lock, and the independently verified official
+macOS arm64 non-free-threading CPython 3.14 wheels. The deterministic
+ZIP uses fixed member order/time/mode and records exact version, commit,
+platform, source file SHA-256/size/mode, and wheel SHA-256/size/license.
+Obtain the artifact SHA-256 and revision from the trusted reviewed build
+separately; a self-described archive manifest alone is not authenticity.
+
+| Official PyPI wheel (exact filename) | Bytes | SHA-256 | License / PyPI provenance listing |
+| --- | ---: | --- | --- |
+| [cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl](https://pypi.org/project/cryptography/51.0.1/#files) | 4064259 | 2dee44de9454b6530a36f2eb8cc4945c4240b9c5684f6196b19500c5ab647fff | Apache-2.0 OR BSD-3-Clause; provenance listed |
+| [cffi-2.1.1-cp314-cp314-macosx_11_0_arm64.whl](https://pypi.org/project/cffi/2.1.1/#files) | 184962 | 661c298b4821edebead0c91edd2b00374d67ad7c5a1f7a91d4442633b79d6a72 | MIT-0; provenance not listed |
+| [pycparser-3.12-py3-none-any.whl](https://pypi.org/project/pycparser/3.12/#files) | 62600 | a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e | BSD-3-Clause; provenance not listed |
+
+Official PyPI artifact metadata was checked for exact filename, size,
+digest and non-yanked status on 2026-12-25. Listing provenance is not an
+independent attestation verification; these are fixed reviewed file
+digests. The earlier isolated experiments used 46.0.5; the candidate
+updates to 51.0.1 after reviewing the
+[PyCA changelog](https://cryptography.io/en/51.0.1/changelog/) and later
+security corrections, with exact older/newer synthetic ciphertext
+compatibility tests. Recheck supported wheel versions and security
+advisories before actual publication.
+
+With a private, exact wheelhouse containing only those three verified
+files, use the reviewed source and full commit ID:
+
+```sh
+python3 -B resource_package.py --repo "$(pwd -P)" \
+  --revision "$reviewed_commit" --wheelhouse "$private_wheelhouse" \
+  --output "$private_artifact"
+```
+
+The test environment installs the locked local wheels using
+`python -m pip --isolated install --no-index --require-hashes
+--only-binary=:all: --no-deps --find-links ... -r
+requirements-encryption-macos-arm64.txt` in a disposable virtual
+environment. The package installer itself uses validated offline wheel
+extraction into a generation-private directory; no pip, network, global
+Python modification, shell startup, Keychain, daemon, live credentials
+or service configuration is needed at installation time. Paths,
+permissions, exact members/hashes, duplicate and symlink archive
+entries are validated. Owner read-only generation files and directories
+prevent accidental modification; the doctor checks the whole inventory
+against the retained artifact and its previously verified digest.
+Coordinated same-UID replacement of all package files and the stored
+digest is not a cryptographic provenance guarantee.
+
+The package mode is an explicit alternative to the existing flat source
+installer:
+
+```sh
+python3 -B install.py install --target "$private_target" \
+  --artifact "$private_artifact" --artifact-sha256 "$reviewed_sha256" \
+  --revision "$reviewed_commit" --confirm-offline
+python3 -B install.py doctor --target "$private_target"
+```
+
+The doctor reports exact version/revision/artifact digest, verifies
+private dependency origins and versions, linked OpenSSL, and a harmless
+AEAD/HKDF self-check. Opaque fixture/default/installed processing remains
+disabled; the package is a dependency candidate, not permission to
+activate that path.
+
+An explicit verified artifact is required for a package upgrade; an
+ordinary source upgrade cannot silently downgrade a package generation.
+The previous flat manifest and source generation remain valid readers,
+but switching to/from a package still requires the documented offline
+producer freeze/drain/private daemon stop and conservative cooperative
+state guard. Installed package files and every dependency are verified
+before the atomic symlink switch. A pre-switch interruption preserves the
+previous active generation; a post-switch sync uncertainty requires
+inspection, not automatic retry/rollback. Active/parked/ambiguous
+registrations, unsafe configuration/index/lease/journal or protected
+delivery lineage under `resource-payload-delivery` (or related reserved
+state names) hold the switch. Existing state is never reset. A raw-only
+drained namespace can explicitly roll back to a retained validated flat
+generation; protected lineage must not be given to an incompatible
+reader. Human-confirmed offline state is still required: cooperative
+locks/record checks cannot prove external native producers and timers
+are stopped. Unrelated manual native stashes are not adopted or changed.
+
+Actual approved distribution/tagging, installed dependency activation
+and production custody, state-format migration/retirement contract,
+parallel and real deployment acceptance, externally verified complete
+producer inventory and final release remain separate gates.

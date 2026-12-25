@@ -15,6 +15,12 @@ import re
 import secrets
 import stat
 
+from pathlib import Path
+_generation=Path(__file__).resolve().parent
+if _generation.parent.name=="admission-versions":
+    from resource_package import activate_dependencies
+    activate_dependencies(_generation)
+
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.exceptions import InvalidTag
