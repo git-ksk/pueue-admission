@@ -93,6 +93,7 @@ def legacy_compatibility(q):
     # A private wrapper selects only this owned synthetic namespace; the
     # ordinary legacy worker and REAL Resource Guard execute unchanged.
     bin_dir=q.root/"home/.local/bin"
+    legacy_work=q.root/"legacy-work";legacy_work.mkdir(mode=0o700)
     worker=bin_dir/"resource-submit"
     wrapper=shlex.join([PYTHON,"-B",str(HERE),"--legacy-entry"])
     worker.write_text("#!/bin/sh\nexec "+wrapper+' "$@"\n')
@@ -105,7 +106,7 @@ def legacy_compatibility(q):
         ident=q.add(str(worker),kind,"--token",secrets.token_hex(16),
                     "--min-free-gib","15","--","/usr/bin/true",
                     options=("--group",group,"--label","legacy-fixture-"+kind,
-                             "--working-directory",str(q.root/CWD)))
+                             "--working-directory",str(legacy_work)))
         result[ident]=q.status(ident,"Done","Success")
     require(not (q.root/"home/.local/state/resource-heavy-lease.json").exists()
             and not (q.root/"home/.local/state/resource-extra-lease.json").exists(),
@@ -122,7 +123,7 @@ def legacy_entry(args):
     import resource_admission as ad
     cwd=Path.cwd();root=cwd.parent
     POC["fixture_root"](root)
-    require(cwd.name==CWD and len(args)==7 and args[0] in ("heavy-run","review-run")
+    require(cwd.name=="legacy-work" and len(args)==7 and args[0] in ("heavy-run","review-run")
             and args[1]=="--token" and ad.TOKEN.fullmatch(args[2])
             and args[3:]==["--min-free-gib","15","--","/usr/bin/true"],
             "not the exact harmless legacy fixture worker")
