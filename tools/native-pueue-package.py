@@ -2,6 +2,9 @@
 """Offline package lifecycle with one disposable native Pueue namespace."""
 import argparse
 import hashlib
+import fcntl
+import shlex
+import warnings
 import io
 import json
 import os
@@ -113,18 +116,114 @@ def scenario(q,artifact,sha,revision):
     require(q.status(manual,"Stashed")==manual_initial,"manual stash changed")
     observed=json.loads(invoke(q,home,"resource-status","--json","--task",ident))
     require(observed["payload_observation"]["payload_exit_code"]==0,"payload outcome unavailable")
-    before=snapshot_state(home);q.stop()
+    # One explicitly owned historical direct (unkeyed) fixture, rather
+    # than a normal resource job. Its #40 receipt must also gate cutover.
+    (state/"resource-park-dispatch-frozen").unlink()
+    direct_mark=q.root/"direct-launched"
+    direct=invoke(q,home,"resource-submit","unit","--label","package-direct-fixture",
+                  "--min-free-gib","10","--disk-mib","128","--",*C["action"](direct_mark))
+    final_direct=q.status(direct,"Done","Success")
+    require(direct_mark.read_bytes()==b"run\n","direct fixture missing exact execution")
+    direct_token=shlex.split(final_direct["command"]);direct_token=direct_token[direct_token.index("--token")+1]
+    freeze(q,home);before=snapshot_state(home);q.stop()
+    # The guard must validate all private known #40 receipts, including
+    # non-keyed attempts and partial/unrecognized direct history.
+    outcome=state/"resource-outcomes";waiting=state/"resource-waiting"
+    launch=outcome/(direct_token+"-launch.json");exit_file=outcome/(direct_token+"-exit.json")
+    wait=waiting/(direct_token+".json")
+    for file in (launch,exit_file,wait):
+        saved=file.read_bytes();file.unlink()
+        guarded(q,home,upgrade)
+        C["fixture_note"](file,saved)
+    for field in ("native_start","generation","owner_pid"):
+        saved=launch.read_bytes();bad=json.loads(saved);bad.pop(field)
+        launch.write_text(json.dumps(bad));guarded(q,home,upgrade);launch.write_bytes(saved)
+    saved=wait.read_bytes();bad=json.loads(saved);bad["phase"]="waiting"
+    wait.write_text(json.dumps(bad));guarded(q,home,upgrade);wait.write_bytes(saved)
+    wait.chmod(0o644);guarded(q,home,upgrade);wait.chmod(0o600)
+    for fault in (outcome/(direct_token+"-pending.json"),waiting/("f"*32+".json"),
+                  outcome/("f"*32+"-launch.json"),outcome/"unknown-record"):
+        C["fixture_note"](fault,b"{}");guarded(q,home,upgrade);fault.unlink()
+    # A malformed revoked row cannot be made acceptable by updating its
+    # registration index to match the same malformed data.
+    revoked=state/"resource-parked/999.json";index=state/"resource-registration-index.json"
+    original_index=index.read_bytes();idx=json.loads(original_index)
+    r={"id":"999","version":2,"phase":"revoked","authorized":True,"fingerprint":"e"*64,
+       "token":"f"*32,"created":time.time(),"task_created_at":final_direct["created_at"]}
+    C["fixture_note"](revoked,json.dumps(r).encode())
+    idx["999"]=[r["token"],r["fingerprint"],None,None,r["created"]]
+    index.write_text(json.dumps(idx))
+    guarded(q,home,upgrade);revoked.unlink();index.write_bytes(original_index)
+    lock=state/("resource-v2-"+direct_token+".lock")
+    fd=os.open(lock,os.O_RDWR|os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        guarded(q,home,upgrade)
+    finally:os.close(fd)
+    require(snapshot_state(home)==before,"negative evidence fixture restoration changed state")
     # Proven false digest and interrupted staging cannot change active reader.
     guarded(q,home,lambda:install.manage("upgrade",home,artifact=artifact,artifact_sha256="0"*64,revision=revision))
+    local=home/".local";packages=local/"admission-versions"
     with patch.object(pkg,"populate",side_effect=OSError("synthetic staging interruption")):
         guarded(q,home,upgrade)
+    pending_stages=list(packages.glob(".pending-*"))
+    require(len(pending_stages)==1 and not list(pending_stages[0].iterdir()),"owned interrupted stage not exact")
+    guarded(q,home,upgrade) # never implicitly ignore a prior interrupted operation
+    pending_stages[0].rmdir() # explicit cleanup of our empty synthetic stage only
     original_replace=Path.replace
     def interrupt_switch(self,target):
         if self.name.startswith(".switch-"):raise OSError("synthetic pre-switch interruption")
         return original_replace(self,target)
+    def checked_switch_cleanup(expect_marker=True):
+        switches=list(local.glob(".switch-*"))
+        require(len(switches)==1 and switches[0].is_symlink(),"unexpected interrupted switch evidence")
+        selected=switches[0].resolve()
+        require(selected.parent==packages and selected!=legacy and install.verify(selected)["artifact_sha256"]==sha,
+                "unpublished fixture generation not verified")
+        marker=local/".package-switch-pending"
+        if expect_marker:
+            info=json.loads(marker.read_text())
+            require(info["from"]==str(legacy.relative_to(local)) and info["to"]==str(selected.relative_to(local)),
+                    "interrupted switch marker mismatch")
+            marker.unlink()
+        else:require(not marker.exists(),"unexpected switch commit marker")
+        switches[0].unlink();pkg.sync_dir(local)
     with patch.object(Path,"replace",interrupt_switch):
         guarded(q,home,upgrade)
-    upgrade();new=(home/".local/bin").resolve()
+    guarded(q,home,upgrade)
+    checked_switch_cleanup()
+    # A config/state authority change during package preparation must
+    # prevent activation even if the wheel/artifact itself is valid.
+    original_populate=pkg.populate;marker=state/"resource-park-dispatch-frozen";marker_bytes=marker.read_bytes()
+    def drift(*args):
+        result=original_populate(*args)
+        marker.write_bytes(b"synthetic changed freeze during prepare")
+        return result
+    with patch.object(pkg,"populate",drift):
+        stop_expected(upgrade)
+    require((local/"bin").resolve()==legacy and marker.read_bytes()!=marker_bytes,"prepare authority drift was activated")
+    guarded(q,home,upgrade)
+    marker.write_bytes(marker_bytes);checked_switch_cleanup(expect_marker=False)
+    require(snapshot_state(home)==before,"prepare fault changed other retained state")
+    # Failure of the directory fsync after symlink replacement is an
+    # uncertain activation, not permission to retry or automatically roll back.
+    original_sync=pkg.sync_dir
+    def post_switch_sync(path):
+        if path==local and (local/"bin").resolve()!=legacy:raise OSError("synthetic post-switch sync loss")
+        return original_sync(path)
+    with patch.object(pkg,"sync_dir",post_switch_sync):
+        stop_expected(upgrade)
+    new=(local/"bin").resolve()
+    require(new!=legacy and install.verify(new)["artifact_sha256"]==sha
+            and (local/".package-switch-pending").is_file() and snapshot_state(home)==before,
+            "uncertain activation did not retain exact marker/state")
+    guarded(q,home,upgrade)
+    # Explicitly inspect and accept the already verified active fixture
+    # generation and durable state, never repeat the interrupted operation.
+    info=json.loads((local/".package-switch-pending").read_text())
+    require(info["from"]==str(legacy.relative_to(local)) and info["to"]==str(new.relative_to(local)),
+            "uncertain activation marker identity mismatch")
+    pkg.sync_dir(local);(local/".package-switch-pending").unlink();pkg.sync_dir(local)
     require(new!=legacy and snapshot_state(home)==before,"upgrade mutated registry/config/state")
     verified=install.verify(new)
     require(verified["revision"]==revision and verified["artifact_sha256"]==sha,"installed provenance mismatch")
@@ -135,13 +234,34 @@ def scenario(q,artifact,sha,revision):
     stop_expected(lambda:install.manage("doctor",home))
     dep.chmod(0o600);dep.write_bytes(saved);dep.chmod(0o400)
     require(install.verify(new)==verified,"restored artifact verification mismatch")
+    fake=q.root/"untrusted-deps";fake.mkdir(mode=0o700)
+    fake_module=fake/"cryptography";fake_module.mkdir(mode=0o700)
+    C["fixture_note"](fake_module/"__init__.py",b"__version__='fixture-fake'\n")
+    loader="""import sys;from pathlib import Path
+active=Path(sys.argv[1]);fake=sys.argv[2];sys.path.insert(0,str(active))
+import resource_package as p
+sys.path.insert(0,fake);sys.path.append(str(active/'deps'))
+if sys.argv[3]=='preload':
+ import cryptography
+ try:p.activate_dependencies(active)
+ except ValueError:sys.exit(0)
+ sys.exit(1)
+p.activate_dependencies(active)
+import cryptography
+assert Path(cryptography.__file__).resolve().is_relative_to(active/'deps')
+"""
+    for lane in ("preload","order"):
+        ans=subprocess.run([PYTHON,"-I","-B","-c",loader,str(new),str(fake),lane],
+                           cwd=new,env={"HOME":str(home),"PATH":"/usr/bin:/bin"},capture_output=True,timeout=30)
+        require(ans.returncode==0,"mixed interpreter dependency guard failed")
     q.start();owned_client(q,home)
-    require(q.status(ident,"Done","Success")==terminal and q.status(manual,"Stashed")==manual_initial,
-            "native accepted/manual identities not preserved")
-    require(invoke(q,home,*submit)==ident and len(q.tasks())==2,"old ID was registered again")
+    require(q.status(ident,"Done","Success")==terminal and q.status(manual,"Stashed")==manual_initial
+            and q.status(direct,"Done","Success")==final_direct,
+            "native accepted/manual/direct identities not preserved")
+    require(invoke(q,home,*submit)==ident and len(q.tasks())==3,"old ID was registered again")
     invoke(q,home,"resource-submit","unit","--label","new-while-frozen","--request-id","package-new-denied","--","/usr/bin/true",expected=75)
     invoke(q,home,"resource-submit","unit","--fixture-opaque","--label","opaque-disabled","--","/usr/bin/true",expected=75)
-    require(q.tasks()=={ident:terminal,manual:manual_initial},"candidate enabled new work")
+    require(q.tasks()=={ident:terminal,manual:manual_initial,direct:final_direct},"candidate enabled new work")
     q.stop()
     # Compatible raw-only offline rollback is explicit, not a fallback.
     before=snapshot_state(home)
@@ -155,7 +275,18 @@ def scenario(q,artifact,sha,revision):
         C["fixture_note"](lineage/name,b"synthetic retained evidence\n")
     guarded(q,home,lambda:install.manage("rollback",home,legacy.name))
     guarded(q,home,upgrade)
-    print("Native package lifecycle PASS: accepted/active holds; exact artifact upgrade, read-only old ID, raw-only rollback; protected lineage held")
+    # Separate empty private namespace: explicit new artifact install and
+    # offline detach preserve exact verified generation and config/state.
+    fresh=q.root/"fresh-package-home"
+    install.manage("install",fresh,artifact=artifact,artifact_sha256=sha,revision=revision)
+    fresh_generation=(fresh/".local/bin").resolve()
+    require(install.verify(fresh_generation)["artifact_sha256"]==sha,"clean artifact installation not verified")
+    C["fixture_note"](fresh/".local/state/resource-park-dispatch-frozen",b"offline empty fixture\n")
+    fresh_before=snapshot_state(fresh)
+    install.manage("uninstall",fresh)
+    require(not os.path.lexists(fresh/".local/bin") and install.verify(fresh_generation)["artifact_sha256"]==sha
+            and snapshot_state(fresh)==fresh_before,"offline detach did not preserve package/state")
+    print("Native package lifecycle PASS: accepted/active/direct/unknown history and lock holds; exact artifact upgrade, interrupted staging/switch/uncertain activation held, mixed dependency origin denied, read-only old ID, raw-only rollback; protected lineage held")
 
 
 def corrupt_archives(raw,revision):
@@ -174,10 +305,25 @@ def corrupt_archives(raw,revision):
     def symlink(vals):
         n="source/resource-submit";e,v=vals[n];e.external_attr=(stat.S_IFLNK|0o777)<<16
         vals[n]=(e,v)
-    for change in (missing,traversal,symlink):
+    def casefold(vals):
+        e=zipfile.ZipInfo("SOURCE/resource-submit");e.create_system=3;e.external_attr=(stat.S_IFREG|0o600)<<16
+        vals[e.filename]=(e,b"x")
+    def wheel_tamper(vals):
+        n=next(n for n in vals if n.startswith("wheels/"));e,v=vals[n];vals[n]=(e,v[:-1]+bytes([v[-1]^1]))
+    for change in (missing,traversal,symlink,casefold,wheel_tamper):
         bad=make(change);stop_expected(lambda:pkg.parse_artifact(bad,pkg.digest(bad),revision))
+    duplicate=io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as src,zipfile.ZipFile(duplicate,"w") as dest:
+        for e in src.infolist():dest.writestr(e,src.read(e))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore",UserWarning)
+            dest.writestr(src.infolist()[0],src.read(src.infolist()[0]))
+    bad=duplicate.getvalue();stop_expected(lambda:pkg.parse_artifact(bad,pkg.digest(bad),revision))
     stop_expected(lambda:pkg.parse_artifact(raw,"0"*64,revision))
-    print("Artifact missing/traversal/symlink/external checksum negative PASS")
+    stop_expected(lambda:pkg.parse_artifact(raw,pkg.digest(raw),"0"*40))
+    for invalid in (b'{"value":NaN}',b'{"value":Infinity}',b'{"value":1e999}'):
+        stop_expected(lambda:pkg.strict_json(invalid))
+    print("Artifact missing/traversal/symlink/duplicate/casefold/tamper/checksum/revision/finite JSON negative PASS")
 
 
 def main():
@@ -193,13 +339,14 @@ def main():
             q.cleanup()
             # Only our private disposable generations; owner read-only
             # permissions are restored solely for fixture removal.
-            versions=q.root/"home/.local/admission-versions"
-            if versions.is_dir():
-                for d,_,files in os.walk(versions):
-                    Path(d).chmod(0o700)
-                    for f in files:
-                        x=Path(d)/f
-                        if not x.is_symlink():x.chmod(0o600)
+            for owned_home in ("home","fresh-package-home"):
+                versions=q.root/owned_home/".local/admission-versions"
+                if versions.is_dir():
+                    for d,_,files in os.walk(versions):
+                        Path(d).chmod(0o700)
+                        for f in files:
+                            x=Path(d)/f
+                            if not x.is_symlink():x.chmod(0o600)
 
 
 if __name__=="__main__":

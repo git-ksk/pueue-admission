@@ -87,14 +87,27 @@ but switching to/from a package still requires the documented offline
 producer freeze/drain/private daemon stop and conservative cooperative
 state guard. Installed package files and every dependency are verified
 before the atomic symlink switch. A pre-switch interruption preserves the
-previous active generation; a post-switch sync uncertainty requires
-inspection, not automatic retry/rollback. Active/parked/ambiguous
-registrations, unsafe configuration/index/lease/journal or protected
-delivery lineage under `resource-payload-delivery` (or related reserved
-state names) hold the switch. Existing state is never reset. A raw-only
+previous active generation; a post-switch sync uncertainty keeps the
+owner-only pending switch journal for inspection, not automatic retry or
+rollback. An unfinished stage, switch link or switch marker blocks
+subsequent operations; the installer does not delete unknown evidence. Active/parked/ambiguous
+registrations, busy known lifetime/health/launch locks, malformed or
+orphaned direct **and** keyed waiting/launch/pending/exit evidence,
+unsafe configuration/index/lease/journal or protected delivery lineage under `resource-payload-delivery` (or related reserved
+state names) hold the switch. The retained active generation's original #40 typed receipt validators
+run in a separate isolated interpreter with the exact private HOME
+and no native client call. The package rechecks cooperative lock
+identities and authority/receipt proof immediately before switching.
+Missing historical outcome evidence is a hold, not fabricated
+terminal status; the caller still has to establish the actual native
+producer/drain boundary. Existing state is never reset. A raw-only
 drained namespace can explicitly roll back to a retained validated flat
 generation; protected lineage must not be given to an incompatible
-reader. Human-confirmed offline state is still required: cooperative
+reader. The flat reader retains its existing unsigned manifest and
+`__pycache__` compatibility; that is not the new immutable package
+guarantee. This checkpoint proves old flat ↔ exact 0.1.1 package
+compatibility only, not rollback to another unknown dependency package
+version, or adoption of historical raw native tasks lacking receipts. Human-confirmed offline state is still required: cooperative
 locks/record checks cannot prove external native producers and timers
 are stopped. Unrelated manual native stashes are not adopted or changed.
 

@@ -8,6 +8,8 @@ import argparse
 import hashlib
 import io
 import json
+import math
+import datetime
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -64,7 +66,7 @@ def digest(raw):
 
 
 def canonical(value):
-    return json.dumps(value,ensure_ascii=True,sort_keys=True,separators=(",",":")).encode("ascii")
+    return json.dumps(value,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False).encode("ascii")
 
 
 def strict_json(raw):
@@ -74,7 +76,12 @@ def strict_json(raw):
             if key in data:raise stop()
             data[key]=value
         return data
-    try:return json.loads(raw,object_pairs_hook=pairs)
+    def constant(_):raise stop()
+    def finite(value):
+        number=float(value)
+        if not math.isfinite(number):raise stop()
+        return number
+    try:return json.loads(raw,object_pairs_hook=pairs,parse_constant=constant,parse_float=finite)
     except (ValueError,TypeError,RecursionError):raise stop() from None
 
 
@@ -300,16 +307,35 @@ def verify_generation(folder):
     return expected
 
 
+def dependency_origins(deps):
+    names=("cryptography","cffi","_cffi_backend","pycparser")
+    rust=sys.modules.get("cryptography.hazmat.bindings._rust")
+    rust_location=getattr(rust,"__file__",None)
+    trusted_rust=rust_location and Path(rust_location).resolve().is_relative_to(deps)
+    for name,module in tuple(sys.modules.items()):
+        if name.split(".")[0] not in names:continue
+        location=getattr(module,"__file__",None)
+        if not location:
+            # PyO3 exposes nested modules from the verified extension;
+            # they have no independently importable filesystem origin.
+            if trusted_rust and name.startswith("cryptography.hazmat.bindings._rust."):
+                continue
+            raise stop()
+        if not Path(location).resolve().is_relative_to(deps):raise stop()
+
+
 def activate_dependencies(folder):
     target_ok()
     verify_generation(folder)
     deps=folder/"deps"
     sys.dont_write_bytecode=True
-    for name,module in tuple(sys.modules.items()):
-        if name in ("cryptography","cffi","_cffi_backend","pycparser"):
-            location=getattr(module,"__file__",None)
-            if not location or not Path(location).resolve().is_relative_to(deps):raise stop()
-    if str(deps) not in sys.path:sys.path.insert(0,str(deps))
+    dependency_origins(deps)
+    sys.path[:]=[str(deps),*(p for p in sys.path if p!=str(deps))]
+    import importlib.metadata as md
+    import cryptography,cffi,pycparser,_cffi_backend
+    dependency_origins(deps)
+    for meta in WHEELS.values():
+        if md.version(meta["name"])!=meta["version"]:raise stop()
 
 
 def selfcheck(folder):
@@ -340,6 +366,78 @@ def package_selfcheck(folder,home):
     if result.returncode or not result.stdout.startswith(b"Verified isolated dependencies:"):
         raise stop()
     return result.stdout.decode("ascii").strip()
+
+
+def validate_outcomes(state,records,w):
+    """Use the retained active generation's #40 typed receipt validators."""
+    directories={"wait":state/"resource-waiting","outcome":state/"resource-outcomes"}
+    named={}
+    for role,directory in directories.items():
+        entries=set()
+        if os.path.lexists(directory):
+            private_dir(directory)
+            for name in os.listdir(directory):
+                match=re.fullmatch(r"([0-9a-f]{32})\.json" if role=="wait" else
+                                   r"([0-9a-f]{32})-(launch|exit)\.json",name)
+                if match is None:raise stop()
+                entries.add((match[1],"wait" if role=="wait" else match[2]))
+        named[role]=entries
+    waits={token for token,_ in named["wait"]}
+    launches={token for token,kind in named["outcome"] if kind=="launch"}
+    exits={token for token,kind in named["outcome"] if kind=="exit"}
+    if waits!=launches or waits!=exits:raise stop()
+    proof={}
+    identities={"task","created_at","token","kind","generation","owner_pid","native_enqueued_at","native_start"}
+    wait_fields=identities|{"first_wait","phase","reason","updated","result","auto_replay"}
+    kinds={"review","unit","build","heavy","emulator","simulator","deploy"}
+    by_token={r["token"]:r for r in records.values()}
+    if len(by_token)!=len(records):raise stop()
+    for token in sorted(waits):
+        wait=w._read(directories["wait"]/(token+".json"))
+        launch=w._read(directories["outcome"]/(token+"-launch.json"))
+        exit=w._read(directories["outcome"]/(token+"-exit.json"))
+        if (not w._valid_identity(launch) or not w._valid_exit(exit,launch)
+                or type(wait) is not dict or set(wait)!=wait_fields
+                or launch["token"]!=token or launch["generation"]!=w.GEN
+                or launch["kind"] not in kinds or wait["phase"]!="terminal"
+                or wait["auto_replay"] is not False or wait["reason"] is not None
+                or type(wait["result"]) is not int or wait["result"]!=exit["exit_code"]
+                or any(type(wait[k]) is not type(launch[k]) or wait[k]!=launch[k] for k in identities)
+                or any(type(wait[k]) not in (int,float) or not math.isfinite(wait[k]) or wait[k]<=0
+                       for k in ("first_wait","updated")) or wait["updated"]<wait["first_wait"]):
+            raise stop()
+        stamps=[datetime.datetime.fromisoformat(launch[k]) for k in ("created_at","native_enqueued_at","native_start")]
+        if not stamps[0]<=stamps[1]<=stamps[2]:raise stop()
+        if token in by_token:
+            rec=by_token[token]
+            if rec["phase"]!="dispatched" or rec["id"]!=launch["task"] or rec["task_created_at"]!=launch["created_at"]:
+                raise stop()
+        proof[token]=[wait,launch,exit]
+    if any(rec["phase"]=="dispatched" and rec["token"] not in proof for rec in records.values()):
+        raise stop()
+    return digest(canonical(proof))
+
+
+def terminal_history_probe(home,generation,records):
+    # No native queue call; import only the retained verified active reader
+    # under its own private HOME. Use reviewed source validator, not a
+    # replacement of its runtime or an arbitrary user-supplied module.
+    code="""import sys,json,importlib.util
+from pathlib import Path
+active=Path(sys.argv[1]);sys.path.insert(0,str(active))
+import resource_waiting as w,resource_runtime as rt
+if not (rt.INSTALLED and Path(w.__file__).resolve().parent==active and rt.S==Path.home()/'.local/state'):raise ValueError('private active reader unavailable')
+spec=importlib.util.spec_from_file_location('verified_package_probe',sys.argv[2])
+p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
+print(p.validate_outcomes(rt.S,p.strict_json(sys.stdin.buffer.read()),w))
+"""
+    result=subprocess.run([sys.executable,"-I","-B","-c",code,str(generation),str(Path(__file__).resolve())],
+                          env={"HOME":str(home),"PATH":"/usr/bin:/bin","LC_ALL":"C"},cwd=generation,
+                          input=canonical(records),capture_output=True,timeout=30)
+    try:value=result.stdout.strip().decode("ascii")
+    except UnicodeError:raise stop() from None
+    if result.returncode or not HEX.fullmatch(value):raise stop()
+    return value
 
 
 if __name__=="__main__":
