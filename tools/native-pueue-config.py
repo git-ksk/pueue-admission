@@ -273,7 +273,7 @@ def scenario(q):
     allowed_token = option(options(allowed_done, configured_worker, "deploy", allowed_marker), "--token")
     floor_token = option(floor_argv, "--token")
     require(waiting.observe_payload_exit(state, waiting.read_waiting_for_outcome(state, allowed_token),
-                task=allowed, created=allowed_done["created_at"], token=allowed_token, kind="deploy") == 0
+                task=allowed, created=allowed_done["created_at"], token=allowed_token, kind="deploy",native=waiting.native_attempt(allowed_done["status"])) == 0
             and not (state / "resource-outcomes" / (floor_token + "-launch.json")).exists(),
             "deploy payload success evidence or pre-launch deferral distinction missing")
 

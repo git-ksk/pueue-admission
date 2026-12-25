@@ -209,11 +209,13 @@ locks and journal checks. Operators must not remove an uncertain fence or
 replay a started or ambiguous operation.
 
 New v2 attempts record private launch and exit evidence under
-`resource-outcomes`; the native task identity and waiting receipt must
-match. The launch and exit records are immutable, with a durable pending
+`resource-outcomes`; the native task ID, creation time, enqueue/start timestamps, token and waiting
+receipt must match (including after an in-place restart). The launch and exit records are immutable, with a durable pending
 marker around exit publication. Evidence contains no payload command,
 working path, environment, label or credentials. A storage failure
-retains the existing supervision fence; it is not a reason to replay.
+retains the existing supervision fence; it is not a reason to replay. Storage
+checks assume cooperative same-owner processes; they are not isolation from
+a malicious process running as that owner or replacing ancestor directories.
 Older receipts and legacy heavy-run/review-run/parallel paths have no new
 payload evidence and keep their existing behavior. Outcome history uses the
 existing isolated state boundary; migration/rollback must retain it

@@ -152,7 +152,9 @@ def payload_observation(s,task):
           rt.emergency_path('v2-'+token+'-recovery').name}
   result['cleanup_fence']='FENCE_OBSERVED' if fences.intersection(names) else 'NO_FENCE_OBSERVED'
   receipt=outcome.read_waiting_for_outcome(rt.S,token)
-  code=outcome.observe_payload_exit(rt.S,receipt,task=task,created=created,token=token,kind=kind)
+  native=outcome.native_attempt(status)
+  if native is None:return result
+  code=outcome.observe_payload_exit(rt.S,receipt,task=task,created=created,token=token,kind=kind,native=native)
   result.update(payload_state='EXIT_OBSERVED',payload_exit_code=code)
  except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,rt.Deferred):
   pass

@@ -1,10 +1,13 @@
 """Observational pre-launch receipts. Never an authorization to restart/replay."""
-import os, pathlib, time, re, stat, json, uuid
+import os, pathlib, time, re, stat, json, uuid, datetime, math
 import resource_runtime as rt
 GEN='20261217-hardening1'
 def identity(k,t,kind,token):
     if not re.fullmatch('[0-9a-f]{32}',token) or not str(k).isdigit() or not rt.identity(t):raise rt.Deferred('invalid wait identity')
-    return {'task':str(k),'created_at':rt.identity(t),'kind':kind,'token':token,'generation':GEN,'first_wait':time.time(),'owner_pid':os.getpid()}
+    rec={'task':str(k),'created_at':rt.identity(t),'kind':kind,'token':token,'generation':GEN,'first_wait':time.time(),'owner_pid':os.getpid()}
+    attempt=native_attempt(t.get('status'))
+    if attempt is not None:rec.update(native_enqueued_at=attempt[0],native_start=attempt[1])
+    return rec
 def mark(rec,phase,reason,result=None):
     # No command, path, environment or credential data. Reason strings come from policy, not payload.
     root=rt.S/'resource-waiting';root.mkdir(mode=0o700,exist_ok=True);st=root.lstat()
@@ -14,8 +17,8 @@ def mark(rec,phase,reason,result=None):
     if rt.exists_strict(p):
         st=p.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:raise rt.Deferred('unsafe waiting receipt')
-        old=json.loads(p.read_text())
-        if any(old.get(k)!=rec[k] for k in ('task','created_at','token','generation','kind','owner_pid')):raise rt.Deferred('waiting receipt identity mismatch')
+        old=_checked_wait_record(p)
+        if any(old.get(k)!=rec[k] for k in ('task','created_at','token','generation','kind','owner_pid')) or any(old.get(k)!=rec.get(k) for k in ('native_enqueued_at','native_start')):raise rt.Deferred('waiting receipt identity mismatch')
         if old.get('phase') not in (('waiting',) if phase!='terminal' else ('launch-boundary',)):raise rt.Deferred('previous launch boundary requires reconciliation')
         rec['first_wait']=old['first_wait']
     if phase=='terminal' and not rt.exists_strict(p):raise rt.Deferred('missing launch boundary')
@@ -33,8 +36,8 @@ def previous(rec):
     if not rt.exists_strict(p):return False
     st=p.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:raise rt.Deferred('unsafe previous wait receipt')
-    old=json.loads(p.read_text())
-    if any(old.get(k)!=rec[k] for k in ('task','created_at','token','generation','kind')) or old.get('phase')!='waiting' or old.get('owner_pid')!=os.getpid():raise rt.Deferred('previous attempt requires reconciliation')
+    old=_checked_wait_record(p)
+    if any(old.get(k)!=rec[k] for k in ('task','created_at','token','generation','kind')) or any(old.get(k)!=rec.get(k) for k in ('native_enqueued_at','native_start')) or old.get('phase')!='waiting' or old.get('owner_pid')!=os.getpid():raise rt.Deferred('previous attempt requires reconciliation')
     rec['first_wait']=old['first_wait'];return True
 
 
@@ -42,8 +45,34 @@ def previous(rec):
 TOKEN = re.compile(r"[0-9a-f]{32}")
 TASK = re.compile(r"(?:0|[1-9][0-9]{0,19})")
 LIMIT = 16 * 1024
+LEASE_LIMIT = 1024 * 1024
 FIELDS = {"schema", "task", "created_at", "token", "kind", "generation",
-          "owner_pid", "supervisor_birth", "launch_id"}
+          "owner_pid", "supervisor_birth", "launch_id", "native_enqueued_at", "native_start"}
+
+
+NATIVE_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+
+
+def _timestamp(value):
+    if type(value) is not str or not NATIVE_TIMESTAMP.fullmatch(value):
+        return False
+    try:
+        datetime.datetime.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def native_attempt(status):
+    # Native restart --in-place may keep ID, created_at, argv and token.
+    # Running/Paused/Done must prove the same enqueue and start evidence.
+    if not isinstance(status, dict) or len(status) != 1:
+        return None
+    phase, data = next(iter(status.items()))
+    if phase not in ("Running", "Paused", "Done") or not isinstance(data, dict):
+        return None
+    pair = (data.get("enqueued_at"), data.get("start"))
+    return pair if all(_timestamp(value) for value in pair) else None
 
 
 def _sync_dir(root):
@@ -55,6 +84,9 @@ def _sync_dir(root):
 
 
 def _root(state, create=False):
+    st=state.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o022:
+        raise ValueError("unsafe state directory")
     root = state / "resource-outcomes"
     if create:
         try:
@@ -77,6 +109,7 @@ def _valid_identity(rec):
             and type(rec["launch_id"]) is str and TOKEN.fullmatch(rec["launch_id"]) is not None
             and all(type(rec[k]) is str and 0 < len(rec[k]) <= 256
                     for k in ("created_at", "kind", "generation", "supervisor_birth"))
+            and all(_timestamp(rec[k]) for k in ("created_at", "native_enqueued_at", "native_start"))
             and type(rec["owner_pid"]) is int and rec["owner_pid"] > 1)
 
 
@@ -85,17 +118,56 @@ def _identity(st):
             st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _read(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        st = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
-                or st.st_nlink != 1 or st.st_mode & 0o077 or st.st_size > LIMIT):
-            raise ValueError("unsafe outcome record")
-        raw = stream.read(LIMIT + 1)
-        if len(raw) > LIMIT or _identity(st) != _identity(os.fstat(stream.fileno())) or _identity(st) != _identity(path.lstat()):
-            raise ValueError("outcome record changed during observation")
-        return json.loads(raw.decode("utf-8"))
+def _strict_json(raw):
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise ValueError("duplicate outcome field")
+            result[key] = value
+        return result
+    def constant(_):
+        raise ValueError("non-finite outcome field")
+    def finite(value):
+        number = float(value)
+        if not math.isfinite(number):raise ValueError("non-finite outcome field")
+        return number
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant, parse_float=finite)
+
+
+def _directory_id(st):
+    return st.st_dev, st.st_ino, st.st_uid, st.st_mode
+
+
+def _read(path, limit=LIMIT):
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        identity = _directory_id(os.fstat(parent))
+        if identity != _directory_id(path.parent.lstat()):
+            raise ValueError("outcome directory changed")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) not in (0o400, 0o600)
+                    or st.st_size > limit):
+                raise ValueError("unsafe outcome record")
+            raw = stream.read(limit + 1)
+            if (len(raw) > limit or _identity(st) != _identity(os.fstat(stream.fileno()))
+                    or _identity(st) != _identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+                    or identity != _directory_id(path.parent.lstat())):
+                raise ValueError("outcome record changed during observation")
+            return _strict_json(raw)
+    finally:
+        os.close(parent)
+
+def _checked_wait_record(path):
+    try:
+        value=_read(path)
+        if not isinstance(value,dict):raise ValueError("invalid waiting record")
+        return value
+    except (OSError,ValueError,RecursionError) as exc:
+        raise rt.Deferred("waiting receipt observation unavailable") from exc
 
 
 def _exists(path):
@@ -109,21 +181,31 @@ def _exists(path):
 def _publish_new(path, record):
     # The v2 worker owns the task lock. O_EXCL + link also refuse a
     # conflicting immutable record instead of replacing it.
-    temp = path.parent / ("." + uuid.uuid4().hex + ".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temp = "." + uuid.uuid4().hex + ".tmp"
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(record, stream, sort_keys=True, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temp, path, follow_symlinks=False)
+        before = _directory_id(os.fstat(parent))
+        if before != _directory_id(path.parent.lstat()) or before[2] != os.getuid() or before[3] & 0o077:
+            raise ValueError("unsafe outcome parent")
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(record, stream, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(temp, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        finally:
+            os.unlink(temp, dir_fd=parent)
+        _sync_dir(path.parent)
+        if before != _directory_id(path.parent.lstat()):
+            raise ValueError("outcome parent changed")
     finally:
-        temp.unlink()
-    _sync_dir(path.parent)
-
+        os.close(parent)
 
 def begin_outcome(state, receipt, supervisor_birth, *, slot, task, created):
-    attempt = {k: receipt[k] for k in ("task", "created_at", "token", "kind", "generation", "owner_pid")}
+    if not isinstance(receipt,dict) or any(k not in receipt for k in ("native_enqueued_at","native_start")):
+        raise rt.Deferred("native launch attempt evidence unavailable")
+    attempt = {k: receipt[k] for k in ("task", "created_at", "token", "kind", "generation", "owner_pid", "native_enqueued_at", "native_start")}
     attempt.update(schema=1, supervisor_birth=supervisor_birth, launch_id=uuid.uuid4().hex)
     if (not _valid_identity(attempt) or attempt["owner_pid"] != os.getpid()
             or attempt["task"] != task or attempt["created_at"] != created
@@ -145,7 +227,7 @@ def _valid_exit(record, attempt):
 
 
 def record_payload_exit(state, attempt, child_pid, code):
-    if not _valid_identity(attempt):
+    if not _valid_identity(attempt) or attempt["owner_pid"] != os.getpid():
         raise ValueError("invalid launch identity")
     root = _root(state)
     token = attempt["token"]
@@ -185,7 +267,7 @@ def read_waiting_for_outcome(state, token):
     return _read(root / (token + ".json"))
 
 
-def observe_payload_exit(state, receipt, *, task, created, token, kind):
+def observe_payload_exit(state, receipt, *, task, created, token, kind, native):
     """Return only an exit code bound to the native task, never raw receipts."""
     if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
         raise ValueError("invalid outcome identity")
@@ -200,18 +282,22 @@ def observe_payload_exit(state, receipt, *, task, created, token, kind):
     if (not isinstance(receipt, dict) or receipt.get("phase") not in ("launch-boundary", "terminal")
             or receipt.get("auto_replay") is not False
             or any(receipt.get(k) != launch[k] or type(receipt.get(k)) is not type(launch[k])
-                   for k in ("task", "created_at", "token", "kind", "generation", "owner_pid"))
-            or (launch["task"], launch["created_at"], launch["token"], launch["kind"]) != (task, created, token, kind)):
+                   for k in ("task", "created_at", "token", "kind", "generation", "owner_pid", "native_enqueued_at", "native_start"))
+            or (launch["task"], launch["created_at"], launch["token"], launch["kind"]) != (task, created, token, kind)
+            or native != (launch["native_enqueued_at"],launch["native_start"])):
         raise ValueError("outcome identity mismatch")
+    final = _read(root / (token + "-exit.json"))
+    if not _valid_exit(final, launch):raise ValueError("outcome evidence uncertain")
     lease = state / ("resource-v2-" + token + "-lease.json")
     if _exists(lease):
-        live = _read(lease)
+        live = _read(lease, LEASE_LIMIT)
         if (not isinstance(live, dict) or live.get("task") != task
                 or live.get("created_at") != created or live.get("launch_id") != launch["launch_id"]
                 or live.get("supervisor") != launch["owner_pid"]
-                or live.get("supervisor_birth") != launch["supervisor_birth"]):
+                or live.get("supervisor_birth") != launch["supervisor_birth"]
+                or live.get("phase") not in ("starting", "running", "stopping", "unresolved")
+                or (live.get("phase") != "starting" and (type(live.get("pgid")) is not int or live["pgid"] != final["child_pid"]))):
             raise ValueError("lease launch identity mismatch")
-    final = _read(root / (token + "-exit.json"))
-    if not _valid_exit(final, launch) or _exists(root / (token + "-pending.json")):
+    if _exists(root / (token + "-pending.json")):
         raise ValueError("outcome evidence uncertain")
     return final["exit_code"]

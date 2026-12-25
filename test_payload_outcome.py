@@ -34,7 +34,7 @@ class PayloadOutcome(unittest.TestCase):
                     "command": shlex.join([str(self.bin / "resource-submit"), "v2-run",
                                            "--class", "deploy", "--token", TOKEN,
                                            "--disk-mib", "3072", "--min-free-gib", "15", "--", "/usr/bin/true"]),
-                    "status": {"Running": {"start": CREATED}}}
+                    "status": {"Running": {"enqueued_at": CREATED, "start": CREATED}}}
         self.receipt = waiting.identity(TASK,self.row,"deploy",TOKEN)
         stack=contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -47,7 +47,7 @@ class PayloadOutcome(unittest.TestCase):
 
     def observe(self):
         rec=waiting.read_waiting_for_outcome(self.state,TOKEN)
-        return waiting.observe_payload_exit(self.state,rec,task=TASK,created=CREATED,token=TOKEN,kind="deploy")
+        return waiting.observe_payload_exit(self.state,rec,task=TASK,created=CREATED,token=TOKEN,kind="deploy",native=waiting.native_attempt(self.row["status"]))
 
     def done(self, code=0):
         self.row["status"]={"Done":{"enqueued_at":CREATED,"start":CREATED,"end":CREATED,
@@ -164,6 +164,76 @@ class PayloadOutcome(unittest.TestCase):
         self.done()
         self.assertEqual(self.status()["payload_state"],"UNKNOWN")
         self.assertFalse((self.state/"resource-outcomes"/(TOKEN+"-exit.json")).exists())
+
+    def test_native_restart_same_id_token_created_at_does_not_bind_old_exit(self):
+        attempt=self.attempt()
+        waiting.record_payload_exit(self.state,attempt,123,0)
+        self.done(75)
+        self.assertEqual(self.status()["payload_exit_code"],0)
+        self.row["status"]["Done"]["start"]="2026-12-25T19:10:00+09:00"
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        for phase in ("Queued","Stashed","Running","Paused"):
+            self.row["status"]={phase:{}}
+            self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+
+    def test_large_lease_child_pid_and_strict_json(self):
+        attempt=self.attempt()
+        waiting.record_payload_exit(self.state,attempt,123,0)
+        self.done(75)
+        lease=rt.lease_path(self.slot)
+        data={"task":TASK,"created_at":CREATED,"launch_id":attempt["launch_id"],
+              "supervisor":attempt["owner_pid"],"supervisor_birth":attempt["supervisor_birth"],
+              "phase":"unresolved","pgid":123,"fixture_padding":"x"*20000}
+        rt.write_lease(lease,data)
+        self.assertEqual(self.status()["payload_exit_code"],0)
+        rt.write_lease(lease,{**data,"pgid":456})
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        rt.write_lease(lease,data)
+        final=self.state/"resource-outcomes"/(TOKEN+"-exit.json")
+        raw=final.read_text()
+        for corrupt in (raw[:-1]+',"exit_code":75}',raw[:-1]+',"extra":NaN}',
+                        raw[:-1]+',"extra":1e999}',"["*2000):
+            final.write_text(corrupt)
+            self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+        final.write_text(raw)
+        self.assertEqual(self.status()["payload_exit_code"],0)
+
+    def test_final_launch_recheck_prevents_payload_on_native_change(self):
+        marker=self.root/"never-run"
+        def verify():raise rt.Deferred("fixture native attempt changed")
+        with rt.lock(self.state/("resource-"+self.slot+".lock")) as fd, rt.Gate() as gate:
+            with self.assertRaises(rt.Deferred):
+                rt.supervise([sys.executable,"-c","open(%r,'w').close()"%str(marker)],
+                             self.slot,fd,gate,task=TASK,created=CREATED,
+                             payload_identity=self.receipt,verify_payload_identity=verify)
+        self.assertFalse(marker.exists())
+        self.assertFalse(rt.lease_path(self.slot).exists())
+        self.done(75)
+        self.assertEqual(self.status()["payload_state"],"UNKNOWN")
+
+    def test_original_leader_birth_sample_precedes_reap_and_pid_reuse(self):
+        from unittest.mock import Mock
+        child=Mock(pid=123,returncode=0)
+        reaped=False
+        def poll():
+            nonlocal reaped
+            reaped=True
+            return 0
+        child.poll.side_effect=poll
+        own=os.getpid()
+        def sample():
+            return {own:(1,own,"fixture-supervisor","R"),
+                    child.pid:(1,child.pid,"reused" if reaped else "original","R")}
+        with patch.object(rt,"proc_table",side_effect=sample),patch.object(rt.subprocess,"Popen",return_value=child),patch.object(rt,"cleanup_owned",return_value=False),patch.object(rt.time,"sleep",return_value=None),patch.object(rt.time,"monotonic",side_effect=iter(range(1000))):
+            with rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+                self.assertEqual(rt.supervise(["/usr/bin/true"],self.slot,fd,gate,task=TASK,
+                                             created=CREATED,payload_identity=self.receipt),75)
+        self.done(75)
+        lease=json.loads(rt.lease_path(self.slot).read_text())
+        self.assertEqual(lease["leader_birth"],"original")
+        self.assertEqual(lease["known"][str(child.pid)],"original")
+        self.assertEqual(self.status()["payload_exit_code"],0)
+        child.send_signal.assert_not_called()
 
     def test_cleanup_poll_records_direct_child_once(self):
         # A real self-terminating direct child and the existing bounded cleanup

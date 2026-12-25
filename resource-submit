@@ -228,7 +228,7 @@ def main():
                         known=waiting.identity(k,t,kind,token)
                         if receipt is None:
                             waiting.previous(known);receipt=known
-                        elif any(receipt[x]!=known[x] for x in ('task','created_at','kind','token','generation','owner_pid')):
+                        elif any(receipt.get(x)!=known.get(x) for x in ('task','created_at','kind','token','generation','owner_pid','native_enqueued_at','native_start')):
                             return block('v2 identity changed while waiting')
                         try:
                             if t.get('group')=='build' and not ad.build_route_ready(s,k):
@@ -255,7 +255,15 @@ def main():
                             # No retry around supervise: once launched, even exit 75 is final.
                             filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
-                            result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,**filters)
+                            def verify_payload_identity():
+                                current_id,current=ad.own(rt.state(),kind,token)
+                                if (current_id!=k or rt.identity(current)!=receipt['created_at']
+                                        or waiting.native_attempt(current.get('status'))!=(receipt.get('native_enqueued_at'),receipt.get('native_start'))
+                                        or ad.task_info(current)!=(kind,token,a.disk_mib,a.min_free_gib)
+                                        or pathlib.Path(current['path']).resolve()!=pathlib.Path.cwd().resolve()
+                                        or rt.words(current)!=rt.words(t)):
+                                    raise rt.Deferred('native launch attempt changed before spawn')
+                            result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,verify_payload_identity=verify_payload_identity,**filters)
                             if receipt is not None:
                                 try:waiting.mark(receipt,'terminal',None,result=result)
                                 except (OSError,ValueError,rt.Deferred) as e:print('WAIT RECEIPT RECONCILIATION REQUIRED: '+type(e).__name__,file=sys.stderr,flush=True)

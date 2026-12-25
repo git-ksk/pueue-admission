@@ -294,7 +294,7 @@ def emergency_fence(slot,base):
         write_lease(emergency_path(slot),base)
     sync_directory(S)
 
-def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None):
+def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None):
     """Foreground-only workload contract. A durable lease fences abnormal exits."""
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
@@ -319,7 +319,7 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             import resource_waiting as outcome
             outcome.record_payload_exit(S,attempt,child.pid,code)
             recorded_exit=code
-        except (OSError,ValueError,TypeError,KeyError,Deferred):
+        except (OSError,ValueError,TypeError,KeyError,RecursionError,Deferred):
             outcome_failed=True
     def poll_payload():
         code=child.poll()
@@ -359,17 +359,19 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                 base['launch_id']=attempt['launch_id']
                 # Persist the identity before spawn; keep existing launch fence.
                 write_lease(path,base);sync_directory(path.parent)
+                ensure_current_config()
+                final_admission(path,admitted_leases)
+                if verify_payload_identity is not None:verify_payload_identity()
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
-        poll_payload()
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
         live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'));saved.update(live)
         write_lease(path,{**base,'phase':'running','pgid':child.pid,'observed':live,'known':known,'known_groups':sorted(known_groups)})
         gate.close()
         reason=None;code=None;last=0
         while True:
-            code=poll_payload()
             live=observe()
+            code=poll_payload()
             if interrupted[0]:reason='signal '+str(interrupted[0]);break
             if code is not None:
                 # Allow orderly CLI/helper shutdown rather than killing it immediately.
@@ -394,9 +396,8 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             if not cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap) or outcome_failed:
                 transition_lease(path,{**base,'phase':'unresolved','pgid':child.pid,'remaining':known,'known_groups':sorted(known_groups)},gate,wait=2)
                 print('RESULT INTERRUPTED: cleanup uncertain; lease retained',flush=True);return 75
-        code=poll_payload()
         live=observe()
-        if live or code is None:
+        if live or poll_payload() is None:
             transition_lease(path,{**base,'pgid':child.pid,'remaining':live,'known':known,'known_groups':sorted(known_groups),'phase':'unresolved'},gate)
             print('RESULT INTERRUPTED: managed descendants remain; lease retained',flush=True);return 75
         with Gate(wait=30):
