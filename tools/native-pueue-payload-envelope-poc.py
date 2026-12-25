@@ -360,6 +360,38 @@ def generic_payload(args):
     return 0
 
 
+def fake_route(action,args):
+    from resource_payload import (FIXTURE_REVIEW_PROMPT,FIXTURE_DEPLOY_SERVICE,
+                                  FIXTURE_DEPLOY_PROJECT,FIXTURE_DEPLOY_REGION)
+    import time
+    cwd=Path.cwd();root=cwd.parent
+    fixture_root(root)
+    require(cwd.name.startswith(CWD),"invalid route fixture cwd")
+    if action=="--fixture-codex":
+        expected=["exec","--skip-git-repo-check","-m","example-readonly-model","-c",
+                  'model_reasoning_effort="medium"',"-s","read-only","--json","--",FIXTURE_REVIEW_PROMPT]
+        require(args==expected and all(os.environb.get(k)==v for k,v in ENV.items())
+                and sys.stdin.read(1)=="","fake readonly command input mismatch")
+        with (root/"fixture-codex-entered").open("x") as marker:marker.write("entered\n")
+        deadline=time.monotonic()+8
+        while not (root/"fixture-release-codex").exists() and time.monotonic()<deadline:
+            time.sleep(.05)
+        require((root/"fixture-release-codex").exists(),"readonly fixture release missing")
+        code=0
+    else:
+        expected=["run","deploy",FIXTURE_DEPLOY_SERVICE,"--project",FIXTURE_DEPLOY_PROJECT,
+                  "--region",FIXTURE_DEPLOY_REGION,"--source",".","--no-traffic",
+                  "--update-secrets=FIXTURE_TOKEN=SEALED_SYNTHETIC_REFERENCE_CANARY:7"]
+        require(args==expected and all(os.environ.get(k)==v for k,v in {
+                "CLOUDSDK_CORE_DISABLE_PROMPTS":"1","CLOUDSDK_CORE_DISABLE_FILE_LOGGING":"true",
+                "CLOUDSDK_CORE_LOG_HTTP":"false"}.items()) and "FIXTURE_INHERITED" not in os.environ
+                and sys.stdin.read(1)=="","fake reference SDK command input mismatch")
+        code=19 if (root/"fixture-sdk-fail").exists() else 0
+    with (root/"executions.txt").open("ab") as out:out.write(b"executed\n")
+    sys.stdout.buffer.write(STDOUT);sys.stderr.buffer.write(STDERR)
+    return code
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pueue", required=True)
@@ -374,7 +406,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 2 and sys.argv[1] in ("--worker", "--payload", "--environment-control", "--payload-generic"):
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--worker", "--payload", "--environment-control", "--payload-generic", "--fixture-codex", "--fixture-gcloud"):
         try:
             if sys.argv[1] == "--worker" and len(sys.argv) == 3:
                 sys.exit(fixture_worker(sys.argv[2]))
@@ -382,6 +414,8 @@ if __name__ == "__main__":
                 sys.exit(fixture_payload(sys.argv[2:]))
             if sys.argv[1] == "--payload-generic":
                 sys.exit(generic_payload(sys.argv[2:]))
+            if sys.argv[1] in ("--fixture-codex","--fixture-gcloud"):
+                sys.exit(fake_route(sys.argv[1],sys.argv[2:]))
             if sys.argv[1] == "--environment-control" and len(sys.argv) == 2:
                 fixture_root(Path.cwd().parent)
                 require(Path.cwd().name == CWD and all(os.environb.get(k) == v for k, v in ENV.items()),

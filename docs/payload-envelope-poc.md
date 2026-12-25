@@ -307,3 +307,40 @@ checks #49 idle tick preserves the starting lease and launch receipt;
 missing key-continuity evidence is not reinitialized over old history.
 The parked claim rechecks the keyed request contract and original registry
 fingerprint/phase immediately before consumption.
+
+## Finite route-coverage checkpoint A
+
+All entries below are source-only/disposable; nothing is enabled in an
+installed generation. The queue's existing credential filter is not
+removed. This table intentionally distinguishes compatibility of old
+accepted work from introducing a new opaque producer.
+
+| Existing entrance | Source-only contract / test | Production readiness |
+| --- | --- | --- |
+| v2 direct non-deploy | Generic encrypted payload, exact class/group/estimates, native waiting/claim/outcome and replay denial | Pending custody, package, migration and real acceptance |
+| v2 keyed non-deploy | Existing registration journal, request-contract digest, dispatching authorization, actual unit/build worker and #40/#49 fences | Pending custody, package, migration and real acceptance |
+| Readonly review profile | Existing exact readonly argv predicate, no keyed/profile combination, keyed command identity in lease, fixed harmless fake Codex with private exact wrapper | No actual model/API use; production profile acceptance pending |
+| Deploy with Cloud Run references | Existing typed reference-only manifest validation; reference digest authenticated and rechecked, SDK logging flags preserved, fixed harmless private fake SDK, no request ID or automatic retry | No real SDK/deploy; raw deployed credentials remain forbidden |
+| Already accepted legacy heavy-run/review-run | Dual-read native rows without interpreting them as opaque; actual legacy workers under the original Resource Guard/lease checks on the disposable queue; old rows never converted or replayed | Existing historical raw native fields cannot be retroactively protected; no new opaque legacy producer |
+| Parallel/opportunistic | Explicit opaque opt-in HOLD: separate primary identity, compatibility, actual Guard, memory/disk estimates, reason, extra-child lease and worker need one jointly validated delivery contract | Not implemented/accepted; default route unchanged |
+| Cancel/restart/rollback | Existing six native suites, opaque cancel and claim interruption/restart evidence; no re-authorization of an older native task | Installed package/rollback and actual rollout remain B/C gates |
+
+The reference-only manifest is an existing owner-private **input** file
+containing typed reference names, not actual secret values. The fixture
+checks its exact owner/mode/type/content and excludes solely that exact
+input file from the delivery-output scan. Native status/state, backups,
+logs, manager registry/receipts, opaque payload storage and captured
+submitter output continue to be scanned. The input is not a promise of
+concealment from its owner or same-UID access. The fake SDK does not
+contact Cloud Run, Secret Manager, or any remote service.
+
+Opaque projected rows have an internal marker set only after authenticated
+envelope resolution. Old native rows have no such marker and keep their
+original interpretation; a malformed opaque wire holds instead of
+falling back to old raw argv. Direct and keyed release/claim checks and
+all existing authorization/config/resource predicates remain distinct.
+Production multi-route migration, full old/new concurrent peer semantics,
+private key custody, approved bounded encrypted diagnostic retention,
+distribution and installer compatibility (#38), and all-route real
+acceptance are separate outstanding gates. Parallel remains an explicit
+finite blocker, not a claim that every entry is ready.

@@ -36,6 +36,8 @@ def readonly_command(cmd):
             f'model_reasoning_effort="{profile.reasoning_effort}"','-s','read-only','--json','--']
     return len(cmd)==len(prefix)+1 and list(cmd[:-1])==prefix and bool(cmd[-1].strip()) and cmd[-1].strip()!='-'
 def command_digest(t):
+    if rt.SOURCE_DELIVERY is not None and t.get("_source_opaque"):
+        return rt.SOURCE_DELIVERY.fingerprint(t)
     return hashlib.sha256(json.dumps([rt.identity(t),t.get('group'),t.get('path'),t.get('command')],separators=(',',':')).encode()).hexdigest()
 def review_profile(t):
     w=rt.words(t)

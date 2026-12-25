@@ -61,12 +61,14 @@ def absent_metadata(raw,extra=()):
             "raw label or request identity persisted")
 
 
-def scan(q,extra=()):
+def scan(q,extra=(),source_files=()):
     POC["scan"](q.root)
     for p in q.root.glob("daemon-*.log"):
         absent_metadata(p.read_bytes(),extra)
     for directory in ("data", "state", "home/.local/state", "home/Library/Logs", "envelopes"):
         for p in (q.root / directory).rglob("*"):
+            if p in source_files:
+                continue  # explicitly verified reference input, not delivery output
             if not p.is_file() or p.is_symlink():
                 continue
             raw = p.read_bytes()

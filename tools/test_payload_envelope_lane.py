@@ -154,3 +154,19 @@ class DirectLaneTests(unittest.TestCase):
             replace(self.context,key_version=2).record()
         with self.assertRaises(PayloadUnavailable):
             self.lane.context(b"test-request",replace(modified,label=b"a\0b"),"a"*64,"b"*64)
+
+
+    def test_route_authority_metadata_is_bound(self):
+        from resource_payload import PARK_APPROVAL
+        profile=replace(self.context,kind="review",native_group="cloud-review",review_profile="astra-readonly")
+        profile.record()
+        with self.assertRaises(PayloadUnavailable):
+            replace(profile,approval=PARK_APPROVAL).record()
+        deploy=replace(self.context,kind="deploy",cloud_ref_digest="c"*64)
+        deploy.record()
+        with self.assertRaises(PayloadUnavailable):
+            replace(deploy,approval=PARK_APPROVAL).record()
+        with self.assertRaises(PayloadUnavailable):
+            replace(deploy,cloud_ref_digest="").record()
+        self.assertNotEqual(self.lane.request_digest(deploy),
+                            self.lane.request_digest(replace(deploy,cloud_ref_digest="d"*64)))
