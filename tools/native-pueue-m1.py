@@ -504,6 +504,9 @@ def exercise_supervised_reservation(q):
             (q.root / (native_token + "-native-task.json")).write_text(json.dumps({
                 "id": jid, "token": native_token, "seconds": seconds,
                 "created_at": row["created_at"],
+                # The shared fixture worker checks its exact native attempt
+                # using this owned endpoint, never the default client/socket.
+                "client": q.client, "daemon_pid": q.child.pid,
             }), encoding="utf-8")
             return req, row, token, native_token, jid
 
