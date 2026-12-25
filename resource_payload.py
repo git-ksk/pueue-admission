@@ -294,6 +294,20 @@ class Context:
         return asdict(self)
 
 
+def decode_context(raw):
+    if type(raw) is not dict:
+        raise reject()
+    try:
+        ctx=Context(**raw)
+        expected=ctx.record()
+        if set(raw)!=set(expected) or any(type(raw[k]) is not type(v) or raw[k]!=v
+                                          for k,v in expected.items()):
+            raise reject()
+        return ctx
+    except (TypeError,ValueError,KeyError):
+        raise reject() from None
+
+
 @dataclass(frozen=True)
 class BoundAttempt:
     native: Binding
@@ -326,6 +340,7 @@ class FixtureLane:
         self._release_key = _derive(fixture_key, b"delivery-release")
         self._request_key = _derive(fixture_key, b"request-contract")
         self._entry_key = _derive(fixture_key, b"accepted-entry")
+        self._telemetry_key = _derive(fixture_key,b"telemetry-identity")
 
     def _payload_store(self,bound):
         ctx=bound.context
@@ -353,7 +368,7 @@ class FixtureLane:
                     or value["schema"]!=2 or type(value["token"]) is not str
                     or not _TOKEN.fullmatch(value["token"])):
                 raise reject()
-            previous=Context(**value["context"])
+            previous=decode_context(value["context"])
             previous.record()
             if previous.request_alias!=ctx.request_alias:
                 raise reject()
@@ -389,6 +404,10 @@ class FixtureLane:
                 self.store._publish_record(fd, ctx.request_alias + ".intent", data)
         except OSError:
             raise reject() from None
+
+    def telemetry_digests(self,row,argv):
+        return tuple(hmac.new(self._telemetry_key,scope+b"\0"+_json(value),hashlib.sha256).hexdigest()
+                     for scope,value in ((b"cwd",row["path"]),(b"argv",argv)))
 
     def fingerprint(self, virtual_row):
         # The old park registry fingerprint would expose an unkeyed digest
@@ -448,7 +467,7 @@ class FixtureLane:
             if (set(data) != {"schema", "context", "native"} or data["schema"] != 2
                     or data["native"] != asdict(native)):
                 raise reject()
-            ctx = Context(**data["context"])
+            ctx = decode_context(data["context"])
         except (TypeError, KeyError, ValueError):
             raise reject() from None
         bound = BoundAttempt(native, ctx)
@@ -617,7 +636,7 @@ class IsolatedKeyProvider:
                             or type(saved["schema"]) is not int or saved["schema"]!=2
                             or type(saved["token"]) is not str or not _TOKEN.fullmatch(saved["token"])):
                         raise reject()
-                    ctx=Context(**saved["context"])
+                    ctx=decode_context(saved["context"])
                     ctx.record()
                     if (ctx.key_version!=1 or ctx.request_alias+".intent"!=name
                             or saved["token"] in intents):
@@ -628,7 +647,7 @@ class IsolatedKeyProvider:
                     if (type(saved) is not dict or set(saved)!={"schema","native","context"}
                             or type(saved["schema"]) is not int or saved["schema"]!=2):
                         raise reject()
-                    bound=BoundAttempt(Binding(**saved["native"]),Context(**saved["context"]))
+                    bound=BoundAttempt(Binding(**saved["native"]),decode_context(saved["context"]))
                     bound.aad()
                     if bound.token+".bound"!=name or bound.context.key_version!=1:
                         raise reject()
@@ -777,7 +796,7 @@ class SourceFixture:
                 or rt.B != rt.H / ".local/bin" or rt.S != rt.H / ".local/state"):
             raise reject()
         for path in (root, rt.H, rt.H / ".local", rt.B, rt.S, root / "vault",
-                     root / "envelopes", root / FIXTURE_CWD,
+                     root / "envelopes", root / "diagnostics", root / FIXTURE_CWD,
                      *(root / name for name in ("data","run","tmp","conf","cache","state"))):
             st = path.lstat()
             if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
@@ -1087,7 +1106,7 @@ class SourceFixture:
         else:
             prefix=tuple(map(os.fsencode,(self.python,"-B",
                         str(self.source/"tools/native-pueue-payload-envelope-poc.py"))))
-            if (p.argv[:3]!=prefix or len(p.argv)<4 or p.argv[3] not in (b"--payload",b"--payload-generic")
+            if (p.argv[:3]!=prefix or len(p.argv)<4 or p.argv[3] not in (b"--payload",b"--payload-generic",b"--payload-diagnostics")
                     or set(p.env)!=set(FIXTURE_ENV) or p.env[b"LC_ALL"]!=b"C"
                     or p.env[b"PYTHONCOERCECLOCALE"]!=b"0"):
                 raise reject()
@@ -1172,6 +1191,16 @@ class SourceFixture:
 
     def sample(self):
         return (10 if (self.root/"fixture-low-headroom").exists() else 30,1,(1,1))
+
+    def telemetry_digests(self,row,argv):
+        if not row.get("_source_opaque"):
+            raise reject()
+        return self._current_lane().telemetry_digests(row,argv)
+
+    def diagnostics(self):
+        from resource_payload_diagnostics import Capture
+        return Capture(self.root/"diagnostics",self.provider,self.bound,self.attempt,
+                       fail_publish=(self.root/"fixture-diagnostics-fail-publish").exists())
 
     def fingerprint(self,row):
         if not row.get("_source_opaque"):

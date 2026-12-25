@@ -309,3 +309,24 @@ class RotationTests(unittest.TestCase):
             with self.assertRaises(PayloadUnavailable):provider.current_encrypt_key()
         unknown=self.root/"unknown-record";unknown.write_bytes(b"synthetic")
         with self.assertRaises(PayloadUnavailable):provider.current_encrypt_key()
+
+    def test_raw_context_requires_all_explicit_fields(self):
+        from resource_payload import decode_context,_json
+        import json
+        raw=self.context.record()
+        self.assertEqual(decode_context(raw),self.context)
+        for field in raw:
+            with self.subTest(field=field),self.assertRaises(PayloadUnavailable):
+                decode_context({k:v for k,v in raw.items() if k!=field})
+        self.lane.reserve(self.context,self.native.token)
+        self.lane.bind_stashed(self.bound,self.payload)
+        intent=self.root/(self.context.request_alias+".intent")
+        bound=self.root/(self.native.token+".bound")
+        originals={p:p.read_bytes() for p in (intent,bound)}
+        for paths in ((intent,),(bound,),(intent,bound)):
+            for p in paths:
+                record=json.loads(originals[p]);record["context"].pop("key_version")
+                p.write_bytes(_json(record))
+            with self.assertRaises(PayloadUnavailable):self.lane.bound_attempt(self.native)
+            self.assertFalse((self.root/(self.native.token+".claimed")).exists())
+            for p,data in originals.items():p.write_bytes(data)

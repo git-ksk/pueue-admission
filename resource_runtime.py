@@ -302,8 +302,10 @@ def emergency_fence(slot,base):
         write_lease(emergency_path(slot),base)
     sync_directory(S)
 
-def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None):
+def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None,diagnostic_capture=None):
     """Foreground-only workload contract. A durable lease fences abnormal exits."""
+    if diagnostic_capture is not None and (INSTALLED or SOURCE_DELIVERY is None or not quiet_child):
+        raise Deferred('isolated diagnostic capture unavailable')
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
@@ -373,7 +375,13 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                 ensure_current_config()
                 final_admission(path,admitted_leases)
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
+            if diagnostic_capture is not None:
+                try:child_options.update(diagnostic_capture.prepare())
+                except (OSError,RuntimeError,ValueError,TypeError):
+                    # The existing quiet-child DEVNULL policy remains safe.
+                    diagnostic_capture.abandon()
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
+            if diagnostic_capture is not None:diagnostic_capture.launched()
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
         live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'));saved.update(live)
         write_lease(path,{**base,'phase':'running','pgid':child.pid,'observed':live,'known':known,'known_groups':sorted(known_groups)})
@@ -450,6 +458,15 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
     finally:
         unhealthy()
         gate.close()
+        if diagnostic_capture is not None:
+            try:
+                status=diagnostic_capture.finish(child is not None)
+            except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError):
+                status='unavailable'
+            # Never place exception text, raw output, paths or credentials
+            # into native logs. Diagnostic failure cannot change #40 result.
+            try:print('DIAGNOSTICS '+status,flush=True)
+            except OSError:pass
         for sig,handler in old.items():signal.signal(sig,handler)
 class Gate:
     def __init__(self,wait=0):

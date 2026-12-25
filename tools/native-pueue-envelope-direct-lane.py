@@ -41,7 +41,7 @@ def expected(root):
 
 def setup(q):
     root = q.root
-    for folder in ("vault", "envelopes", CWD, "home/.local/bin", "home/.local/state", "home/Library/Logs"):
+    for folder in ("vault", "envelopes", "diagnostics", CWD, "home/.local/bin", "home/.local/state", "home/Library/Logs"):
         (root / folder).mkdir(mode=0o700, parents=True)
     POC["environment_control"](root)
     private_file(root / "vault" / "test-key", AESGCM.generate_key(bit_length=256))
@@ -65,17 +65,21 @@ def scan(q,extra=(),source_files=()):
     POC["scan"](q.root)
     for p in q.root.glob("daemon-*.log"):
         absent_metadata(p.read_bytes(),extra)
-    for directory in ("data", "state", "home/.local/state", "home/Library/Logs", "envelopes"):
-        for p in (q.root / directory).rglob("*"):
-            if p in source_files:
-                continue  # explicitly verified reference input, not delivery output
-            if not p.is_file() or p.is_symlink():
-                continue
-            raw = p.read_bytes()
-            if raw.startswith(b"\x1f\x8b"):
-                import gzip
-                raw = gzip.decompress(raw)
-            absent_metadata(raw,extra)
+    # Single protected fixture root: includes present native/client temp,
+    # manager state/receipt/lease/history, diagnostics, telemetry DB and
+    # owner-only fixture artifacts. Only the verified typed input manifest
+    # is excluded; directories named by the actual synthetic input are not
+    # themselves delivery artifacts.
+    for p in q.root.rglob("*"):
+        if p in source_files:
+            continue
+        if p.is_symlink() or not p.is_file():
+            continue
+        raw = p.read_bytes()
+        if raw.startswith(b"\x1f\x8b"):
+            import gzip
+            raw = gzip.decompress(raw)
+        absent_metadata(raw,extra)
 
 
 def scenario(q, wrong_key=False, no_release=False, cancelled=False, claim_crash=False):

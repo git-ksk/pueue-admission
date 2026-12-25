@@ -26,6 +26,10 @@ def managed(t):
         expected={'review':'cloud-review','unit':'unit'}.get(k,'heavy')
         if t.get('group') not in (('heavy','build') if k=='build' else (expected,)):return None
         # Hash only local work identity; do not store command, environment, label, path, or stdout.
+        if t.get('_source_opaque'):
+            if rt.SOURCE_DELIVERY is None:raise ValueError('unknown opaque telemetry identity')
+            repo_hash,command_hash=rt.SOURCE_DELIVERY.telemetry_digests(t,w[i+1:])
+            return k,token,repo_hash,command_hash
         return k,token,digest(str(t.get('path',''))),digest(json.dumps(w[i+1:],ensure_ascii=False))
     except (ValueError,KeyError,TypeError):return None
 def job_key(i,t):return digest(str(i)+'|'+str(t.get('created_at','')))

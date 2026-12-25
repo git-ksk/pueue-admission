@@ -341,7 +341,7 @@ def protected_scenario(q):
           "no canaries in native status or present saved state, backup and task/daemon logs.", flush=True)
 
 
-def generic_payload(args):
+def generic_payload(args,diagnostics=False):
     cwd=Path.cwd()
     root=cwd.parent
     fixture_root(root)
@@ -351,12 +351,25 @@ def generic_payload(args):
     raw=b"\0".join([os.fsencode(cwd),*map(os.fsencode,args),
                    *(k+b"="+os.environb[k] for k in sorted(ENV))])
     reference=read_private(root/"fixture-generic-reference",64)
-    require(hashlib.sha256(raw).hexdigest().encode()==reference and sys.stdin.read(1)=="",
+    require(hashlib.sha256(raw).hexdigest().encode()==reference and sys.stdin.read(1)==""
+            and "FIXTURE_UNSET_CANARY" not in os.environ,
             "generic fixture exact input mismatch")
     with (root/"executions.txt").open("ab") as count:
         count.write(b"executed\n")
-    sys.stdout.buffer.write(STDOUT)
-    sys.stderr.buffer.write(STDERR)
+    if diagnostics:
+        from resource_payload_diagnostics import PREFIX
+        import time
+        for stream,canary,fill in ((sys.stdout,STDOUT,b"o"),(sys.stderr,STDERR,b"e")):
+            stream.buffer.write(canary+b"\0\xff"+fill*(PREFIX-len(canary)-2))
+            stream.buffer.flush()
+        for _ in range(12):
+            for stream,fill in ((sys.stdout,b"o"),(sys.stderr,b"e")):
+                stream.buffer.write(fill*65536);stream.buffer.flush()
+        if (root/"fixture-diagnostic-wait").exists():
+            time.sleep(30)
+    else:
+        sys.stdout.buffer.write(STDOUT)
+        sys.stderr.buffer.write(STDERR)
     return 0
 
 
@@ -408,14 +421,14 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 2 and sys.argv[1] in ("--worker", "--payload", "--environment-control", "--payload-generic", "--fixture-codex", "--fixture-gcloud"):
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--worker", "--payload", "--environment-control", "--payload-generic", "--payload-diagnostics", "--fixture-codex", "--fixture-gcloud"):
         try:
             if sys.argv[1] == "--worker" and len(sys.argv) == 3:
                 sys.exit(fixture_worker(sys.argv[2]))
             if sys.argv[1] == "--payload":
                 sys.exit(fixture_payload(sys.argv[2:]))
-            if sys.argv[1] == "--payload-generic":
-                sys.exit(generic_payload(sys.argv[2:]))
+            if sys.argv[1] in ("--payload-generic","--payload-diagnostics"):
+                sys.exit(generic_payload(sys.argv[2:],diagnostics=sys.argv[1]=="--payload-diagnostics"))
             if sys.argv[1] in ("--fixture-codex","--fixture-gcloud"):
                 sys.exit(fake_route(sys.argv[1],sys.argv[2:]))
             if sys.argv[1] == "--environment-control" and len(sys.argv) == 2:

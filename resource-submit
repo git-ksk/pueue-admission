@@ -295,7 +295,8 @@ def main(_opaque=None):
                             if _opaque is not None:
                                 if digest:launch_cmd=_opaque.deploy_launch(launch_cmd)
                                 filters.update(exec_env={**_opaque.prepared.env,
-                                    **({os.fsencode(x):os.fsencode(y) for x,y in cloud_run.SDK_ENV.items()} if digest else {})},quiet_child=True)
+                                    **({os.fsencode(x):os.fsencode(y) for x,y in cloud_run.SDK_ENV.items()} if digest else {})},quiet_child=True,
+                                    diagnostic_capture=_opaque.diagnostics())
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
                             def verify_payload_identity():
                                 current_id,current=ad.own(rt.state(),kind,token)

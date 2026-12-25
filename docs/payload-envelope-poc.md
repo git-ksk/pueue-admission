@@ -452,3 +452,63 @@ inventory and generation rollback have not been changed. No actual
 Keychain provider, ACL, sign-in, unattended access, real credential or
 production key/rotation is installed or tested. Parallel remains HOLD;
 output retention and all-media acceptance remain separate checkpoint C.
+
+## Finite protected-diagnostics checkpoint C
+
+Only the explicit source-fixture supervisor attaches a bounded diagnostic
+capture, after the existing durable launch/claim checks. The original
+installed/default supervisor options and credential rejection are
+unchanged. Both private child output pipes are drained independently in
+one nonblocking reader even after the retained **16 KiB per stream**
+prefix is full. Raw binary/Unicode output is not passed to Pueue; no
+unbounded transcript is accumulated. The reader has a bounded finish,
+and an incomplete or unavailable capture is a fixed structured status,
+not an instruction to retry or change the actual #40 payload exit or
+cleanup/lease proof. Abrupt process/power loss before diagnostic
+publication can lose diagnostics; absence is not evidence of no execution.
+
+A separate AEAD domain uses the exact original encryption generation,
+native binding, enqueue/start observation, stream, sequence and context
+for each bounded encrypted prefix. Owner-only no-overwrite atomic files
+are readable only when the authenticated index binds both streams and
+their expiry. Partial publication is not readable as a complete capture.
+The isolated test-only owner-prepared read permit binds exact native
+attempt and expiry, and returns values only to an in-memory test caller.
+A missing/expired/mismatched/unsafe permit, unavailable key or corrupt
+record refuses access. This is not a real ACL or public retrieval
+command; same-UID actors, compromised keys, complete state rollback
+and arbitrary caller/child-owned output remain outside the guarantee.
+The test's 900-second read window is not a production retention decision;
+expiry denies reads, not deletion. No unresolved output reference causes
+a key to be retired. Actual owner authentication/authorized viewer,
+retention cap/expiry cleanup policy, installed distribution and custody
+remain explicit release decisions.
+
+The protected source context decoder now requires every exact versioned
+field; omitted key metadata or another defaulted field cannot silently
+select a compatibility value. Source-only telemetry derives keyed cwd
+and argv fingerprints (rather than exposing unkeyed secret-dependent
+hashes). Existing default telemetry is unchanged. The integrated
+diagnostic harness uses real source CLI/worker, both output pipes with
+binary data and output beyond pipe/prefix capacity, exact synthetic
+input including empty/non-UTF-8/Unicode args and an inherited-but-not-
+passed env value, actual protected status and telemetry functions,
+read-permit/expiry and key/ciphertext failures, partial publication,
+and cancellation/replay checks.
+
+    /absolute/path/to/venv/bin/python -B tools/native-pueue-envelope-diagnostics.py \
+      --pueue /absolute/path/to/pueue --pueued /absolute/path/to/pueued
+
+The protected fixture scan covers contents of present files in its full
+disposable root: native state/command/label/cwd/env/logs, manager
+registry/intent/claim/outcome/lease/receipts/history, telemetry database,
+private temp and diagnostics, plus captured submitter and status
+output, including gzip and individually Base64-encoded synthetic
+canaries. The one exact owner-private typed reference-only manifest
+is separately checked as input, not delivery output. The actual
+input cwd and fixture key files are owner-private input, not evidence
+of concealment from the owner; this scan is not a proof over host-wide
+shell/process histories, arbitrary child-owned logs, unobserved backups
+or all transforms. Production parallel, real deployment, scoped
+custody, identity-anchor retirement, installer/crypto packaging (#38)
+and final actual installed acceptance remain HOLD; #41 is not closed.
