@@ -46,6 +46,10 @@ def admission(a, cwd):
     return reasons
 
 def main(_opaque=None):
+    if rt.SOURCE_DELIVERY is None:
+        try:
+            if rt.protected_fixture_needs_observer():return rt.refuse('private protected observer activation required')
+        except rt.Deferred as e:return rt.refuse(e)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--token"); p.add_argument("--config-digest",help=argparse.SUPPRESS); p.add_argument("--created-at"); p.add_argument("--alongside", required=True, help="exact currently running heavy task ID reviewed for compatibility")
     p.add_argument("--memory-mib", required=True, type=int, help="estimated peak additional RAM")

@@ -400,7 +400,7 @@ class NativeDelivery:
         raw=self.raw() if raw is None else raw;rows={}
         self.token_inventory(raw)
         known={}
-        if (os.path.lexists(self.rt.S/_MANAGER_IDENTITY) or list(self.history.iterdir())
+        if (os.path.lexists(self.rt.S/_MANAGER_IDENTITY) or list(self.history.iterdir()) or list(self.diagnostic_root.iterdir())
                 or any(name.startswith("resource-payload-token-") for name in os.listdir(self.rt.S))):
             lane=self.lane()
             with lane.store._directory() as fd:entries=os.listdir(fd)

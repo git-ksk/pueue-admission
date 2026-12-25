@@ -649,7 +649,11 @@ is not implemented. The non-packaged fixture-only reader/fault adapter
 preserves historical coverage. Observation routes expose safe fields and
 scoped HMAC digests only; inability to authenticate protected records
 holds or reports unavailable, rather than interpreting their rows as raw
-jobs. Actual reference-only test input remains an owner-private file and
+jobs. A failed recent telemetry collection cannot mark those jobs Missing
+or commit a misleading new sample; existing independent capacity/retention
+pruning is a separate transaction and is not a promise of immutable history.
+Actual queued/running/done diagnostic viewer authorization remains a later
+retention/inspection gate. Actual reference-only test input remains an owner-private file and
 is explicitly excluded from synthetic leakage scanning; native state,
 logs, telemetry, manager history, encrypted payload/diagnostics and
 captured CLI output are checked. Synthetic captures do not prove arbitrary

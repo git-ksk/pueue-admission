@@ -71,7 +71,8 @@ def protected_fixture_needs_observer():
                                and stat.S_IMODE(st.st_mode)==0o600 and stream.read(32)==b"managed-v4\n")
             if not historical_v4:raise Deferred('protected fixture activation unavailable')
         historical_v3=".key-continuity" in stored and ".identity-v4" not in stored
-        if (".identity-v4" in stored or output) and not (historical_v3 or historical_v4):
+        managed_residue=any(n.startswith(".generation-") or n.endswith(".reserved") for n in stored)
+        if (".identity-v4" in stored or output or managed_residue) and not (historical_v3 or historical_v4):
             raise Deferred('protected fixture activation unavailable')
     except OSError:raise Deferred('protected fixture activation unavailable') from None
     return False
@@ -123,6 +124,8 @@ def state(*,env=None,timeout=10):
         try:return SOURCE_DELIVERY.snapshot()
         except (RuntimeError,OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
             raise Deferred('protected queue observation unavailable') from None
+    if protected_fixture_needs_observer():
+        raise Deferred('private protected observer activation required')
     result=json.loads(subprocess.check_output([P,'status','-j'],env=env,text=True,timeout=timeout))
     if not isinstance(result,dict) or not isinstance(result.get('tasks'),dict):
         raise Deferred('invalid native queue snapshot')

@@ -556,14 +556,33 @@ def historical_token_reuse(q):
     scan(q)
 
 
+def fixture_entry_scope():
+    import resource_runtime as rt
+    root=rt.H.parent
+    require(not rt.INSTALLED and root.parent==Path("/tmp").resolve() and root.name.startswith("pqenv-")
+            and rt.H==root/"home" and rt.S==rt.H/".local/state", "not a private protected fixture HOME")
+    POC["fixture_root"](root)
+    require(D["read_private"](root/"fixture-protected-v4",64)==b"protected-v4\n",
+            "private protected fixture marker missing")
+    return rt,root
+
+
 def observation_fault_entry(ident):
     """Actual observers receive a previously authenticated snapshot after custody loss."""
-    import contextlib,io
+    import contextlib,io,re
     from unittest.mock import patch
-    import resource_runtime as rt
+    rt,root=fixture_entry_scope()
+    require(re.fullmatch(r"(?:0|[1-9][0-9]{0,19})",ident) is not None,"invalid owned task identity")
     os.umask(0o077)
     rt.activate_protected_fixture_observer()
-    snapshot=rt.state()
+    from resource_payload_fixture import ProtectedSourceTransport
+    require(type(rt.SOURCE_DELIVERY) is ProtectedSourceTransport and rt.SOURCE_DELIVERY.endpoint.root==root,
+            "owned protected fixture transport unavailable")
+    rt.SOURCE_DELIVERY.endpoint.verify()
+    snapshot=rt.state();row=snapshot["tasks"].get(ident)
+    require(type(row) is dict and type(row.get("id")) is int and str(row["id"])==ident
+            and row.get("_protected_delivery") and row.get("label")==NATIVE_LABEL,
+            "owned protected fixture task unavailable")
     telemetry=runpy.run_path(str(REPO/"resource-telemetry"))
     status=runpy.run_path(str(REPO/"resource-status"))
     root=rt.S/"resource-telemetry"
@@ -616,6 +635,78 @@ def marker_and_observer(q):
     scan(q)
 
 
+
+def standalone_guard_entry():
+    rt,root=fixture_entry_scope()
+    from unittest.mock import patch
+    import resource_recovery as recovery
+    require(rt.SOURCE_DELIVERY is None,"standalone boundary unexpectedly active")
+    token="a7"*16
+    lease=rt.S/("resource-v2-"+token+"-lease.json")
+    private_file(lease,b"{}")
+    original=lease.read_bytes()
+    with patch.object(rt.subprocess,"check_output",side_effect=AssertionError("must not reach default native client")):
+        try:rt.state()
+        except rt.Deferred:pass
+        else:raise RuntimeError("standalone protected state fell back")
+        require(recovery.inspect(token)["status"]=="held","standalone recovery inspected host queue")
+    require(lease.read_bytes()==original,"read-only recovery altered fixture lease")
+    lease.unlink()
+    old=sys.argv
+    try:
+        sys.argv=[str(REPO/"resource-parallel"),"--alongside","1","--memory-mib","128",
+                  "--disk-mib","128","--reason","harmless fixture","check"]
+        with patch.object(rt.subprocess,"run",side_effect=AssertionError("must not reach raw Guard")):
+            require(runpy.run_path(str(REPO/"resource-parallel"))["main"]()==75,
+                    "standalone source parallel fell back")
+    finally:sys.argv=old
+
+
+def standalone_boundaries(q):
+    setup(q)
+    before=q.tasks()
+    actual=subprocess.run([PYTHON,"-B",str(HERE),"--standalone-guard"],cwd=q.root,env=q.env,
+                         capture_output=True,timeout=15)
+    require(actual.returncode==0 and q.tasks()==before,"standalone fixture guard did not hold")
+    # Intentionally different OWNED, nonfixture HOME. No test ever selects
+    # the real user's home/telemetry database as a negative case.
+    other=q.root/"not-fixture-home";other.mkdir(mode=0o700)
+    (other/".local/state").mkdir(mode=0o700,parents=True)
+    before=set(p.relative_to(other) for p in other.rglob("*"))
+    env={**q.env,"HOME":str(other)}
+    denied=subprocess.run([PYTHON,"-B",str(HERE),"--observation-fault","1"],cwd=other,env=env,
+                          capture_output=True,timeout=15)
+    require(denied.returncode==75 and set(p.relative_to(other) for p in other.rglob("*"))==before
+            and not (other/".local/state/resource-telemetry").exists(),"nonfixture observation entered state/DB")
+    scan(q)
+
+
+def diag_residue(q):
+    setup(q)
+    ident=generic(q,diagnostics=True);token,result=terminal(q,ident)
+    q.cli("remove",ident)
+    require(not q.tasks() and (q.root/"diagnostics"/(token+".diagnostic-index")).exists(),
+            "fixture diagnostic evidence unavailable")
+    state=q.root/"home/.local/state"
+    for name in ("resource-payload-delivery-identity.json","resource-payload-token-"+token+".json"):
+        (state/name).unlink()
+    for path in (q.root/"envelopes").iterdir():
+        require(path.is_file() and not path.is_symlink(),"unexpected owned history path")
+        path.unlink()
+    def unavailable():
+        rc=subprocess.run([PYTHON,"-B",str(REPO/"resource-status"),"--json"],cwd=q.root,env=q.env,
+                          capture_output=True,timeout=15)
+        D["absent_metadata"](rc.stdout+rc.stderr,CANARIES)
+        require(rc.returncode==1 and json.loads(rc.stdout)["recovery"]["queue_observation"]=="unavailable",
+                "diagnostic-only residue treated as raw queue")
+    unavailable()
+    (q.root/"fixture-protected-v4").unlink()
+    unavailable()
+    require(not q.tasks(),"diagnostic-only residue changed native queue")
+    scan(q)
+
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
     a=p.parse_args()
@@ -628,7 +719,8 @@ def main():
                ("raw/native token collision",collisions),("identity continuity loss",identity_loss),("source raw guard",raw_guard),
                ("diagnostic partial",lambda q:diagnostic_fault(q,"partial")),("diagnostic key loss",lambda q:diagnostic_fault(q,"key")),
                ("partial invocation",lambda q:interrupted(q,"invoke")),("claim crash",lambda q:interrupted(q,"claim")),("unavailable native lookup",lambda q:interrupted(q,"lookup")),("nonref deploy",nonref_deploy),
-               ("historical raw token reuse",historical_token_reuse),("marker and observer custody loss",marker_and_observer))
+               ("historical raw token reuse",historical_token_reuse),("marker and observer custody loss",marker_and_observer),
+               ("standalone fixture boundaries",standalone_boundaries),("diagnostic residue only",diag_residue))
     for name,scenario in scenarios:
         with POC["queue"](POC["executable"](a.pueue),POC["executable"](a.pueued)) as q:scenario(q)
         print("Genuine protected native PASS: "+name,flush=True)
@@ -638,6 +730,7 @@ if __name__=="__main__":
     try:
         if sys.argv[1:] in (["--legacy-register"],["--legacy-register-denied"]):legacy_register(sys.argv[1]=="--legacy-register-denied")
         elif len(sys.argv)==3 and sys.argv[1]=="--observation-fault":observation_fault_entry(sys.argv[2])
+        elif sys.argv[1:]==["--standalone-guard"]:standalone_guard_entry()
         else:main()
     except Exception as err:
         where=":".join(f"{Path(f.filename).name}/{f.lineno}" for f in traceback.extract_tb(err.__traceback__))
