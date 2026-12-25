@@ -15,7 +15,7 @@ import traceback
 HERE=Path(__file__).resolve()
 REPO=HERE.parents[1]
 sys.path.insert(0,str(REPO))
-from resource_payload import (FIXTURE_REVIEW_PROMPT,FIXTURE_DEPLOY_SERVICE,
+from resource_payload import (FIXTURE_REVIEW_PROMPT,FIXTURE_DEPLOY_SERVICE,NATIVE_LABEL,
                               FIXTURE_DEPLOY_PROJECT,FIXTURE_DEPLOY_REGION,FixtureLane)
 D=runpy.run_path(str(HERE.with_name("native-pueue-envelope-direct-lane.py")))
 POC=D["POC"]
@@ -56,7 +56,7 @@ def invoke(q,route,flags=(),want=0):
         cmd=["gcloud","run","deploy",FIXTURE_DEPLOY_SERVICE,"--project",FIXTURE_DEPLOY_PROJECT,
              "--region",FIXTURE_DEPLOY_REGION,"--source",".","--no-traffic"]
         opts=["--cloud-run-secret-refs"]
-        env={**q.env,"PATH":str(q.root/"fake-sdk")+":/usr/bin:/bin","FIXTURE_INHERITED":"never-persist"}
+        env={**q.env,"PATH":str(q.root/"fake-sdk"),"FIXTURE_INHERITED":"never-persist"}
     args=[PYTHON,"-B",str(REPO/"resource-submit"),route,"--fixture-opaque",
           "--label",LABEL+"-SEALED_SYNTHETIC_ROUTE_LABEL_CANARY","--disk-mib",str(DISK),
           "--min-free-gib",str(FLOOR),*opts,*flags,"--",*cmd]
@@ -136,6 +136,14 @@ def legacy_entry(args):
 def review(q):
     setup(q,"review")
     old_done=legacy_compatibility(q)
+    # Parallel remains a finite HOLD, not a new opaque producer.
+    before=q.tasks()
+    denied=subprocess.run([PYTHON,"-B",str(REPO/"resource-submit"),"parallel","--fixture-opaque",
+                  "--label",LABEL,"--alongside",next(iter(old_done)),"--memory-mib","256",
+                  "--disk-mib","128","--reason","fixture","--","/usr/bin/true"],
+                  cwd=q.root/CWD,env=q.env,capture_output=True,timeout=10)
+    require(denied.returncode==75 and q.tasks()==before,"unsupported opaque parallel did not hold")
+    D["absent_metadata"](denied.stdout+denied.stderr,CANARIES)
     # Existing raw legacy row is not converted, resumed or claimed by the
     # new source lane. It is an already-accepted private fixture stash.
     old=q.add(str(q.root/"home/.local/bin/resource-submit"),"heavy-run","--token",secrets.token_hex(16),
@@ -179,9 +187,8 @@ def review(q):
     print("Opaque readonly route PASS: real profile fence and keyed lease digest; legacy real Guard/workers and old rows unchanged.",flush=True)
 
 
-def scan(q,manifest=None):
+def reference_input(manifest):
     import stat
-    inputs=()
     if manifest is not None:
         # Existing reference-only input is not a leaked delivery artifact.
         # Confirm the exact private regular manifest remains as intended;
@@ -196,15 +203,21 @@ def scan(q,manifest=None):
         require(value in ({"env":[{"name":"FIXTURE_TOKEN","secret":"SEALED_SYNTHETIC_REFERENCE_CANARY","version":"7"}]},
                           {"env":[{"name":"FIXTURE_TOKEN","secret":"SEALED_SYNTHETIC_REFERENCE_CANARY","version":"8"}]}),
                 "reference-only input content changed unexpectedly")
-        inputs=(manifest,)
-    D["scan"](q,CANARIES,inputs)
+        return (manifest,)
+    return ()
+
+
+def scan(q,manifest=None):
+    D["scan"](q,CANARIES,reference_input(manifest))
     q.stop()
-    D["scan"](q,CANARIES,inputs)
+    D["scan"](q,CANARIES,reference_input(manifest))
 
 
 def deploy(q,case):
     manifest=setup(q,"deploy")
-    if case=="drift":
+    original_manifest=manifest.read_bytes()
+    parked_cases=("drift","missing-sdk","replaced-sdk","missing-key","tamper")
+    if case in parked_cases:
         q.cli("pause","--group","heavy","--wait")
     if case=="headroom":
         private_file(q.root/"fixture-low-headroom",b"low\n")
@@ -213,17 +226,60 @@ def deploy(q,case):
     invoke(q,"deploy",("--request-id","synthetic-deploy-keyed-denied"),75)
     require(not q.tasks(),"deploy incorrectly accepted keyed intake")
     ident=invoke(q,"deploy")
-    if case=="drift":
+    initial=q.tasks()[ident];token=native_token(initial)
+    sdk=q.root/"fake-sdk"/"gcloud"
+    saved_sdk=None;key=q.root/"vault"/"test-key"
+    saved_key=None;sealed=q.root/"envelopes"/(token+".sealed");saved_cipher=None
+    if case in parked_cases:
         q.status(ident,"Queued")
-        manifest.write_text(json.dumps({"env":[{"name":"FIXTURE_TOKEN","secret":"SEALED_SYNTHETIC_REFERENCE_CANARY","version":"8"}]}))
+        if case=="drift":
+            manifest.write_text(json.dumps({"env":[{"name":"FIXTURE_TOKEN","secret":"SEALED_SYNTHETIC_REFERENCE_CANARY","version":"8"}]}))
+        elif case in ("missing-sdk","replaced-sdk"):
+            saved_sdk=sdk.read_bytes();sdk.unlink()
+            if case=="replaced-sdk":
+                # The wrong fake wrapper is harmless but would leave a
+                # marker if the worker accidentally used it.
+                sdk.write_text("#!/bin/sh\nexit 99\n");sdk.chmod(0o700)
+        elif case=="missing-key":
+            saved_key=key.read_bytes();key.unlink()
+        elif case=="tamper":
+            saved_cipher=sealed.read_bytes()
+            sealed.write_bytes(saved_cipher[:-1]+bytes([saved_cipher[-1]^1]))
         q.cli("start","--group","heavy")
-    if case in ("drift","headroom"):
+    if case in (*parked_cases,"headroom"):
         row=q.status(ident,"Done",{"Failed":75})
-        token=native_token(row)
-        require(not (q.root/"executions.txt").exists()
-                and not (q.root/"envelopes"/(token+".claimed")).exists()
-                and not (q.root/"home/.local/state/resource-outcomes"/(token+"-exit.json")).exists(),
-                "ref drift or resource hold launched/retried deploy")
+        state=q.root/"home/.local/state";store=q.root/"envelopes"
+        observed=store/(token+".attempt-observed");entry=store/(token+".entered")
+        require(observed.is_file() and not (q.root/"executions.txt").exists()
+                and not (store/(token+".claimed")).exists()
+                and not (state/"resource-outcomes"/(token+"-exit.json")).exists()
+                and not (state/"resource-outcomes"/(token+"-launch.json")).exists(),
+                "prelaunch failure did not leave conservative observed fence")
+        observation=json.loads(observed.read_text())
+        require(observation["task"]==ident and observation["created_at"]==row["created_at"]
+                and observation["native_start"]==row["status"]["Done"]["start"],"observed native attempt mismatch")
+        require(entry.exists()==(case in ("drift","headroom")), "entry fence did not match release check")
+        prior=observed.read_bytes();prior_entry=entry.read_bytes() if entry.exists() else None
+        release=store/(token+".release");prior_release=release.read_bytes()
+        # Restore the exact prior state, then exercise native in-place
+        # restart after entry/pre-auth denial. No new release or spawn.
+        if case=="drift":
+            manifest.write_bytes(original_manifest)
+        if case=="headroom":
+            (q.root/"fixture-low-headroom").unlink()
+        if saved_sdk is not None:
+            if sdk.exists():sdk.unlink()
+            sdk.write_bytes(saved_sdk);sdk.chmod(0o700)
+        if saved_key is not None:
+            private_file(key,saved_key)
+        if saved_cipher is not None:
+            sealed.write_bytes(saved_cipher)
+        q.cli("restart","--in-place","--stashed",ident); q.status(ident,"Stashed")
+        q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
+        require(not (q.root/"executions.txt").exists() and not (store/(token+".claimed")).exists()
+                and observed.read_bytes()==prior and release.read_bytes()==prior_release
+                and (entry.read_bytes() if entry.exists() else None)==prior_entry,
+                "restored condition allowed native replay or modified original entry")
         invoke(q,"deploy",want=75)
         require(len(q.tasks())==1,"deploy resubmitted after terminal hold")
     else:
@@ -233,15 +289,22 @@ def deploy(q,case):
     print("Opaque reference-only deploy fixture PASS: "+case,flush=True)
 
 
-def malformed_wire(q):
+def malformed_wire(q,case):
     setup(q,"review")
-    ident=q.add("/usr/bin/true","--fixture-opaque-worker",options=("--stashed",))
+    opts=("--stashed",)
+    if case=="false-marker":
+        argv=["/usr/bin/true","--fixture-opaque-worker"]
+    elif case=="missing-marker":
+        argv=[PYTHON,"-B",str(REPO/"resource-submit"),"v2-run","--class","review"]
+    else:
+        argv=["/usr/bin/true"];opts+=("--label",NATIVE_LABEL)
+    ident=q.add(*argv,options=opts)
     original=q.status(ident,"Stashed")
     invoke(q,"review",want=75)
     require(q.tasks()=={ident:original} and not (q.root/"executions.txt").exists(),
-            "malformed opaque marker fell back to legacy raw command")
+            "malformed opaque candidate fell back to legacy raw command")
     scan(q)
-    print("Malformed opaque marker PASS: inaccessible without changing legacy stash.",flush=True)
+    print("Malformed opaque candidate PASS: "+case,flush=True)
 
 
 def main():
@@ -249,8 +312,9 @@ def main():
     parser.add_argument("--pueue",required=True);parser.add_argument("--pueued",required=True)
     a=parser.parse_args();client,daemon=POC["executable"](a.pueue),POC["executable"](a.pueued)
     with POC["queue"](client,daemon) as q:review(q)
-    with POC["queue"](client,daemon) as q:malformed_wire(q)
-    for case in ("success","failure","drift","headroom"):
+    for case in ("false-marker","missing-marker","reserved-label"):
+        with POC["queue"](client,daemon) as q:malformed_wire(q,case)
+    for case in ("success","failure","drift","headroom","missing-sdk","replaced-sdk","missing-key","tamper"):
         with POC["queue"](client,daemon) as q:deploy(q,case)
 
 

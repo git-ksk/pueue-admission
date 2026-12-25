@@ -344,3 +344,37 @@ private key custody, approved bounded encrypted diagnostic retention,
 distribution and installer compatibility (#38), and all-route real
 acceptance are separate outstanding gates. Parallel remains an explicit
 finite blocker, not a claim that every entry is ready.
+
+
+### Native first-attempt and SDK fixture hardening
+
+A release intent is not reusable permission for a later native attempt.
+The source worker first validates the private endpoint, exact safe stub,
+native ID/token/group and running enqueue/start evidence. Before any key
+lookup, it creates an owner-only, no-overwrite, fsynced attempt
+observation marker. This is a conservative denial fence, not execution
+authority. After the envelope and release intent authenticate, it
+publishes a separate authenticated entry record before entering the real
+worker path. Claim rechecks that record against the original attempt.
+A second native in-place restart is denied even if the initial attempt
+failed before a normal waiting, launch or payload-exit receipt (for
+example key unavailable, corrupt envelope, reference drift, or
+deployment headroom rejection). The proof assumes the owner-only state
+remains available; complete loss or coordinated same-UID rollback is
+not claimed to be safe.
+
+The reference-only fixture validates its fixed harmless command, cwd,
+private fake executable and exact reference root **before** reading the
+typed input. It executes only the absolute private fake SDK with a
+private HOME, PATH containing solely the fake SDK directory, and the
+existing SDK logging suppression flags. The checked wrapper identity
+and bytes are rechecked at claim (no fallback to any real SDK if missing
+or replaced). This is an isolated code/endpoint trust boundary, not an
+atomic guarantee against hostile same-UID mutation between final
+verification and the OS spawn. The reference manifest is revalidated as
+the exact private source input before each delivery-artifact scan.
+
+Reserved opaque native label, exact source worker prefix or explicit
+opaque marker identifies an opaque candidate. A missing or mismatched
+marker is a HOLD, not a legacy raw fallback. Native tests include each
+candidate shape and explicit unsupported parallel opt-in rejection.

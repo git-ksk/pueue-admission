@@ -308,6 +308,7 @@ class FixtureLane:
         self._native_key = _derive(fixture_key, b"park-fingerprint")
         self._release_key = _derive(fixture_key, b"delivery-release")
         self._request_key = _derive(fixture_key, b"request-contract")
+        self._entry_key = _derive(fixture_key, b"accepted-entry")
 
     def _proof(self, payload):
         return hmac.new(self._payload_key, _encode_payload(payload), hashlib.sha256).hexdigest()
@@ -345,7 +346,7 @@ class FixtureLane:
         return hmac.new(self._native_key, _json(identity), hashlib.sha256).hexdigest()
 
     def _read_record(self, name, maximum=4096):
-        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.(?:bound|release))", name):
+        if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.(?:bound|release|attempt-observed|entered))", name):
             raise reject()
         try:
             with self.store._directory() as fd:
@@ -430,6 +431,31 @@ class FixtureLane:
                 or not hmac.compare_digest(actual["tag"],expected["tag"])):
             raise reject()
 
+    def _entry_record(self,bound,attempt):
+        self.verify_release(bound)
+        record=attempt_record(bound.native,attempt)
+        if self._read_record(bound.token+".attempt-observed")!=record:
+            raise reject()
+        tag=hmac.new(self._entry_key,bound.aad()+b"\0"+_json(record),hashlib.sha256).hexdigest()
+        return {**record,"tag":tag}
+
+    def enter(self,bound,attempt):
+        record=self._entry_record(bound,attempt)
+        try:
+            with self.store._directory() as fd:
+                self.store._publish_record(fd,bound.token+".entered",_json(record))
+        except OSError:
+            raise reject() from None
+
+    def verify_entered(self,bound,attempt):
+        expected=self._entry_record(bound,attempt)
+        actual=self._read_record(bound.token+".entered")
+        if (type(actual) is not dict or set(actual)!=set(expected)
+                or any(type(actual[k]) is not type(v) for k,v in expected.items())
+                or any(actual[k]!=v for k,v in expected.items() if k!="tag")
+                or not hmac.compare_digest(actual["tag"],expected["tag"])):
+            raise reject()
+
     def _verify_payload(self, bound, payload):
         if not hmac.compare_digest(bound.context.payload_proof, self._proof(payload)):
             raise reject()
@@ -466,6 +492,20 @@ FIXTURE_DEPLOY_PROJECT="fixture-opaque-project"
 FIXTURE_DEPLOY_REGION="us-central1"
 
 
+def attempt_record(native,attempt):
+    native.aad()
+    if (type(attempt) is not tuple or len(attempt)!=2
+            or any(type(x) is not str or not _TIMESTAMP.fullmatch(x) for x in attempt)):
+        raise reject()
+    try:
+        if any(datetime.fromisoformat(x).utcoffset() is None for x in attempt):
+            raise reject()
+    except ValueError:
+        raise reject() from None
+    return {"schema":1,"token":native.token,"task":native.task_id,
+            "created_at":native.created_at,"native_enqueued_at":attempt[0],"native_start":attempt[1]}
+
+
 class IsolatedKeyProvider:
     """Read-only key lookup interface. No key generation, mutation or live custody."""
     key_id="isolated-test-key"
@@ -485,7 +525,7 @@ class IsolatedKeyProvider:
 
 class SourceFixture:
     """Explicit native test delivery lane, restricted to isolated source."""
-    def __init__(self, rt, ad):
+    def __init__(self, rt, ad, worker_spec=None):
         from pathlib import Path
         import subprocess
         import sys
@@ -497,6 +537,10 @@ class SourceFixture:
         self._check_root()
         self.authority_snapshot=None
         self._authority()
+        self.fake_identity={}
+        self.observed=None
+        if worker_spec is not None:
+            self.observed=self._observe_attempt(worker_spec)
         self.provider=IsolatedKeyProvider(self._private,self.root/"vault"/"test-key")
         key=self.provider.get(self.provider.key_id,self.provider.version)
         self.key_digest=hashlib.sha256(key).digest()
@@ -662,13 +706,58 @@ class SourceFixture:
             raise reject()
         return r.stdout
 
-    def _wire(self,token,ctx):
-        # Only safe metadata; payload fields are protected by the envelope.
+    def _wire_spec(self,token,kind,disk,floor,parked):
         return [self.python,"-B",str(self.source/"resource-submit"),"v2-run",
-                "--class",ctx.kind,"--token",token,"--disk-mib",str(ctx.disk_mib),
-                "--min-free-gib",str(float(ctx.floor_gib)),
-                *(["--parked","v2"] if ctx.approval==PARK_APPROVAL else []),
+                "--class",kind,"--token",token,"--disk-mib",str(disk),
+                "--min-free-gib",str(float(floor)),*(["--parked","v2"] if parked else []),
                 "--fixture-opaque-worker"]
+
+    def _wire(self,token,ctx):
+        return self._wire_spec(token,ctx.kind,ctx.disk_mib,ctx.floor_gib,ctx.approval==PARK_APPROVAL)
+
+    def _observe_attempt(self,spec):
+        # Before key lookup, after strict private endpoint and exact safe
+        # native stub verification. This owner-only one-shot observation
+        # is a conservative denial fence, NEVER launch authorization.
+        import shlex
+        from pathlib import Path
+        import resource_waiting as waiting
+        token,kind,disk,floor,parked=spec
+        if Path.cwd()!=self.root or not self.ad.valid_estimates(kind,disk,floor):
+            raise reject()
+        matches=[]
+        for ident,row in self._raw()["tasks"].items():
+            if token not in shlex.split(row["command"]):
+                continue
+            native,words=self._binding(ident,row)
+            if (native.token!=token or words!=self._wire_spec(*spec)
+                    or row["group"]!=os.environ.get("PUEUE_GROUP")
+                    or row["group"] not in self.ad.allowed_groups(kind)
+                    or (parked and row["group"]!=self.ad.GROUP[kind])
+                    or set(row["status"])!={"Running"}):
+                raise reject()
+            pair=waiting.native_attempt(row["status"])
+            if pair is None:
+                raise reject()
+            matches.append((native,pair))
+        if len(matches)!=1:
+            raise reject()
+        native,pair=matches[0]
+        record=attempt_record(native,pair)
+        try:
+            fd=os.open(self.root/"envelopes",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                st=os.fstat(fd)
+                if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700:
+                    raise reject()
+                # O_EXCL and fsync; even an incomplete marker remains HOLD.
+                Store._write_private(Store._open_new(fd,token+".attempt-observed"),_json(record))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            raise reject() from None
+        return native,pair
 
     def _virtual(self,token,ctx,payload):
         return [str(self.rt.B/"resource-submit"),"v2-run","--class",ctx.kind,
@@ -702,19 +791,28 @@ class SourceFixture:
         import shlex
         expected=("#!/bin/sh\nexec "+shlex.join([self.python,"-B",
             str(self.source/"tools/native-pueue-payload-envelope-poc.py"),action])+' "$@"\n').encode()
-        # The isolated script must be the exact known harmless wrapper.
-        # No SDK or model client outside this private fixture is ever run.
-        st=path.lstat()
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid()
-                or stat.S_IMODE(st.st_mode)!=0o700 or st.st_nlink!=1
-                or path.resolve()!=path or path.read_bytes()!=expected):
+        parent=path.parent.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.getuid()
+                or stat.S_IMODE(parent.st_mode)!=0o700 or path.resolve()!=path):
             raise reject()
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as stream:
+            st=os.fstat(stream.fileno())
+            identity=lambda x:(x.st_dev,x.st_ino,x.st_uid,x.st_mode,x.st_nlink,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid()
+                    or stat.S_IMODE(st.st_mode)!=0o700 or st.st_nlink!=1
+                    or st.st_size!=len(expected) or stream.read(len(expected)+1)!=expected
+                    or identity(os.fstat(stream.fileno()))!=identity(st)):
+                raise reject()
+            old=self.fake_identity.setdefault(str(path),identity(st))
+            if old!=identity(st):
+                raise reject()
 
     def _deploy_command(self):
         return ["gcloud","run","deploy",FIXTURE_DEPLOY_SERVICE,"--project",FIXTURE_DEPLOY_PROJECT,
                 "--region",FIXTURE_DEPLOY_REGION,"--source",".","--no-traffic"]
 
-    def _validate_payload(self,p,*,review_profile="",cloud_ref_digest=""):
+    def _validate_payload(self,p,*,review_profile="",cloud_ref_digest="",cloud_refs=False):
         from pathlib import Path
         _encode_payload(p)
         if (not p.label.startswith(FIXTURE_LABEL.encode()) or len(p.label)>256
@@ -731,8 +829,9 @@ class SourceFixture:
                     or cmd[-1]!=FIXTURE_REVIEW_PROMPT or p.env!=FIXTURE_ENV):
                 raise reject()
             self._fake_executable(self.rt.B/"codex","--fixture-codex")
-        elif cloud_ref_digest:
-            expected_env={**FIXTURE_ENV,b"PATH":os.fsencode(self.root/"fake-sdk")+b":/usr/bin:/bin"}
+        elif cloud_ref_digest or cloud_refs:
+            expected_env={**FIXTURE_ENV,b"PATH":os.fsencode(self.root/"fake-sdk"),
+                          b"HOME":os.fsencode(self.root/"home")}
             if cmd!=self._deploy_command() or p.env!=expected_env:
                 raise reject()
             self._fake_executable(self.root/"fake-sdk"/"gcloud","--fixture-gcloud")
@@ -751,7 +850,11 @@ class SourceFixture:
     def _fixture_ref_digest(self,p):
         import resource_cloud_run as cloud_run
         from pathlib import Path
+        self._validate_payload(p,cloud_refs=True)
         cmd=list(map(os.fsdecode,p.argv))
+        expected_root=self.rt.S/"resource-cloud-run-refs"
+        if cloud_run.ROOT!=expected_root or expected_root.resolve()!=expected_root:
+            raise reject()
         if any(cloud_run.CREDENTIAL.search(x) for x in cmd):
             raise reject()
         filename=cloud_run.check_command(cmd)
@@ -806,10 +909,11 @@ class SourceFixture:
             words=shlex.split(row["command"])
             opts=words[:words.index("--")] if "--" in words else words
             marked="--fixture-opaque-worker" in opts
-            if not marked:
+            prefix=words[:4]==[self.python,"-B",str(self.source/"resource-submit"),"v2-run"]
+            if not (marked or prefix or row.get("label")==NATIVE_LABEL):
                 rows[ident]=row
                 continue
-            if words[:4]!=[self.python,"-B",str(self.source/"resource-submit"),"v2-run"]:
+            if not marked or not prefix:
                 raise reject()
             bound,payload=self._inspect_row(ident,row)
             virtual=self._virtual(bound.token,bound.context,payload)
@@ -896,9 +1000,10 @@ class SourceFixture:
         env={k:os.environb[k] for k in FIXTURE_ENV}
         if cloud_refs:
             env[b"PATH"]=os.environb[b"PATH"]
+            env[b"HOME"]=os.environb[b"HOME"]
         payload=Payload(tuple(map(os.fsencode,cmd)),os.fsencode(cwd),env,os.fsencode(label))
+        self._validate_payload(payload,review_profile=review_profile,cloud_refs=cloud_refs)
         ref_digest=self._fixture_ref_digest(payload) if cloud_refs else ""
-        self._validate_payload(payload,review_profile=review_profile,cloud_ref_digest=ref_digest)
         if request_id is not None and (not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",request_id)
                 or re.search(r"(?i)^(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|ASIA)",request_id)):
             raise reject()
@@ -956,13 +1061,24 @@ class SourceFixture:
             raise reject()
         self._current_lane().verify_release(bound)
         attempt=waiting.native_attempt(row["status"])
-        if attempt is None:
+        if attempt is None or self.observed!=(bound.native,attempt):
             raise reject()
+        self._current_lane().enter(bound,attempt)
         self.ctx,self.payload,self.bound,self.prepared,self.attempt=ctx,prepared,bound,prepared,attempt
         self.rt.ensure_current_config()
         os.chdir(prepared.cwd)
         sys.argv=self._virtual(token,ctx,prepared)
         return main(self)
+
+    def deploy_launch(self,argv):
+        # The virtual argv keeps the original typed SDK command for the
+        # existing worker validation. The actual source-only executable
+        # is ALWAYS the absolute, checked fake SDK; PATH lookup cannot
+        # fall back to a host gcloud if the fixture disappears.
+        if not self.ctx.cloud_ref_digest or not argv or argv[0]!="gcloud":
+            raise reject()
+        self._validate_payload(self.prepared,cloud_ref_digest=self.ctx.cloud_ref_digest)
+        return [str(self.root/"fake-sdk"/"gcloud"),*argv[1:]]
 
     def project(self):
         import resource_waiting as waiting
@@ -987,7 +1103,7 @@ class SourceFixture:
         if self.ctx.cloud_ref_digest and self._fixture_ref_digest(self.prepared)!=self.ctx.cloud_ref_digest:
             raise reject()
         current=self._current_lane()
-        current.verify_release(self.bound)
+        current.verify_entered(self.bound,self.attempt)
         actual=current.consume(self.bound,self.prepared)
         if actual!=self.payload or os.fsencode(os.getcwd())!=actual.cwd:
             raise reject()

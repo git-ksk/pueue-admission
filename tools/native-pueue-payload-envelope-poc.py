@@ -385,6 +385,8 @@ def fake_route(action,args):
         require(args==expected and all(os.environ.get(k)==v for k,v in {
                 "CLOUDSDK_CORE_DISABLE_PROMPTS":"1","CLOUDSDK_CORE_DISABLE_FILE_LOGGING":"true",
                 "CLOUDSDK_CORE_LOG_HTTP":"false"}.items()) and "FIXTURE_INHERITED" not in os.environ
+                and os.environ.get("HOME")==str(root/"home")
+                and os.environ.get("PATH")==str(root/"fake-sdk")
                 and sys.stdin.read(1)=="","fake reference SDK command input mismatch")
         code=19 if (root/"fixture-sdk-fail").exists() else 0
     with (root/"executions.txt").open("ab") as out:out.write(b"executed\n")

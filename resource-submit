@@ -201,7 +201,8 @@ def main(_opaque=None):
             return block('invalid fixture tick')
         try:
             import resource_payload as payload
-            fixture=payload.SourceFixture(rt,ad)
+            spec=(a.token,a.job_class,a.disk_mib,a.min_free_gib,a.parked is not None) if a.fixture_opaque_worker else None
+            fixture=payload.SourceFixture(rt,ad,worker_spec=spec)
             if a.fixture_opaque:
                 return fixture.submit(a.kind,a.label,cmd,a.disk_mib,a.min_free_gib,a.request_id,
                                       a.review_profile or "",a.cloud_run_secret_refs)
@@ -292,6 +293,7 @@ def main(_opaque=None):
                             # No retry around supervise: once launched, even exit 75 is final.
                             filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
                             if _opaque is not None:
+                                if digest:launch_cmd=_opaque.deploy_launch(launch_cmd)
                                 filters.update(exec_env={**_opaque.prepared.env,
                                     **({os.fsencode(x):os.fsencode(y) for x,y in cloud_run.SDK_ENV.items()} if digest else {})},quiet_child=True)
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))

@@ -133,6 +133,7 @@ class DirectLaneTests(unittest.TestCase):
         fixture.provider=IsolatedKeyProvider(fixture._private,keyfile)
         fixture.rt=SimpleNamespace(ensure_current_config=lambda:None)
         fixture._policy_digest=lambda:self.context.policy
+        fixture._validate_payload=lambda p,**kwargs:p
         fixture.bound=self.bound;fixture.ctx=self.context;fixture.prepared=self.payload
         fixture.payload=self.payload
         self.lane.reserve(self.context,self.native.token)
@@ -170,3 +171,26 @@ class DirectLaneTests(unittest.TestCase):
             replace(deploy,cloud_ref_digest="").record()
         self.assertNotEqual(self.lane.request_digest(deploy),
                             self.lane.request_digest(replace(deploy,cloud_ref_digest="d"*64)))
+
+
+    def test_first_native_entry_is_fenced_and_authenticated(self):
+        from resource_payload import attempt_record, _json
+        first=("2026-12-25T11:00:01+00:00","2026-12-25T11:00:02+00:00")
+        second=("2026-12-25T11:00:03+00:00","2026-12-25T11:00:04+00:00")
+        self.lane.reserve(self.context,self.native.token)
+        self.lane.bind_stashed(self.bound,self.payload)
+        self.lane.authorize_release(self.bound)
+        with self.lane.store._directory() as fd:
+            self.lane.store._publish_record(fd,self.native.token+".attempt-observed",
+                                            _json(attempt_record(self.native,first)))
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.enter(self.bound,second)
+        self.lane.enter(self.bound,first)
+        self.lane.verify_entered(self.bound,first)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.enter(self.bound,first)
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.verify_entered(self.bound,second)
+        (self.root/(self.native.token+".entered")).unlink()
+        with self.assertRaises(PayloadUnavailable):
+            self.lane.verify_entered(self.bound,first)
