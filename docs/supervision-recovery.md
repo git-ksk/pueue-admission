@@ -87,6 +87,15 @@ shutdown. No signal is sent to that detached PID. A later matching recovery
 archives only the original job even with no parked registrations; other
 manual stashes are unchanged.
 
+A separate subprocess fixture demonstrates a narrow capability pattern:
+a helper in its own session can exit on EOF of a unique pipe whose only
+writer is owned by its supervisor. Normal writer close and supervisor death
+are both tested; a separate helper is left running until its own channel
+closes. The fixture does not grant the runtime authority to stop arbitrary
+grandchildren, prove that a shutdown acknowledgement means the process is
+gone, or change lease recovery rules. In particular, it is not evidence
+that the historical detached logger could be stopped.
+
 Tests inject failed audit, rename and file/directory persistence around
 archive publication. Those tests emulate I/O failures; they neither prove
 survival of a host power-off nor certify dishonest storage or a daemon
