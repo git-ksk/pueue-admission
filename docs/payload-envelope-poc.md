@@ -233,8 +233,8 @@ real host resource admission. Key change while delayed is a HOLD, not
 a retry.
 
 This remains a source-only candidate, not a usable public feature.
-The older parked adapter is retained only to reproduce the keyed park
-research until the integrated park route lands. Later production work
+The earlier parked adapter was superseded by the shared source-only
+implementation described below; its historical evidence remains bounded. Later production work
 must replace the test provider and fixture constants with independently
 validated custody, package the optional dependency and inventory with
 backward-compatible verification/rollback, handle every supported route
@@ -250,3 +250,52 @@ to the endpoint/key/state or rollback of those files is outside its proof.
 There is no production key custody or daemon identity claim. Synthetic raw
 and individual Base64 scans include the actual source fixture request proof
 input and captured submitter stdout/stderr as well as the earlier park canaries.
+
+
+## Generic direct and keyed source-only integration (after #49)
+
+The previous standalone parked adapter is removed. The actual
+`resource_park.auto_intake`, `register_locked`, `tick`,
+`resource_dispatch.dispatch_once` and `worker_authorized` paths now use
+explicit native delivery seams activated only for the verified disposable
+source fixture. The stock registration journal, registry, dispatching
+phase, recovery, admission, #40 native-attempt outcome and #49 idle
+lease handling are retained. The keyed registry receives a keyed request
+contract digest covering context as well as protected payload proof;
+same request with changed bytes, label, class or estimates is not a
+second task. A dispatcher release authorization is published durably only
+after the existing dispatching phase has been saved. The direct and
+keyed release authorities bind their separate route scopes.
+
+The common versioned serialization includes exact POSIX argument, cwd,
+environment and label bytes; NUL and invalid environment entries are
+rejected. ENV is canonicalized by sorted field names; raw label is
+inside AEAD, never a native free-text field. The source fixture's
+read-only test-key provider validates an explicit key ID/version and a
+durable, non-overwritten key continuity witness. A replacement or
+unknown key holds even after a terminal native row is gone; an absent
+witness with existing registration/envelope/receipt evidence cannot be
+initialized over. This is not protection against coordinated same-UID
+deletion/rollback of all durable state, or atomic key revocation.
+
+The native tests use harmless fixed fixture executable routes with
+generic synthetic argument/env/cwd/label variants. They exercise a
+direct build and keyed unit/build jobs with the actual dispatcher;
+same-key/different arguments and estimates, unknown add/enqueue reply,
+manual release without dispatch authorization, cancel before launch,
+abrupt worker exit after durable claim, restart and replay hold are
+tested. Observed fixture payload exit evidence remains separate from
+the cleanup/launch claim. This is not a real crash-power-loss guarantee.
+All child output is discarded before reaching normal native logs; raw
+and individually Base64-encoded synthetic canaries are scanned in the
+observed fixture history/storage and submitter output.
+
+No ordinary mixed legacy/native queue is adopted by the source fixture:
+it holds a row that lacks the authenticated opaque envelope. The actual
+existing resource and authorization predicates continue to operate on
+the authenticated in-process row representation. Production provider
+and key lifecycle, multi-route migration/compatibility, installed
+manifest/index and crypto distribution (#38), approved bounded
+encrypted diagnostic retention, and complete real-environment acceptance
+are still required. No installed/default behavior or credential filter
+is changed by the opt-in feature path; this is not production GO.

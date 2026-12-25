@@ -176,7 +176,7 @@ def scenario(q, wrong_key=False, no_release=False, cancelled=False, claim_crash=
         q.cli("enqueue",ident);q.status(ident,"Done",{"Failed":75})
         require(not (q.root/"executions.txt").exists(),"claimed attempt replayed")
         scan(q);q.stop();scan(q)
-        print("Source direct claim-boundary failure PASS: no replay or payload",flush=True)
+        print("Source direct abrupt claim-boundary exit PASS: no replay or payload",flush=True)
         return
     if wrong_key:
         require(observed is not None and observed["status"]["Done"]["result"]=={"Failed":75}

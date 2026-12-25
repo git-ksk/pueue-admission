@@ -118,6 +118,16 @@ def ordinary(q):
     q.cli("enqueue", ident)
     q.status(ident, "Done", {"Failed": 75})
     require((q.root / "executions.txt").read_bytes() == b"executed\n", "native replay executed")
+    q.cli("remove",ident)
+    require(not q.tasks(),"terminal fixture could not be removed for key-history test")
+    restart(q)
+    replacement=q.root/"vault"/"test-replacement"
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    private_file(replacement,AESGCM.generate_key(bit_length=256))
+    os.replace(replacement,q.root/"vault"/"test-key")
+    invoke(q,"--submit",75,kind="unit")
+    require(not q.tasks() and (q.root/"executions.txt").read_bytes()==b"executed\n",
+            "replacement key with missing native history allowed duplicate registration")
     q.stop()
     D["scan"](q,GEN_CANARIES)
 

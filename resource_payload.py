@@ -488,6 +488,7 @@ class SourceFixture:
         self.provider=IsolatedKeyProvider(self._private,self.root/"vault"/"test-key")
         key=self.provider.get(self.provider.key_id,self.provider.version)
         self.key_digest=hashlib.sha256(key).digest()
+        self._key_history(key,allow_empty=True)
         self.lane = FixtureLane(self.root / "envelopes", key)
         self.ctx=self.payload=None
         # No ordinary native call can escape from the fixture.
@@ -527,11 +528,56 @@ class SourceFixture:
                 raise reject()
             return raw
 
+    def _key_record(self,key):
+        proof=hmac.new(key,b"pueue-admission/source-fixture-key-continuity-v1",hashlib.sha256).hexdigest()
+        return {"schema":1,"key_id":self.provider.key_id,"version":self.provider.version,"proof":proof}
+
+    def _key_history(self,key,*,allow_empty=False):
+        root=self.root/"envelopes"
+        expected=self._key_record(key)
+        try:
+            observed=json.loads(self._private(root/".key-continuity",4096))
+        except FileNotFoundError:
+            # Absence is not permission to adopt a different key generation
+            # if durable envelope/registry/receipt evidence already exists.
+            state=self.rt.S
+            history=("resource-park-registration.json","resource-park-reconcile.json",
+                     "resource-registration-index.json")
+            dirs=("resource-parked","resource-waiting","resource-outcomes")
+            if (not allow_empty or list(root.iterdir()) or any(os.path.lexists(state/x) for x in history)
+                    or any(os.path.lexists(state/x) and (not (state/x).is_dir() or list((state/x).iterdir())) for x in dirs)
+                    or any(p.name.endswith("-lease.json") for p in state.iterdir())):
+                raise reject()
+            return False
+        if (type(observed) is not dict or set(observed)!=set(expected)
+                or any(type(observed[k]) is not type(v) for k,v in expected.items())
+                or any(observed[k]!=expected[k] for k in ("schema","key_id","version"))
+                or not hmac.compare_digest(observed["proof"],expected["proof"])):
+            raise reject()
+        return True
+
+    def _establish_key(self):
+        # Submitter only, under the existing start gate. Workers and
+        # dispatchers never create/replace a key or its continuity witness.
+        key=self.provider.get(self.provider.key_id,self.provider.version)
+        if not hmac.compare_digest(hashlib.sha256(key).digest(),self.key_digest):
+            raise reject()
+        if self._key_history(key,allow_empty=True):
+            return
+        lane=FixtureLane(self.root/"envelopes",key)
+        try:
+            with lane.store._directory() as fd:
+                lane.store._publish_record(fd,".key-continuity",_json(self._key_record(key)))
+        except OSError:
+            raise reject() from None
+        self._key_history(key)
+
     def _current_lane(self):
         current=self.provider.get(self.provider.key_id,self.provider.version)
         if not hmac.compare_digest(hashlib.sha256(current).digest(),self.key_digest):
             raise reject()
-        return FixtureLane(self.root / "envelopes",current)
+        self._key_history(current)
+        return FixtureLane(self.root/"envelopes",current)
 
     def _policy_digest(self):
         import resource_config as rc
@@ -786,6 +832,7 @@ class SourceFixture:
             if request_id is None and snap["tasks"]:
                 raise reject()  # direct fixture has one deliberately bounded request
             group=self.ad.GROUP[kind] if request_id is not None else self.ad.submit_group(kind,snap)
+            self._establish_key()
             self.ctx=self._current_lane().context(os.fsencode(request_id) if request_id is not None else FIXTURE_REQUEST,
                     payload,self.rt.CONFIG.identity_digest,self._policy_digest(),
                     approval=PARK_APPROVAL if request_id is not None else APPROVAL,
@@ -861,4 +908,6 @@ class SourceFixture:
         if actual!=self.payload or os.fsencode(os.getcwd())!=actual.cwd:
             raise reject()
         if (self.root/"fixture-stop-after-claim").exists():
-            raise reject()
+            # The disposable native worker deliberately disappears without
+            # normal supervision cleanup after the durable claim.
+            os._exit(75)
