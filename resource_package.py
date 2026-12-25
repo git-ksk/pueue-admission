@@ -119,8 +119,10 @@ def zip_entries(raw,*,outer=False):
     result={};seen=set();total=0
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            if len(z.infolist())>MAX_FILES:raise stop()
-            for entry in z.infolist():
+            listing=z.infolist()
+            names=[(e.filename.rstrip("/") if e.is_dir() else e.filename).casefold() for e in listing]
+            if len(listing)>MAX_FILES or len(set(names))!=len(names):raise stop()
+            for entry in listing:
                 name=entry.filename.rstrip("/") if entry.is_dir() else entry.filename
                 safe_name(name)
                 key=name.casefold()
@@ -368,8 +370,42 @@ def package_selfcheck(folder,home):
     return result.stdout.decode("ascii").strip()
 
 
-def validate_outcomes(state,records,w):
-    """Use the retained active generation's #40 typed receipt validators."""
+# Pure compatibility copy of resource_waiting's current #40 schema-1
+# validators. Do not import an active legacy generation (its historical
+# cache/inventory contract is not the authority for package cutover).
+OUTCOME_FIELDS={"schema","task","created_at","token","kind","generation","owner_pid",
+                "supervisor_birth","launch_id","native_enqueued_at","native_start"}
+OUTCOME_GEN="20261217-hardening1"
+TASK=re.compile(r"(?:0|[1-9][0-9]{0,19})")
+TOKEN=re.compile(r"[0-9a-f]{32}")
+STAMP=re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+
+
+def valid_stamp(value):
+    if type(value) is not str or not STAMP.fullmatch(value):return False
+    try:datetime.datetime.fromisoformat(value);return True
+    except ValueError:return False
+
+
+def valid_launch(rec):
+    return (type(rec) is dict and set(rec)==OUTCOME_FIELDS
+            and type(rec["schema"]) is int and rec["schema"]==1
+            and type(rec["task"]) is str and TASK.fullmatch(rec["task"]) is not None
+            and all(type(rec[k]) is str and TOKEN.fullmatch(rec[k]) is not None for k in ("token","launch_id"))
+            and all(type(rec[k]) is str and 0<len(rec[k])<=256 for k in ("created_at","kind","generation","supervisor_birth"))
+            and all(valid_stamp(rec[k]) for k in ("created_at","native_enqueued_at","native_start"))
+            and type(rec["owner_pid"]) is int and rec["owner_pid"]>1)
+
+
+def valid_exit(rec,launch):
+    return (type(rec) is dict and set(rec)==OUTCOME_FIELDS|{"child_pid","exit_code"}
+            and all(type(rec[k]) is type(v) and rec[k]==v for k,v in launch.items())
+            and type(rec["child_pid"]) is int and rec["child_pid"]>1
+            and type(rec["exit_code"]) is int and -(2**31)<=rec["exit_code"]<2**31)
+
+
+def validate_outcomes(state,records):
+    """Pure strict #40 schema-1 validation; no active imports/native call."""
     directories={"wait":state/"resource-waiting","outcome":state/"resource-outcomes"}
     named={}
     for role,directory in directories.items():
@@ -379,65 +415,50 @@ def validate_outcomes(state,records,w):
             for name in os.listdir(directory):
                 match=re.fullmatch(r"([0-9a-f]{32})\.json" if role=="wait" else
                                    r"([0-9a-f]{32})-(launch|exit)\.json",name)
-                if match is None:raise stop()
+                if match is None:raise ValueError("unknown outcome history")
                 entries.add((match[1],"wait" if role=="wait" else match[2]))
         named[role]=entries
     waits={token for token,_ in named["wait"]}
     launches={token for token,kind in named["outcome"] if kind=="launch"}
     exits={token for token,kind in named["outcome"] if kind=="exit"}
-    if waits!=launches or waits!=exits:raise stop()
+    if waits!=launches or waits!=exits:raise ValueError("incomplete historical outcome")
+    def read(path):
+        mode=stat.S_IMODE(path.lstat().st_mode)
+        if mode not in (0o400,0o600):raise stop()
+        return strict_json(private_file(path,16*1024,mode))
     proof={}
     identities={"task","created_at","token","kind","generation","owner_pid","native_enqueued_at","native_start"}
     wait_fields=identities|{"first_wait","phase","reason","updated","result","auto_replay"}
     kinds={"review","unit","build","heavy","emulator","simulator","deploy"}
     by_token={r["token"]:r for r in records.values()}
-    if len(by_token)!=len(records):raise stop()
+    by_native={(r["id"],r["task_created_at"]):r for r in records.values()}
+    if len(by_token)!=len(records) or len(by_native)!=len(records):raise ValueError("ambiguous registration identity")
+    observed=set()
     for token in sorted(waits):
-        wait=w._read(directories["wait"]/(token+".json"))
-        launch=w._read(directories["outcome"]/(token+"-launch.json"))
-        exit=w._read(directories["outcome"]/(token+"-exit.json"))
-        if (not w._valid_identity(launch) or not w._valid_exit(exit,launch)
+        wait=read(directories["wait"]/(token+".json"))
+        launch=read(directories["outcome"]/(token+"-launch.json"))
+        exit=read(directories["outcome"]/(token+"-exit.json"))
+        if (not valid_launch(launch) or not valid_exit(exit,launch)
                 or type(wait) is not dict or set(wait)!=wait_fields
-                or launch["token"]!=token or launch["generation"]!=w.GEN
+                or launch["token"]!=token or launch["generation"]!=OUTCOME_GEN
                 or launch["kind"] not in kinds or wait["phase"]!="terminal"
                 or wait["auto_replay"] is not False or wait["reason"] is not None
                 or type(wait["result"]) is not int or wait["result"]!=exit["exit_code"]
                 or any(type(wait[k]) is not type(launch[k]) or wait[k]!=launch[k] for k in identities)
                 or any(type(wait[k]) not in (int,float) or not math.isfinite(wait[k]) or wait[k]<=0
                        for k in ("first_wait","updated")) or wait["updated"]<wait["first_wait"]):
-            raise stop()
-        stamps=[datetime.datetime.fromisoformat(launch[k]) for k in ("created_at","native_enqueued_at","native_start")]
-        if not stamps[0]<=stamps[1]<=stamps[2]:raise stop()
-        if token in by_token:
-            rec=by_token[token]
-            if rec["phase"]!="dispatched" or rec["id"]!=launch["task"] or rec["task_created_at"]!=launch["created_at"]:
-                raise stop()
+            raise ValueError("historical outcome not an exact terminal schema")
+        native=(launch["task"],launch["created_at"])
+        if native in observed:raise ValueError("duplicate native outcome identity")
+        observed.add(native)
+        if token in by_token or native in by_native:
+            if (token not in by_token or native not in by_native or by_token[token]!=by_native[native]
+                    or by_token[token]["phase"]!="dispatched"):
+                raise ValueError("conflicting native registration identity")
         proof[token]=[wait,launch,exit]
     if any(rec["phase"]=="dispatched" and rec["token"] not in proof for rec in records.values()):
-        raise stop()
+        raise ValueError("registered outcome unverified")
     return digest(canonical(proof))
-
-
-def terminal_history_probe(home,generation,records):
-    # No native queue call; import only the retained verified active reader
-    # under its own private HOME. Use reviewed source validator, not a
-    # replacement of its runtime or an arbitrary user-supplied module.
-    code="""import sys,json,importlib.util
-from pathlib import Path
-active=Path(sys.argv[1]);sys.path.insert(0,str(active))
-import resource_waiting as w,resource_runtime as rt
-if not (rt.INSTALLED and Path(w.__file__).resolve().parent==active and rt.S==Path.home()/'.local/state'):raise ValueError('private active reader unavailable')
-spec=importlib.util.spec_from_file_location('verified_package_probe',sys.argv[2])
-p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
-print(p.validate_outcomes(rt.S,p.strict_json(sys.stdin.buffer.read()),w))
-"""
-    result=subprocess.run([sys.executable,"-I","-B","-c",code,str(generation),str(Path(__file__).resolve())],
-                          env={"HOME":str(home),"PATH":"/usr/bin:/bin","LC_ALL":"C"},cwd=generation,
-                          input=canonical(records),capture_output=True,timeout=30)
-    try:value=result.stdout.strip().decode("ascii")
-    except UnicodeError:raise stop() from None
-    if result.returncode or not HEX.fullmatch(value):raise stop()
-    return value
 
 
 if __name__=="__main__":

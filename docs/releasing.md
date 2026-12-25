@@ -90,13 +90,22 @@ before the atomic symlink switch. A pre-switch interruption preserves the
 previous active generation; a post-switch sync uncertainty keeps the
 owner-only pending switch journal for inspection, not automatic retry or
 rollback. An unfinished stage, switch link or switch marker blocks
-subsequent operations; the installer does not delete unknown evidence. Active/parked/ambiguous
+subsequent operations; the installer does not delete unknown evidence.
+If final marker-removal fsync fails, the owner marker is recreated only
+with no-overwrite semantics when possible; any uncertainty still reports
+a HOLD requiring explicit inspection of the current generation/state. Active/parked/ambiguous
 registrations, busy known lifetime/health/launch locks, malformed or
 orphaned direct **and** keyed waiting/launch/pending/exit evidence,
 unsafe configuration/index/lease/journal or protected delivery lineage under `resource-payload-delivery` (or related reserved
-state names) hold the switch. The retained active generation's original #40 typed receipt validators
-run in a separate isolated interpreter with the exact private HOME
-and no native client call. The package rechecks cooperative lock
+state names) hold the switch. The reviewed package installer uses a pure strict schema-1 compatibility
+validator matching stock #40 launch/exit checks and comparing all exact
+native attempt, generation, owner and terminal-wait fields in the
+private state. It does not import/execute the active flat generation or
+its historical bytecode cache, nor query the native client. Unknown
+schema/generation/identity or competing tokens for one native incarnation
+hold the switch, and the test compares the pure validator to stock
+positive and malformed identities. The active source/manifest/inventory
+is independently reverified. The package rechecks cooperative lock
 identities and authority/receipt proof immediately before switching.
 Missing historical outcome evidence is a hold, not fabricated
 terminal status; the caller still has to establish the actual native

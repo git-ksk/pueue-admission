@@ -91,8 +91,15 @@ def offline_package_guard(home):
     fds=[];held={}
     identity=lambda st:(st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink)
     def take(name,create=False):
-        flags=os.O_RDWR|os.O_NOFOLLOW|(os.O_CREAT if create else 0)
-        fd=os.open(state/name,flags,0o600)
+        path=state/name
+        if os.path.lexists(path):
+            before=path.lstat()
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.getuid() or before.st_nlink!=1
+                    or before.st_mode&0o077):
+                raise ValueError("unsafe package-operation gate")
+        elif not create:raise ValueError("missing known worker gate")
+        flags=os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK|(os.O_CREAT if create else 0)
+        fd=os.open(path,flags,0o600)
         fds.append(fd);st=os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
             raise ValueError("unsafe package-operation gate")
@@ -108,7 +115,17 @@ def offline_package_guard(home):
             take(name,True)
         locks=_worker_locks(os.listdir(state))
         for name in sorted(locks):take(name)
-        active=(home/".local/bin").resolve()
+        link=home/".local/bin";active=link.resolve()
+        def active_stamp():
+            verified=verify(active)
+            manifest=active/"manifest.json"
+            fd=os.open(manifest,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,"rb") as f:
+                st=os.fstat(f.fileno());raw=f.read(2*1024*1024+1)
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1
+                        or len(raw)!=st.st_size or identity(manifest.lstat())!=identity(st)):
+                    raise ValueError("active manifest changed")
+            return [identity(link.lstat()),identity(active.lstat()),identity(st),pkg.digest(raw),verified]
         def proof():
             try:cfg=rc.load_config(home)
             except rc.ConfigError:raise ValueError("private configuration unavailable") from None
@@ -152,14 +169,32 @@ def offline_package_guard(home):
             expected={i:[r.get(k) for k in ("token","fingerprint","request_id","request_hash","created")] for i,r in records.items()}
             if pkg.canonical(index)!=pkg.canonical(expected):
                 raise ValueError("registration history changed")
-            history=pkg.terminal_history_probe(home,active,records)
-            return pkg.digest(pkg.canonical([cfg.identity_digest,config_hash,pkg.digest(mark),identity(marker.lstat()),records,index,history,sorted(locks)]))
+            history=pkg.validate_outcomes(state,records)
+            return pkg.digest(pkg.canonical([cfg.identity_digest,config_hash,pkg.digest(mark),identity(marker.lstat()),records,index,history,sorted(locks),active_stamp()]))
         initial=proof()
         def recheck():
             if proof()!=initial:raise ValueError("offline authority changed during package preparation")
         yield recheck
     finally:
         for fd in reversed(fds):os.close(fd)
+
+
+def finish_package_switch(local,pending,expected):
+    st=pending.lstat()
+    identity=lambda x:(x.st_dev,x.st_ino,x.st_uid,x.st_mode,x.st_nlink,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
+    if pkg.private_file(pending,65536,0o600)!=expected or identity(pending.lstat())!=identity(st):
+        raise ValueError("switch marker changed; inspect offline")
+    pending.unlink()
+    try:pkg.sync_dir(local)
+    except OSError:
+        # Preserve our exact uncertainty marker if possible, without
+        # overwriting a different marker another actor may have published.
+        try:
+            if not os.path.lexists(pending):
+                pkg.write_file(pending,expected,0o600)
+            pkg.sync_dir(local)
+        except (OSError,ValueError):pass
+        raise ValueError("switch marker durability uncertain; inspect offline") from None
 
 
 def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None):
@@ -230,11 +265,12 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
             if action == "uninstall":
                 recheck()
                 if affected:
-                    pkg.write_file(pending,pkg.canonical({"schema":1,"from":os.readlink(link),"to":None}),0o600)
+                    marker_data=pkg.canonical({"schema":1,"from":os.readlink(link),"to":None})
+                    pkg.write_file(pending,marker_data,0o600)
                     pkg.sync_dir(local);recheck()
                 link.unlink()
                 if affected:
-                    pkg.sync_dir(local);pending.unlink();pkg.sync_dir(local)
+                    pkg.sync_dir(local);finish_package_switch(local,pending,marker_data)
                 print("Commands detached. Offline versions, configuration and state retained.")
                 return
             if action in ("install","upgrade"):
@@ -264,16 +300,16 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
             # is an uncertain activation; never auto-retry or roll it back.
             recheck()
             if affected:
-                pkg.write_file(pending,pkg.canonical({"schema":1,
+                marker_data=pkg.canonical({"schema":1,
                     "from":os.readlink(link) if os.path.lexists(link) else None,
-                    "to":str(version.relative_to(local))}),0o600)
+                    "to":str(version.relative_to(local))})
+                pkg.write_file(pending,marker_data,0o600)
                 pkg.sync_dir(local)
                 recheck()
             temp.replace(link)
             if affected:
                 pkg.sync_dir(local)
-                pending.unlink()
-                pkg.sync_dir(local)
+                finish_package_switch(local,pending,marker_data)
             print("Active generation",version.name)
     finally:
         os.close(fd)

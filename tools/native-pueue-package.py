@@ -126,6 +126,9 @@ def scenario(q,artifact,sha,revision):
     require(direct_mark.read_bytes()==b"run\n","direct fixture missing exact execution")
     direct_token=shlex.split(final_direct["command"]);direct_token=direct_token[direct_token.index("--token")+1]
     freeze(q,home);before=snapshot_state(home);q.stop()
+    # A positive known direct and keyed terminal observation must pass
+    # before fault injection, not merely cause every negative to hold.
+    with install.offline_package_guard(home) as recheck:recheck()
     # The guard must validate all private known #40 receipts, including
     # non-keyed attempts and partial/unrecognized direct history.
     outcome=state/"resource-outcomes";waiting=state/"resource-waiting"
@@ -141,6 +144,19 @@ def scenario(q,artifact,sha,revision):
     saved=wait.read_bytes();bad=json.loads(saved);bad["phase"]="waiting"
     wait.write_text(json.dumps(bad));guarded(q,home,upgrade);wait.write_bytes(saved)
     wait.chmod(0o644);guarded(q,home,upgrade);wait.chmod(0o600)
+    original={p:p.read_bytes() for p in (launch,exit_file,wait)}
+    # Exact stock-shaped but conflicting native incarnation with a
+    # registered task: a different token is not proof of a different job.
+    for p,raw in original.items():
+        r=json.loads(raw);r["task"]=ident;r["created_at"]=terminal["created_at"];p.write_text(json.dumps(r))
+    guarded(q,home,upgrade)
+    for p,raw in original.items():p.write_bytes(raw)
+    duplicate=[]
+    for p,raw in original.items():
+        alias=p.with_name(p.name.replace(direct_token,"f"*32));r=json.loads(raw);r["token"]="f"*32
+        C["fixture_note"](alias,json.dumps(r).encode());duplicate.append(alias)
+    guarded(q,home,upgrade)
+    for p in duplicate:p.unlink()
     for fault in (outcome/(direct_token+"-pending.json"),waiting/("f"*32+".json"),
                   outcome/("f"*32+"-launch.json"),outcome/"unknown-record"):
         C["fixture_note"](fault,b"{}");guarded(q,home,upgrade);fault.unlink()
@@ -152,6 +168,14 @@ def scenario(q,artifact,sha,revision):
        "token":"f"*32,"created":time.time(),"task_created_at":final_direct["created_at"]}
     C["fixture_note"](revoked,json.dumps(r).encode())
     idx["999"]=[r["token"],r["fingerprint"],None,None,r["created"]]
+    index.write_text(json.dumps(idx))
+    guarded(q,home,upgrade);revoked.unlink();index.write_bytes(original_index)
+    # Structurally valid revoked record claiming the direct native
+    # incarnation must not coexist with an exit under a different token.
+    revoked=state/"resource-parked"/(direct+".json")
+    r["id"]=direct;r["authorized"]=False
+    C["fixture_note"](revoked,json.dumps(r).encode())
+    idx=json.loads(original_index);idx[direct]=[r["token"],r["fingerprint"],None,None,r["created"]]
     index.write_text(json.dumps(idx))
     guarded(q,home,upgrade);revoked.unlink();index.write_bytes(original_index)
     lock=state/("resource-v2-"+direct_token+".lock")
@@ -265,8 +289,27 @@ assert Path(cryptography.__file__).resolve().is_relative_to(active/'deps')
     q.stop()
     # Compatible raw-only offline rollback is explicit, not a fallback.
     before=snapshot_state(home)
-    install.manage("rollback",home,legacy.name)
-    require((home/".local/bin").resolve()==legacy and snapshot_state(home)==before,"legacy rollback lost state")
+    # Inject final marker-removal fsync uncertainty after a successful
+    # link fsync; the exact owner marker must be restored, not rewritten
+    # over someone else's evidence.
+    fail_once=[True]
+    def final_sync(path):
+        if (fail_once[0] and path==local and (local/"bin").resolve()==legacy
+                and not os.path.lexists(local/".package-switch-pending")):
+            fail_once[0]=False
+            raise OSError("synthetic final marker removal sync loss")
+        return original_sync(path)
+    with patch.object(pkg,"sync_dir",final_sync):
+        stop_expected(lambda:install.manage("rollback",home,legacy.name))
+    pending=local/".package-switch-pending"
+    require(not fail_once[0] and (local/"bin").resolve()==legacy and pending.is_file()
+            and snapshot_state(home)==before,"final marker sync lost rollback evidence")
+    guarded(q,home,upgrade)
+    info=json.loads(pending.read_text())
+    require(info=={"schema":1,"from":str(new.relative_to(local)),"to":str(legacy.relative_to(local))}
+            and install.verify(legacy) is None,"final uncertainty marker identity mismatch")
+    # Explicit current-generation fixture inspection, not automatic retry.
+    pkg.sync_dir(local);pending.unlink();pkg.sync_dir(local)
     install.manage("rollback",home,new.name)
     require((home/".local/bin").resolve()==new and snapshot_state(home)==before,"artifact reactivation lost state")
     # Unknown/protected lineage is never handed to an older reader.

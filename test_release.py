@@ -124,6 +124,30 @@ class Release(unittest.TestCase):
                     park.read()
                 self.assertFalse(root.exists())
 
+    def test_package_schema_matches_stock_payload_identity(self):
+        import resource_package as package
+        import resource_waiting as stock
+        launch={"schema":1,"task":"1","created_at":"2026-12-25T01:00:00+00:00",
+                "token":"a"*32,"kind":"unit","generation":stock.GEN,
+                "owner_pid":123,"supervisor_birth":"fixture-birth","launch_id":"b"*32,
+                "native_enqueued_at":"2026-12-25T01:00:01+00:00","native_start":"2026-12-25T01:00:02+00:00"}
+        self.assertEqual(package.OUTCOME_GEN,stock.GEN)
+        self.assertTrue(package.valid_launch(launch) and stock._valid_identity(launch))
+        for field in launch:
+            missing={k:v for k,v in launch.items() if k!=field}
+            self.assertEqual(package.valid_launch(missing),stock._valid_identity(missing))
+            self.assertFalse(package.valid_launch(missing))
+        for field,v in (("schema",True),("owner_pid",1),("native_start","unknown"),("task","not-id")):
+            bad={**launch,field:v}
+            self.assertEqual(package.valid_launch(bad),stock._valid_identity(bad))
+            self.assertFalse(package.valid_launch(bad))
+        exit={**launch,"child_pid":456,"exit_code":0}
+        self.assertTrue(package.valid_exit(exit,launch) and stock._valid_exit(exit,launch))
+        for field,v in (("exit_code",0.0),("child_pid",True),("native_start","2026-12-25T01:00:03+00:00")):
+            bad={**exit,field:v}
+            self.assertEqual(package.valid_exit(bad,launch),stock._valid_exit(bad,launch))
+            self.assertFalse(package.valid_exit(bad,launch))
+
     def test_deploy_not_parkable(self):
         with self.assertRaises(rt.Deferred):
             park.register_locked("deploy", "deploy", 3072, 15, ["true"], Path("/work"), {}, {})
