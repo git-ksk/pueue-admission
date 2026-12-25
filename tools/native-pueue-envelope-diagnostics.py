@@ -128,10 +128,35 @@ def access(q,ident,case):
     refused(now=now)
 
 
-def child_ended(pid,birth):
+def valid_process_identity(pid,birth):
+    return type(pid) is int and pid>1 and type(birth) is str and bool(birth.strip())
+
+
+def process_sample():
     import resource_runtime as runtime
-    row=runtime.proc_table().get(pid)
-    return True if row is None or row[2]!=birth or row[3].startswith("Z") else None
+    try:
+        rows=runtime.proc_table()
+        return rows if isinstance(rows,dict) and os.getpid() in rows else None
+    except (runtime.Deferred,OSError,ValueError,subprocess.SubprocessError):
+        return None
+
+
+def process_matches(row,birth):
+    return (isinstance(row,(tuple,list)) and len(row)>3 and type(row[2]) is str
+            and bool(row[2].strip()) and type(row[3]) is str and bool(row[3].strip())
+            and row[2]==birth and not row[3].startswith("Z"))
+
+
+def child_ended(pid,birth):
+    require(valid_process_identity(pid,birth),"owned process identity unavailable")
+    rows=process_sample()
+    if rows is None:return None
+    row=rows.get(pid)
+    if row is None:return True
+    if (not isinstance(row,(tuple,list)) or len(row)<=3 or type(row[2]) is not str
+            or not row[2].strip() or type(row[3]) is not str or not row[3].strip()):
+        return None
+    return True if row[2]!=birth or row[3].startswith("Z") else None
 
 
 def scenario(q,case):
@@ -172,6 +197,11 @@ def scenario(q,case):
             value=json.loads(lease.read_text())
             return value if value.get("phase")=="running" else None
         owned=POC["wait_for"](running,"diagnostic child lease unavailable")
+        identities=((owned["pgid"],owned["leader_birth"]),(owned["supervisor"],owned["supervisor_birth"]))
+        rows=process_sample()
+        require(rows is not None and all(valid_process_identity(pid,birth)
+                and process_matches(rows.get(pid),birth) for pid,birth in identities),
+                "exact pre-cancel owned process identity unavailable")
         require(launch.is_file() and (q.root/"envelopes"/(token+".claimed")).exists(),
                 "launched task missing durable claim/launch")
         q.cli("kill",ident);q.status(ident,"Done")
