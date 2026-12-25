@@ -260,7 +260,7 @@ def detached_scenario(q, wrapper, *, same_group=False):
 def crash_after_reap(q,wrapper):
     token,task,original=register_managed(q,wrapper,0,pause_after_reap=True)
     q.cli("enqueue",task)
-    wait_for(lambda:(q.root/(token+"-reaped")).exists(),"durable reap rendezvous not reached")
+    wait_for(lambda: True if (q.root/(token+"-reaped")).exists() else None,"durable reap rendezvous not reached")
     observe_payload=runpy.run_path(str(HERE.parents[1]/"resource-status"))["payload_observation"]
     before=observe_payload(rt.state(),task)
     if before["payload_exit_code"]!=0 or before["cleanup_fence"]!="FENCE_OBSERVED":
