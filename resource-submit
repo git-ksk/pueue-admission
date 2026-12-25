@@ -257,7 +257,8 @@ def main():
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
                             def verify_payload_identity():
                                 current_id,current=ad.own(rt.state(),kind,token)
-                                if (current_id!=k or rt.identity(current)!=receipt['created_at']
+                                if (current_id!=k or type(current.get('id')) is not int or str(current['id'])!=k
+                                        or rt.identity(current)!=receipt['created_at']
                                         or waiting.native_attempt(current.get('status'))!=(receipt.get('native_enqueued_at'),receipt.get('native_start'))
                                         or ad.task_info(current)!=(kind,token,a.disk_mib,a.min_free_gib)
                                         or pathlib.Path(current['path']).resolve()!=pathlib.Path.cwd().resolve()

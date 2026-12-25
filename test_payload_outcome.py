@@ -231,7 +231,7 @@ class PayloadOutcome(unittest.TestCase):
         self.done(75)
         lease=json.loads(rt.lease_path(self.slot).read_text())
         self.assertEqual(lease["leader_birth"],"original")
-        self.assertEqual(lease["known"][str(child.pid)],"original")
+        self.assertEqual(lease["remaining"][str(child.pid)],"original")
         self.assertEqual(self.status()["payload_exit_code"],0)
         child.send_signal.assert_not_called()
 

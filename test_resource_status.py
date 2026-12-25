@@ -18,7 +18,7 @@ class RecoveryStatus(unittest.TestCase):
         self.queue = self.home / 'queue-fixture.json'
         self.root = Path(__file__).resolve().parent
 
-    def invoke(self, *, json_mode=True, queue={'tasks': {}}):
+    def invoke(self, *, json_mode=True, queue={'tasks': {}}, task=None):
         if queue is None:
             self.queue.unlink(missing_ok=True)
         else:
@@ -35,6 +35,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 str(self.root / 'resource-status')]
         if json_mode:
             argv.append('--json')
+        if task is not None:
+            argv.extend(['--task',str(task)])
         return subprocess.run(argv, cwd=self.root, env={**os.environ, 'HOME': str(self.home)},
                               capture_output=True, text=True, timeout=10)
 
@@ -53,6 +55,19 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         task = {'created_at': 'fixture-creation', 'command': shlex.join(args),
                 'group': 'unit', 'status': state, 'path': '/fixture-path-omitted'}
         return marker, {'tasks': {'88': task}}
+
+    def test_payload_query_preserves_active_jobs_and_explicit_unknown(self):
+        _,queue=self.native({'Done':{'result':'Success'}})
+        obs=self.invoke(queue=queue,task="88")
+        self.assertEqual(obs.returncode,0,obs.stderr)
+        data=json.loads(obs.stdout)
+        self.assertEqual(data["jobs"],[])
+        self.assertEqual(data["payload_observation"]["payload_state"],"UNKNOWN")
+        self.assertIsNone(data["payload_observation"]["payload_exit_code"])
+        self.assertNotIn("payload_observation",json.loads(self.invoke(queue=queue).stdout))
+        text=self.invoke(queue=queue,task="88",json_mode=False)
+        self.assertIn("Payload #88: UNKNOWN",text.stdout)
+        self.assertIn("not replay authority",text.stdout)
 
     def test_terminal_lease_is_visible_even_without_an_active_row(self):
         name, queue = self.native({'Done': {'result': 'Success'}})
