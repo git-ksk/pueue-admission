@@ -256,3 +256,146 @@ native acceptance and deletion/restore markers. This experiment now runs once
 per pull request head, rather than in both automatic push and PR workflows.
 If the disposable environment cannot execute the needed APIs, stop and retain
 HOLD; neither broad trust nor a plaintext fallback is authorized.
+
+## Login Keychain source integration and next maintenance gate
+
+The primary OSS route remains the standard user's existing **login** Keychain,
+not a new database, an Apple Developer account, an added search/default entry,
+or a broadly trusted interpreter. The separately built source command
+`resource-custody init` explicitly holds (75, no output), including arbitrary
+compile-time pins. It is not installed. The SDK source has the fixed
+two-item creation sequence: only an independently verified first-use,
+owner-authorized exclusive maintenance gate could supply the exact
+existing login reference and exact native-only access object. This gate
+currently cannot attest either. No real Keychain operation is reachable.
+
+The existing reader and explicit enrollment candidate share the service
+namespace and native CF dictionary construction. Query the exact single
+reference (not the default), the fixed owner/application/deployment generic
+password service, all matching attributes/references but no secret data.
+An add specifies `kSecUseKeychain`, a fixed identity/epochs account,
+`kSecAttrAccess`, and file-based/non-synchronizing flags; it has no default
+or search-list selection fallback, DPK access group, or generic reader.
+Both item records must be independently attested before data access.
+An unknown account, duplicate/partial records, wrong ACL, unknown target,
+locked state or unresolved lineage holds. The explicit init SDK candidate
+generates distinct random identity/HMAC and first AEAD material, checks
+the canonical record shapes and HMAC, and uses only `SecItemAdd` after
+a second namespace-empty check. It never overwrites an item or silently
+cleans up a partial insertion. Even the unreachable two-add success
+branch holds pending verified durable enrollment and a separately committed
+monotonic floor. The source does not implement rotation or retirement.
+The actual local database inode can legitimately change during Keychain
+operations: neither path nor pinned historic inode proves login identity
+or current item authority. Do not derive authority from a pathname.
+
+The isolated process harness introduces a real native binary receiving
+only the existing disposable MockCustody snapshot over a private socket;
+the frozen native parser and HMAC return scoped synthetic results to
+`KeychainCustody`. This provider is injected through the existing
+`ProtectedSourceTransport` only when the already verified owner-only
+synthetic root has the exact fixture marker and pinned fixture binary.
+The normal source/installed provider is unchanged. Real isolated Pueue
+direct and keyed/restart delivery, pre/post rotation generation reads,
+receipt identity and explicitly authorized bounded v5 export use the
+same existing production-shape lane. Actual payload exec checks its
+own open descriptors and must receive no custody socket. Synthetic
+seeding is not a real custody reader and does not establish a durable
+floor, live ACL, or per-request live custody refresh.
+
+A separate native fixed-launch test starts one build-time SHA-pinned
+Python launch executable, exact post-exec interpreter image (macOS
+framework launchers may differ), and one fixed SHA-pinned synthetic script under a
+closed argument schema, isolated Python flags and an empty child spawn
+environment (the two platform-created locale/text-encoding values confer no authority). A private post-exec socket connection provides the actual
+child kernel audit token, effective UID and expected PID/birth; dynamic
+code validation is checked against the interpreter's exact designated
+requirement, and file digest pins are rechecked. The process owns its
+child and socket lifetime. This is intentionally not a raw-key broker
+and sends only a fixture challenge. A socketpair inherited by a spawned
+child identifies the creator, not that post-exec child's identity; it
+must not be used as evidence of the child signature. The test-only
+broker authenticates the parent creator and never claims installed
+signing authority. The fixture launch and the native wire provider are
+two complementary checks, not proof of a combined real launcher.
+
+### Finite next gate (not authorized by these sources)
+
+1. Separately authorize a **single** harmless synthetic item in the
+   existing user login Keychain. No new database/lock/default/search-list
+   change. Explicitly choose and independently verify the owner-selected
+   existing login reference (user security context, current exact reference
+   and owner), then verify native-only signed executable identity and ACL
+   authority, exact dedicated synthetic service/account, non-synchronizing
+   file-based scope and absence of that synthetic item. Stop before mutation
+   on interaction, wrong/ambiguous reference, missing ACL proof or unsupported
+   OS behavior. With explicit approval only, add the synthetic item using
+   that reference and exact access object, prove noninteractive authorized
+   read and exact scoped deletion, and recheck original default/search
+   metadata. No existing item read or modification and no real key.
+2. Produce a distinct native launcher package generation, with released and
+   externally pinned artifact manifest covering exact host hash/DR,
+   interpreter, fixed entrypoint, import/dependency closure and immutable
+   owner-only installed generation. The native launcher must verify itself
+   and this manifest before spawning one fixed child. Authenticate the real
+   post-exec peer from audit token, PID birth/parent, UID, expected code
+   signature plus verified complete runtime/entrypoint; close all unrelated
+   FDs and never allow the payload to inherit the private custody channel.
+   Do not trust arbitrary Python, dynamic user scripts or caller-supplied
+   paths. Protected route arguments require a separate bounded authentic
+   operation channel (no arbitrary launch/getter RPC). In an ad-hoc OSS
+   installation a changed code hash/DR requires explicit reauthorization;
+   retain the old package/key and independent floor until verified.
+3. Require exact enrolled native-only ACL (including owner/other decrypt
+   subjects and authorization semantics), signed enrollment and independently
+   durable anti-rollback/first-use witness; verify real item read/rotation,
+   interruption and restart without losing old generations. A missing
+   witness or partially added item is not permission to regenerate. Only
+   after separate managed install/endpoint proof, rollback, existing queue/
+   history identity and harmless protected canary may an operator consider
+   activation. Default raw mode and historical state must remain unchanged.
+   No release, activation, signing/account registration or actual key use
+   is implied by this source test.
+
+Default regression and package contents remain unchanged. The standard CI
+regression job runs the additional source suite using the hash-pinned wheels
+and Pueue binaries. The earlier real disposable Keychain capability
+experiment is now a distinct opt-in workflow-dispatch job, not rerun on each
+source-only PR update. The same-UID/root/process-memory threat limit remains;
+the scope is at-rest/argv/log protection and fail-closed known authority.
+See [TN3137](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains),
+[SecItemAdd](https://developer.apple.com/documentation/security/secitemadd(_:_:)),
+[kSecAttrAccess](https://developer.apple.com/documentation/security/ksecattraccess),
+and [TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+
+
+### Separate proof ref for official signed CPython
+
+The previous managed source-only peer trial held at the static signature
+of the actual Homebrew interpreter image (not the outer launch executable).
+Native synthetic protected-route direct and keyed/restart/rotation and explicit
+output checks independently passed. A read-only official CPython 3.14.11
+package inspection verified its published SHA-256, PSF installer signer and
+strict signatures of the standard GIL Python app, exact inner executable,
+outer launcher and linked library. However the packaged Mach-O files use the
+absolute framework path under `/Library/Frameworks`; an isolated extraction
+on a user's Mac is not a relocatable interpreter.
+
+The new **separate proof branch** can therefore request one explicitly
+authorized `workflow_dispatch` using a standard disposable GitHub-hosted
+macOS runner. This is not enabled by a push or PR and it cannot start the
+separate real-Keychain capability experiment on the proof ref. The proof
+uses only the official 3.14.11 installer, pinned digest and PSF installer
+signer, with no existing canonical 3.14 framework permitted in that guest.
+After canonical installation it revalidates the exact outer/inner/framework
+hashes, strict code signatures and PSF Developer ID requirements, enclosing
+app resources, actual process image, CPython version, arm64 and GIL.
+It runs only the fixed native launch fixture with the independently pinned
+script and **synthetic challenge**, kernel audit token, child PID/birth,
+dynamic code validity and bounded cleanup. No real Keychain query, item,
+database, ACL, credentials, operational keys, installation on a user's Mac,
+resource service, or live queue is involved. No cache or artifact upload.
+Failure or unavailable runner is HOLD; do not automatically retry.
+A successful proof is evidence of the tested official interpreter and
+synthetic peer only; it does not authorize the real login item, production
+launcher/import closure, installation or release.

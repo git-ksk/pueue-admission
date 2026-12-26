@@ -1384,6 +1384,9 @@ class ProtectedSourceTransport(NativeDelivery):
         endpoint=ProtectedFixtureEndpoint(rt,ad)
         scope=CustodyScope(os.geteuid(),"pueue-admission",endpoint.queue)
         provider=MockCustody(endpoint.root/"vault",scope,endpoint.private)
+        if os.path.lexists(endpoint.root/"fixture-custody-native-wire"):
+            from resource_custody_process_fixture import fixture_provider
+            provider=fixture_provider(endpoint,scope,provider)
         super().__init__(rt,ad,endpoint,provider,scope,endpoint.root/"envelopes",endpoint.root/"diagnostics",
                          worker_spec=worker_spec)
         import resource_park

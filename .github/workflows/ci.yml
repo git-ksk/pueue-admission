@@ -3,6 +3,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      hosted_keychain_acl:
+        description: 'Explicitly run the disposable real-Keychain capability experiment'
+        type: boolean
+        default: false
+      official_python_custody:
+        description: 'Explicitly run the one-shot official Python synthetic peer proof'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -51,6 +60,23 @@ jobs:
               assert importlib.metadata.version(wheel["name"]) == wheel["version"]
           PYTHON
           PATH="$lab/venv/bin:$PATH" ./run-custody-tests.sh
+          # Source-only login custody tests, including real isolated Pueue
+          # delivery with the synthetic native broker. Never access Keychain.
+          mkdir "$lab/native"
+          base=https://github.com/Nukesor/pueue/releases/download/v4.0.5
+          for binary in pueue pueued; do
+            curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
+              "$base/$binary-aarch64-apple-darwin" --output "$lab/native/$binary"
+          done
+          (
+            cd "$lab/native"
+            printf '%s\n' \
+              '7b3bedb2ea9903250a741eb41fba29c6e5a066b34ae34d43eefaeb9713585c45  pueue' \
+              '18c377cdccb7714c5545d90cf18fcc592b17ae15d5900fe8dab2f8ca9288d6f1  pueued' |
+              shasum -a 256 --check -
+          )
+          chmod 700 "$lab/native/pueue" "$lab/native/pueued"
+          PATH="$lab/venv/bin:$PATH" ./run-login-custody-tests.sh "$lab/native/pueue" "$lab/native/pueued"
   native-pueue:
     runs-on: macos-15
     timeout-minutes: 5
@@ -93,8 +119,9 @@ jobs:
           python3 -B tools/native-pueue-custody-contract.py --pueue "$bin_dir/pueue" \
             --pueued "$bin_dir/pueued" --birth-probe "$bin_dir/custody-fixture-birth"
   hosted-keychain-acl:
-    # One disposable experiment per reviewed PR head, not an additional push run.
-    if: github.event_name == 'pull_request'
+    # Real disposable Keychain creation is a separate explicitly requested
+    # experiment, never repeated automatically by source-only changes.
+    if: github.event_name == 'workflow_dispatch' && inputs.hosted_keychain_acl == true && github.ref != 'refs/heads/spike/official-python-custody-proof'
     # New disposable GitHub-hosted guest only; never a self-hosted/user Mac.
     runs-on: macos-15
     timeout-minutes: 5
@@ -107,3 +134,24 @@ jobs:
         run: |
           python3 -B -m unittest tools.test_hosted_keychain_fixture_gate tools.test_hosted_acl_monitor -v
           ./tools/hosted-keychain-acl-fixture.sh
+
+  official-python-custody:
+    # No automatic push/PR execution; never run the real-Keychain
+    # capability experiment on this proof ref. Only this public repository,
+    # standard disposable GitHub-hosted macos-15, and original run attempt.
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'git-ksk/pueue-admission' && github.ref == 'refs/heads/spike/official-python-custody-proof' && github.run_attempt == 1 && inputs.official_python_custody == true && inputs.hosted_keychain_acl == false
+    runs-on: macos-15
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    concurrency:
+      group: official-python-custody-proof
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Official signed CPython and fixed native synthetic peer
+        shell: bash
+        run: ./tools/official-python-custody-proof.sh

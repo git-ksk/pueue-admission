@@ -354,6 +354,15 @@ def generic_payload(args,diagnostics=False):
     require(hashlib.sha256(raw).hexdigest().encode()==reference and sys.stdin.read(1)==""
             and "FIXTURE_UNSET_CANARY" not in os.environ,
             "generic fixture exact input mismatch")
+    if (root/"fixture-custody-native-wire").exists():
+        import stat
+        # Inspect only this payload's own descriptors. A lease FD is expected;
+        # the broker stream must not survive exec into the payload.
+        for name in os.listdir("/dev/fd"):
+            if not name.isdecimal():continue
+            try:st=os.fstat(int(name))
+            except OSError:continue
+            require(not stat.S_ISSOCK(st.st_mode),"custody socket inherited by payload")
     with (root/"executions.txt").open("ab") as count:
         count.write(b"executed\n")
     if diagnostics:

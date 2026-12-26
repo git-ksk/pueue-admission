@@ -7,7 +7,7 @@ int main(void) { return 75; }
 #else
 #define _DARWIN_C_SOURCE
 #include PUEUE_CUSTODY_ACTIVATION_HEADER
-#include "keychain-custody-wire.h"
+#include "login-keychain-contract.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <Security/Security.h>
@@ -37,7 +37,6 @@ enum { CHANNEL=3 };
 static const uint8_t deployment[16]=PUEUE_CUSTODY_DEPLOYMENT;
 static const uint8_t domain[]="pueue-admission/keychain-epochs/v1";
 static const char chain_path[]=PUEUE_CUSTODY_KEYCHAIN_PATH;
-static const char service_prefix[]="pueue-admission.custody-v1";
 
 static void wipe(void *ptr,size_t n) {
     volatile uint8_t *p=ptr;
@@ -120,25 +119,9 @@ static bool item_access(SecKeychainItemRef item) {
     return false;
 }
 static bool items(SecKeychainRef chain,CFTypeRef *result,SecKeychainItemRef *identity,SecKeychainItemRef *epochs) {
-    char service[96];
-    int count=snprintf(service,sizeof(service),"%s.%u.",service_prefix,(unsigned)geteuid());
-    if(count<0 || (size_t)count+2*sizeof(deployment)>=sizeof(service)) return false;
-    static const char hex[]="0123456789abcdef";
-    size_t pos=(size_t)count;
-    for(size_t i=0;i<sizeof(deployment);i++) {
-        service[pos++]=hex[deployment[i]>>4];service[pos++]=hex[deployment[i]&15];
-    }
-    service[pos]=0;
-    CFStringRef service_id=CFStringCreateWithCString(NULL,service,kCFStringEncodingASCII);
-    const void *keychains[]={chain};
-    CFArrayRef search=CFArrayCreate(NULL,keychains,1,&kCFTypeArrayCallBacks);
-    const void *ks[]={kSecClass,kSecAttrService,kSecMatchSearchList,kSecMatchLimit,
-        kSecReturnAttributes,kSecReturnRef,kSecUseDataProtectionKeychain,kSecAttrSynchronizable};
-    const void *vs[]={kSecClassGenericPassword,service_id,search,kSecMatchLimitAll,
-        kCFBooleanTrue,kCFBooleanTrue,kCFBooleanFalse,kCFBooleanFalse};
-    CFDictionaryRef filter=NULL;
-    if(service_id && search) filter=CFDictionaryCreate(NULL,ks,vs,8,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
-    bool ok=filter && SecItemCopyMatching(filter,result)==errSecSuccess && *result
+    CFStringRef service_id=login_service((uint32_t)geteuid(),deployment);
+    CFDictionaryRef filter=login_query(chain,(uint32_t)geteuid(),deployment);
+    bool ok=service_id && filter && SecItemCopyMatching(filter,result)==errSecSuccess && *result
         && CFGetTypeID(*result)==CFArrayGetTypeID() && CFArrayGetCount(*result)==2;
     if(ok) for(CFIndex i=0;i<2;i++) {
         CFTypeRef row=CFArrayGetValueAtIndex(*result,i);
@@ -152,7 +135,6 @@ static bool items(SecKeychainRef chain,CFTypeRef *result,SecKeychainItemRef *ide
         else {ok=false;break;}
     }
     if(filter) CFRelease(filter);
-    if(search) CFRelease(search);
     if(service_id) CFRelease(service_id);
     return ok && *identity && *epochs;
 }
