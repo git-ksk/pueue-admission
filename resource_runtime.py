@@ -28,12 +28,41 @@ GROUPS=('heavy','default','opportunistic')
 class Deferred(Exception):pass
 class LockBusy(Deferred):pass
 
-# Explicitly activated only by the verified source-only delivery fixture.
+# Explicit activation: source fixture or owner-selected installed endpoint.
 SOURCE_DELIVERY=None
 def activate_source_delivery(delivery):
     global SOURCE_DELIVERY
     if INSTALLED or SOURCE_DELIVERY is not None:raise Deferred('source delivery unavailable')
     SOURCE_DELIVERY=delivery
+
+def activate_installed_delivery(delivery):
+    global SOURCE_DELIVERY
+    if not INSTALLED or SOURCE_DELIVERY is not None:raise Deferred('protected delivery unavailable')
+    from resource_protected import InstalledTransport
+    if type(delivery) is not InstalledTransport:raise Deferred('protected delivery unavailable')
+    SOURCE_DELIVERY=delivery
+
+def installed_protection_selected():
+    # No crypto import just to check marker/residue; legacy read-only
+    # observation remains available on installations without protected state.
+    if not INSTALLED:return False
+    try:
+        if any(os.path.lexists(S/name) for name in ("resource-protected-delivery-v1.json","resource-protected-v1")):
+            return True
+        if not os.path.lexists(S):return False
+        fd=os.open(S,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            st=os.fstat(fd)
+            if st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700:raise Deferred('protected observation unavailable')
+            return any(n.startswith(("resource-payload","resource-envelope","resource-diagnostics")) for n in os.listdir(fd))
+        finally:os.close(fd)
+    except OSError:raise Deferred('protected observation unavailable') from None
+
+def source_legacy_available():
+    # Old raw source API remains test/compatibility-only in isolated HOME.
+    # A source checkout in the real owner's HOME is not a raw live endpoint.
+    import pwd
+    return not INSTALLED and H.resolve()!=pathlib.Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
 
 def protected_fixture_needs_observer():
     if INSTALLED:return False
@@ -78,7 +107,16 @@ def protected_fixture_needs_observer():
     return False
 
 def activate_protected_fixture_observer():
-    if INSTALLED or SOURCE_DELIVERY is not None:return
+    if SOURCE_DELIVERY is not None:return
+    if INSTALLED:
+        if installed_protection_selected():
+            try:
+                import resource_admission as ad
+                from resource_protected import activate
+                activate(sys.modules[__name__],ad)
+            except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,ImportError):
+                raise Deferred('protected observation unavailable') from None
+        return
     if protected_fixture_needs_observer():
         try:
             import resource_admission as ad
@@ -124,7 +162,7 @@ def state(*,env=None,timeout=10):
         try:return SOURCE_DELIVERY.snapshot()
         except (RuntimeError,OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
             raise Deferred('protected queue observation unavailable') from None
-    if protected_fixture_needs_observer():
+    if installed_protection_selected() or protected_fixture_needs_observer():
         raise Deferred('private protected observer activation required')
     result=json.loads(subprocess.check_output([P,'status','-j'],env=env,text=True,timeout=timeout))
     if not isinstance(result,dict) or not isinstance(result.get('tasks'),dict):

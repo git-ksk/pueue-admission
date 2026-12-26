@@ -367,7 +367,6 @@ class NativeDelivery:
     def reference_digest(self,payload):
         import resource_cloud_run as cloud_run
         cmd=list(map(os.fsdecode,payload.argv))
-        if any(cloud_run.CREDENTIAL.search(x) for x in cmd):raise reject()
         filename=cloud_run.check_command(cmd)
         digest,_=cloud_run.read_bindings(filename,Path(os.fsdecode(payload.cwd)))
         return digest
@@ -663,7 +662,7 @@ class NativeDelivery:
         route=("parallel" if kind=="parallel" else "park" if request_id is not None
                else "readonly" if review_profile else "cloud-run" if cloud_refs else "deploy" if kind=="deploy" else "direct")
         if request_id is not None and (kind not in self.ad.DURABLE or review_profile or cloud_refs
-                 or not _REQUEST.fullmatch(request_id) or re.search(r"(?i)^(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|ASIA)",request_id)):
+                 or not _REQUEST.fullmatch(request_id)):
             raise reject()
         payload=Payload(tuple(map(os.fsencode,cmd)),os.fsencode(cwd),env,os.fsencode(label),parallel_options)
         token=self.new_token()

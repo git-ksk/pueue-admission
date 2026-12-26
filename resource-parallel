@@ -48,7 +48,8 @@ def admission(a, cwd):
 def main(_opaque=None):
     if rt.SOURCE_DELIVERY is None:
         try:
-            if rt.protected_fixture_needs_observer():return rt.refuse('private protected observer activation required')
+            if rt.INSTALLED:rt.activate_protected_fixture_observer()
+            if rt.SOURCE_DELIVERY is None and (rt.installed_protection_selected() or rt.protected_fixture_needs_observer()):return rt.refuse('private protected observer activation required')
         except rt.Deferred as e:return rt.refuse(e)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--token"); p.add_argument("--config-digest",help=argparse.SUPPRESS); p.add_argument("--created-at"); p.add_argument("--alongside", required=True, help="exact currently running heavy task ID reviewed for compatibility")
@@ -77,6 +78,7 @@ def main(_opaque=None):
             with rt.Gate() as gate:
                 rt.check_lease('extra')
                 s=rt.state(); k,t=rt.own(s,'opportunistic',a.token)
+                if t.get('_protected_delivery') and _opaque is None:return rt.refuse('protected worker activation required')
                 if rt.config_digest() is not None and rt.words(t)[1:]!=sys.argv[1:]:
                     return rt.refuse('configured worker argv mismatch')
                 rt.primary(s,a.alongside,a.created_at,cwd)

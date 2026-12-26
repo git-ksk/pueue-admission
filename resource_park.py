@@ -43,6 +43,7 @@ def read():
    raise rt.Deferred('registration history changed; reconcile offline')
  return records
 def register(kind,label,disk,floor,cmd):
+ if not rt.source_legacy_available():raise rt.Deferred('protected submission with request-id required')
  if kind not in ('review','unit'):raise ValueError('unsupported parked job')
  disk=ad.DEFAULT_DISK[kind] if disk is None else disk
  if floor is None:floor=10 if rt.CONFIG.is_default else max(10,ad.DEFAULT_FLOOR[kind])
@@ -90,6 +91,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; reconcile before retry')
  transport=rt.SOURCE_DELIVERY
  protected=transport is not None and hasattr(transport,'preflight_token') and getattr(transport,'ctx',None) is not None
+ if rt.INSTALLED and not protected:raise rt.Deferred('protected submission required')
  token=transport.new_token() if protected else uuid.uuid4().hex
  if protected:transport.preflight_token(token)
  elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
@@ -149,7 +151,9 @@ def request_hash(kind,label,disk,floor,cmd,cwd):
  return hashlib.sha256(json.dumps([kind,label,int(disk),float(floor),list(cmd),str(cwd)],separators=(',',':')).encode()).hexdigest()
 
 def request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records):
- if not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',request_id) or re.search(r'(?i)^(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|ASIA)',request_id):raise ValueError('invalid request id')
+ if not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',request_id):raise ValueError('invalid request id')
+ # Only the legacy raw source compatibility path has this historical filter.
+ if rt.SOURCE_DELIVERY is None and not rt.INSTALLED and re.search(r'(?i)^(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|ASIA)',request_id):raise ValueError('invalid request id')
  matches=[(i,rec) for i,rec in records.items() if rec.get('request_id')==request_id]
  if not matches:return None
  if len(matches)!=1:raise rt.Deferred('ambiguous request id; reconcile')
@@ -295,7 +299,11 @@ def pending(s):return bool(pending_groups(s))
 def main():
  rt.activate_protected_fixture_observer()
  import argparse
- ap=argparse.ArgumentParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
+ class FixedParser(argparse.ArgumentParser):
+  def error(self,message):
+   if rt.INSTALLED:raise rt.Deferred('invalid protected arguments')
+   return super().error(message)
+ ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
  if a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))
  elif a.action=='tick':print('dispatch',tick())
  elif a.action=='service-tick':

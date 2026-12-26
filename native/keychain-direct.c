@@ -27,6 +27,7 @@ enum { CREATE=4, ROTATE=5, ID_SIZE=1+MATERIAL,
 static const uint8_t deployment[16]=PUEUE_DIRECT_DEPLOYMENT;
 static const char chain_path[]=PUEUE_DIRECT_KEYCHAIN_PATH;
 static const char lock_path[]=PUEUE_DIRECT_LOCK_PATH;
+static const char enrollment[]="PUEUE-ADMISSION-ENROLL-V1";
 static const uint8_t domain[]="pueue-admission/keychain-epochs/v1";
 
 static void wipe(void *buf,size_t n) {
@@ -97,11 +98,34 @@ static OSStatus find_item(SecKeychainRef chain,const char *service,SecKeychainIt
             || CFGetTypeID(CFArrayGetValueAtIndex(result,0))!=SecKeychainItemGetTypeID())rc=errSecParam;
         else *item=(SecKeychainItemRef)CFRetain(CFArrayGetValueAtIndex(result,0));
     }
+    if(rc==errSecSuccess) {
+        SecKeychainRef actual=NULL;char path[PATH_MAX]={0};UInt32 len=sizeof(path);
+        if(SecKeychainItemCopyKeychain(*item,&actual)!=errSecSuccess || !actual
+            || SecKeychainGetPath(actual,&len,path)!=errSecSuccess || len>=sizeof(path)
+            || strcmp(path,chain_path))rc=errSecParam;
+        if(actual)CFRelease(actual);
+    }
     if(result)CFRelease(result);
     if(query)CFRelease(query);
     if(search)CFRelease(search);
     if(id)CFRelease(id);
     return rc;
+}
+/* A legitimate Keychain database write may replace its file. Mutation
+ * acknowledgement requires the exact new bytes from the same explicit
+ * dedicated path and item, not the old database inode. */
+static bool verify_new_blob(const char *service,const uint8_t *blob,size_t size) {
+    struct stat initial;
+    SecKeychainRef chain=NULL;
+    SecKeychainItemRef item=NULL;
+    void *raw=NULL;UInt32 n=0;
+    bool ok=chain_open(&chain,&initial) && find_item(chain,service,&item)==errSecSuccess && item
+        && SecKeychainItemCopyAttributesAndData(item,NULL,NULL,NULL,&n,&raw)==errSecSuccess
+        && raw && n==size && equal(raw,blob,size) && chain_current(chain,&initial);
+    if(raw) {wipe(raw,n);SecKeychainItemFreeAttributesAndData(NULL,raw);}
+    if(item)CFRelease(item);
+    if(chain)CFRelease(chain);
+    return ok;
 }
 static void epoch_tag(const uint8_t *req,const uint8_t *blob,size_t size,uint8_t tag[32]) {
     CCHmacContext mac;
@@ -120,7 +144,11 @@ static bool fresh(uint8_t *material) {
  * operations the validation/response request is CURRENT, not a new protocol. */
 static bool valid_request(const uint8_t *req,uint8_t normalized[REQUEST]) {
     memcpy(normalized,req,REQUEST);
-    if(req[5]==CREATE || req[5]==ROTATE)normalized[5]=CURRENT;
+    if(req[5]==ROTATE) {
+        normalized[5]=DECRYPT;
+        if(!custody_request(normalized,REQUEST,PUEUE_DIRECT_OWNER_UID,deployment))return false;
+        normalized[5]=CURRENT;memset(normalized+28,0,20);
+    } else if(req[5]==CREATE)normalized[5]=CURRENT;
     return custody_request(normalized,REQUEST,PUEUE_DIRECT_OWNER_UID,deployment);
 }
 static bool operate(const uint8_t *req,const uint8_t *normalized,uint8_t *response) {
@@ -139,16 +167,18 @@ static bool operate(const uint8_t *req,const uint8_t *normalized,uint8_t *respon
        !chain_open(&chain,&file) || !service_name(service,sizeof(service)))goto done;
     OSStatus found=find_item(chain,service,&item);
     if(req[5]==CREATE) {
-        if(found!=errSecItemNotFound)goto done;
+        // Owner must enroll the exact non-secret placeholder manually.
+        // Never add a Keychain item: default-chain fallback is forbidden.
+        if(found!=errSecSuccess || !item ||
+            SecKeychainItemCopyAttributesAndData(item,NULL,NULL,NULL,&raw_size,&raw)!=errSecSuccess
+            || !raw || raw_size!=sizeof(enrollment)-1 || !equal(raw,enrollment,raw_size))goto done;
         blob[0]=1;blob[ID_SIZE]=1;count=1;
         if(!fresh(blob+1) || !fresh(blob+ID_SIZE+5))goto done;
         store32(blob+ID_SIZE+1,count);size=ID_SIZE+5+count*MATERIAL+32;
         epoch_tag(normalized,blob,size,tag);memcpy(blob+size-32,tag,32);
         if(!custody_select(normalized,REQUEST,PUEUE_DIRECT_OWNER_UID,deployment,blob,ID_SIZE,
              blob+ID_SIZE,size-ID_SIZE,1,tag,response,RESPONSE) || !chain_current(chain,&file))goto done;
-        const char account[]="material-v1";
-        if(SecKeychainAddGenericPassword(chain,(UInt32)strlen(service),service,
-             (UInt32)strlen(account),account,(UInt32)size,blob,NULL)!=errSecSuccess)goto done;
+        if(SecKeychainItemModifyAttributesAndData(item,NULL,(UInt32)size,blob)!=errSecSuccess)goto done;
     } else {
         if(found!=errSecSuccess || !item ||
             SecKeychainItemCopyAttributesAndData(item,NULL,NULL,NULL,&raw_size,&raw)!=errSecSuccess
@@ -159,7 +189,11 @@ static bool operate(const uint8_t *req,const uint8_t *normalized,uint8_t *respon
         if(!custody_select(normalized,REQUEST,PUEUE_DIRECT_OWNER_UID,deployment,blob,ID_SIZE,
              blob+ID_SIZE,size-ID_SIZE,1,tag,response,RESPONSE))goto done;
         if(req[5]==ROTATE) {
-            if(count>=EPOCH_LIMIT || !fresh(blob+size-32))goto done;
+            /* CAS under the exclusive owner lock. No same-reference
+             * duplicate rotation even after lost acknowledgement. */
+            if(count>=EPOCH_LIMIT || load32(req+44)!=count
+                || !equal(req+28,blob+ID_SIZE+5+(count-1)*MATERIAL,16)
+                || !fresh(blob+size-32))goto done;
             count++;store32(blob+ID_SIZE+1,count);size+=MATERIAL;
             epoch_tag(normalized,blob,size,tag);memcpy(blob+size-32,tag,32);
             if(!custody_select(normalized,REQUEST,PUEUE_DIRECT_OWNER_UID,deployment,blob,ID_SIZE,
@@ -167,7 +201,8 @@ static bool operate(const uint8_t *req,const uint8_t *normalized,uint8_t *respon
             if(SecKeychainItemModifyAttributesAndData(item,NULL,(UInt32)size,blob)!=errSecSuccess)goto done;
         }
     }
-    ok=chain_current(chain,&file);
+    ok=(req[5]==CREATE||req[5]==ROTATE)
+        ? verify_new_blob(service,blob,size):chain_current(chain,&file);
 done:
     if(raw) {
         wipe(raw,raw_size);

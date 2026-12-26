@@ -1,0 +1,99 @@
+# Direct file-based Keychain candidate (#41, source-only)
+
+This is a candidate for the existing Python managed-delivery lane, not an
+installed or accepted Keychain integration. The earlier hosted socket/ACL
+experiments remain separate. No new cryptographic algorithm, native queue
+manager, automatic setup, migration, or real Keychain access is implied.
+The local owner and Python worker can see the chosen keys/payload in process
+memory. This design prevents plaintext persistence by the manager through
+the existing opaque delivery, not inspection of a running process by its
+owner, child-controlled output/files, or full rollback by that same owner.
+
+## Owner-prepared endpoint (separate operational approval)
+
+- Exact configured private queue authority: the existing ConfiguredEndpoint
+  contract (queue.yml, worker-authority.json, explicit client, owner-only
+  directories, socket/PID and config identity); no ambient/default queue.
+- Fixed private root under the selected state directory:
+  resource-protected-v1, with the pre-created envelopes, diagnostics and
+  custody subdirectories (0700). It is not created or repaired by the reader.
+  Its custody directory contains the fixed executable keychain-direct, the
+  dedicated queue.keychain-db, and an owner-only operations.lock.
+- The explicit owner activation file resource-protected-delivery-v1.json
+  is mode 0600 with exactly schema=1, deployment (32 lower-case hex),
+  manager_config (current validated config digest), queue_config
+  (ConfiguredEndpoint's exact queue YAML SHA256), and helper_sha256 (the
+  exact signed executable digest). It contains no key material.
+  Missing/invalid activation or surviving protected state without the
+  marker is HOLD. Revocation means removing/disablement of the owner's
+  activation authority while preserving protected state; no automatic raw
+  fallback, state deletion, queue reset or implicit key recreation.
+- A later owner-prepared build supplies PUEUE_DIRECT_CUSTODY_HEADER with
+  the fixed UID, 16 deployment bytes, exact dedicated Keychain and lock
+  file paths. No developer membership is assumed; the exact locally signed
+  binary (e.g. stable local/ad-hoc identity, subject to actual ACL acceptance)
+  is pinned by digest, signature verification, owner file/mode and identity
+  before private execution. Source without the pins is inert. The native
+  helper takes no item/path argv and uses only the explicitly selected
+  file-based Keychain, no interactive UI or default search list.
+- Initial enrollment is a **separate manual owner operation**: prepare a
+  dedicated Keychain, exact generic password item service
+  pueue-admission.direct-v1.<UID>.<deployment>, account material-v1,
+  non-secret placeholder PUEUE-ADMISSION-ENROLL-V1. Do not alter any login
+  Keychain, existing item ACL or search list. The helper never creates an
+  item (file-based create APIs may fall back to another Keychain); explicit
+  maintenance initialization replaces only that exact existing placeholder
+  after verifying its owning chain and empty protected manager/history/
+  diagnostics. The default runtime provider has maintenance disabled.
+  An authorized maintenance invocation must also hold the manager gate and
+  exclude new submissions during the empty-history check/initialization.
+- Rotation is a separate owner decision, with the exact previously read
+  KeyRef supplied as CAS. Under the helper's exclusive fixed lock it
+  appends a fresh generation only if the current ref matches. Historic
+  key bytes remain available for existing envelopes; no automatic
+  retirement. Both initialization and rotation acknowledge only a fresh
+  exact reread from the same explicit Keychain path and item. Legitimate
+  database atomic replacement is allowed only on this mutation readback;
+  normal reads keep inode/owner/mode continuity. An uncertain response is
+  HOLD: inspect read-only identity/current ref and reconcile; do not
+  repeat any mutation automatically. Same old rotation ref cannot advance
+  twice. Reapproval after signature/ACL/lock/revocation requires the
+  owner to verify the exact existing item, helper, namespace and continuity
+  before authorizing the fixed helper again; no wildcard ACL grant or
+  automatic Keychain unlock, password entry, ACL rewrite, or delete.
+  Actual onboarding, reconciliation tooling and macOS ACL acceptance are
+  **not** yet verified and are a separate release gate.
+
+## Submission and observation contracts
+
+Installed new resource-submit operations, including durable keyed, direct,
+readonly, deploy/reference and parallel, select the verified protected
+transport or return a fixed HOLD before native add. The existing
+environment allowlist and default HOME/PATH are preserved byte-for-byte,
+as are final authorization, config, route, queue, reservation, gate,
+admission and lease checks. The existing typed Cloud Run reference option
+contract still applies; arbitrary unsupported flags do not become valid
+because payloads are encrypted. A valid payload is not rejected just
+because a secret-like string occurs in label, command, allowlisted
+environment, reason or a syntactically valid request ID. Native delivery
+uses the fixed label/worker/opaque token, neutral cwd/env, keyed aliases,
+authenticated metadata, encrypted payload and bounded encrypted diagnostics.
+There is no plaintext fallback on missing key, lock or ambiguous item.
+Raw manual park submission in an installed environment is HOLD; use
+resource-submit with the existing stable request-id contract. Previously
+registered legacy raw work may drain only through its existing exact
+worker/registry checks; it is not re-encrypted or silently re-registered.
+The historical isolated source fixtures retain their raw compatibility
+constraints for regression testing; they are not installed activation.
+
+## Verification boundary
+
+Current candidate: synthetic mocked provider and private-pipe tests, source
+entry parser/transport routing, existing envelope lineage and negative
+tests, compile-only native source checks. No actual dedicated Keychain
+was accessed or modified. A signed helper in an isolated disposable
+Keychain, real noninteractive read/lock/reapprove/rotate/old-key access,
+actual endpoint and Pueue execution, installed lifecycle, final full
+regression, independent review and release/package approval remain
+separate acceptance gates. No change to production install, daemon or
+queue is performed by these tests.

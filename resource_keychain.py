@@ -262,14 +262,15 @@ class DirectKeychainCustody:
         if os.getpid()!=self._pid or type(scope) is not CustodyScope or scope!=self._scope:
             raise reject()
         scope.record()
-        if op==_DECRYPT:
+        if op in (_DECRYPT,_DIRECT_ROTATE):
+            if op==_DIRECT_ROTATE and not self._maintenance:raise reject()
             if type(ref) is not KeyRef:raise reject()
             ref.record()
             ident=bytes.fromhex(ref.key_id)
             if ident==_ZERO_ID or ref.version>_EPOCH_LIMIT:raise reject()
             version=ref.version
-        elif op in (_IDENTITY,_CURRENT,_DIRECT_CREATE,_DIRECT_ROTATE) and ref is None:
-            if op in (_DIRECT_CREATE,_DIRECT_ROTATE) and not self._maintenance:raise reject()
+        elif op in (_IDENTITY,_CURRENT,_DIRECT_CREATE) and ref is None:
+            if op==_DIRECT_CREATE and not self._maintenance:raise reject()
             ident,version=_ZERO_ID,0
         else:raise reject()
         nonce=os.urandom(16)
@@ -285,7 +286,8 @@ class DirectKeychainCustody:
                         or not hmac.compare_digest(echo,nonce) or key_id==_ZERO_ID
                         or key==_ZERO_KEY or not 1<=generation<=_EPOCH_LIMIT
                         or op in (_IDENTITY,_DIRECT_CREATE) and generation!=1
-                        or op==_DECRYPT and (generation!=version or not hmac.compare_digest(key_id,ident))):
+                        or op==_DECRYPT and (generation!=version or not hmac.compare_digest(key_id,ident))
+                        or op==_DIRECT_ROTATE and (generation!=version+1 or hmac.compare_digest(key_id,ident))):
                     raise reject()
                 return KeyMaterial(key_id.hex(),generation,key)
             except (OSError,RuntimeError,TypeError,ValueError,struct.error):
@@ -295,16 +297,28 @@ class DirectKeychainCustody:
     def current_encrypt_key(self,scope):return self._read(scope,_CURRENT)
     def decrypt_key(self,scope,ref):return self._read(scope,_DECRYPT,ref).key
 
-    def create(self,scope):
-        # Explicit create only; a pre-existing item is a HOLD.
+    def create(self,scope,*,history=None,diagnostics=None,manager=None):
+        # No automatic creation. Explicit owner provisioning must establish
+        # empty protected history and no surviving manager proof before
+        # asking the helper to replace the exact enrolled placeholder.
+        from pathlib import Path
+        from resource_payload import PrivateRecords
+        if not self._maintenance or any(p is None for p in (history,diagnostics,manager)):
+            raise reject()
+        for root in (history,diagnostics):
+            with PrivateRecords(Path(root))._directory() as fd:
+                if os.listdir(fd):raise reject()
+        with PrivateRecords(Path(manager))._directory() as fd:
+            if any(n.startswith(("resource-payload","resource-envelope","resource-diagnostics"))
+                   for n in os.listdir(fd)):raise reject()
         self._read(scope,_DIRECT_CREATE)
 
-    def rotate(self,scope):
-        if not self._maintenance:raise reject()
-        before=self.current_encrypt_key(scope)
-        result=self._read(scope,_DIRECT_ROTATE)
-        if result.version!=before.version+1 or result.key_id==before.key_id or hmac.compare_digest(result.key,before.key):
-            raise reject()
+    def rotate(self,scope,*,expected=None):
+        # Require the caller's explicit previously observed generation.
+        # An uncertain response is reconciled by read-only inspection;
+        # retrying the same old reference can never advance twice.
+        if not self._maintenance or type(expected) is not KeyRef:raise reject()
+        result=self._read(scope,_DIRECT_ROTATE,expected)
         return KeyRef(result.key_id,result.version)
 
     def retire(self,scope,ref):

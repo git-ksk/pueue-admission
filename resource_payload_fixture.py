@@ -942,8 +942,8 @@ class SourceFixture:
         expected_root=self.rt.S/"resource-cloud-run-refs"
         if cloud_run.ROOT!=expected_root or expected_root.resolve()!=expected_root:
             raise reject()
-        if any(cloud_run.CREDENTIAL.search(x) for x in cmd):
-            raise reject()
+        # The exact fixture command and typed reference option validation
+        # are the authorization boundary, not substring heuristics.
         filename=cloud_run.check_command(cmd)
         digest,_=cloud_run.read_bindings(filename,Path(os.fsdecode(p.cwd)))
         return digest

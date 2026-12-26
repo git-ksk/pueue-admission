@@ -30,7 +30,9 @@ class DirectProviderTests(unittest.TestCase):
         self.calls.append((op,epoch))
         assert command==["/synthetic/private/helper"]
         assert (magic,version,flags,uid,deployment)==(kc._MAGIC,kc._PROTOCOL,0,self.scope.owner,bytes.fromhex(self.scope.deployment))
-        if op==kc._DIRECT_ROTATE:self.current+=1
+        if op==kc._DIRECT_ROTATE:
+            if epoch!=self.current or key_id!=self.material[self.current][0]:raise kc.reject()
+            self.current+=1
         generation=1 if op in (kc._IDENTITY,kc._DIRECT_CREATE) else epoch if op==kc._DECRYPT else self.current
         idx=0 if op==kc._IDENTITY else generation
         ident,key=self.material[idx]
@@ -62,8 +64,18 @@ class DirectProviderTests(unittest.TestCase):
             with self.assertRaises(PayloadUnavailable):operation(self.scope)
         self.assertEqual(self.calls,[])
         p=self.provider(maintenance=True)
-        p.create(self.scope)
-        self.assertEqual(p.rotate(self.scope),KeyRef("62"*16,2))
+        with tempfile.TemporaryDirectory() as root:
+            dirs=[Path(root)/name for name in ("history","diagnostics","manager")]
+            for directory in dirs:directory.mkdir(mode=0o700)
+            args=dict(zip(("history","diagnostics","manager"),dirs))
+            p.create(self.scope,**args)
+            (dirs[0]/"old").touch()
+            with self.assertRaises(PayloadUnavailable):p.create(self.scope,**args)
+        old=KeyRef("61"*16,1)
+        self.assertEqual(p.rotate(self.scope,expected=old),KeyRef("62"*16,2))
+        with self.assertRaises(PayloadUnavailable):p.rotate(self.scope,expected=old)
+        with self.assertRaises(PayloadUnavailable):p.rotate(self.scope)
+        self.assertEqual(self.current,2)
         self.assertEqual(p.decrypt_key(self.scope,KeyRef("61"*16,1)),b"A"*32)
         with self.assertRaises(PayloadUnavailable):p.retire(self.scope,KeyRef("61"*16,1))
 
