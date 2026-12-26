@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
 
 from resource_delivery import ConfiguredEndpoint,NativeDelivery
@@ -35,6 +34,7 @@ class InstalledEndpoint(ConfiguredEndpoint):
         if not rt.INSTALLED or rt.CONFIG.is_default:raise reject()
         self.rt,self.ad=rt,ad
         self.marker=rt.S/MARKER
+        with PrivateRecords(rt.S)._directory():pass
         self.activation_raw=self.private(self.marker,4096)
         data=_strict_json(self.activation_raw)
         if (type(data) is not dict or set(data)!={"schema","deployment","manager_config","queue_config","helper_sha256"}
@@ -47,14 +47,11 @@ class InstalledEndpoint(ConfiguredEndpoint):
         self.activation=data
         super().__init__(rt,ad,rt.S/ENDPOINT,(str(rt.B/"resource-submit"),))
         self.helper=self.root/"custody"/"keychain-direct"
-        for root in (self.root/"custody",self.root/"envelopes",self.root/"diagnostics"):
+        for root in (self.root/"envelopes",self.root/"diagnostics"):
             with PrivateRecords(root)._directory():pass
-        # The fixed path is also compiled into the helper. These checks
-        # neither open a Keychain nor attempt to repair it.
-        for name in ("queue.keychain-db","operations.lock"):
-            path=self.root/"custody"/name;st=path.lstat()
-            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid()
-                    or st.st_nlink!=1 or st.st_mode&0o077 or path.resolve()!=path):raise reject()
+        # Do not access the custody path before the worker's denial-only
+        # invocation fence. The pinned helper verifies its dedicated
+        # Keychain/lock path on the first private read.
 
     def verify(self):
         self.rt.ensure_current_config()
@@ -107,7 +104,8 @@ class InstalledTransport(NativeDelivery):
     def __init__(self,rt,ad,worker_spec=None):
         endpoint=InstalledEndpoint(rt,ad)
         scope=CustodyScope(os.geteuid(),"pueue-admission",endpoint.queue)
-        provider=DirectKeychainCustody(scope,endpoint.helper,endpoint.activation["helper_sha256"])
+        provider=DirectKeychainCustody(scope,endpoint.helper,endpoint.activation["helper_sha256"],
+                                       defer_verify=True)
         super().__init__(rt,ad,endpoint,provider,scope,endpoint.root/"envelopes",endpoint.root/"diagnostics",
                          worker_spec=worker_spec)
         rt.activate_installed_delivery(self)

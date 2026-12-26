@@ -234,10 +234,9 @@ class DirectKeychainCustody:
     are not part of routine delivery and must be selected separately.
     """
 
-    def __init__(self,scope,helper,helper_digest,*,maintenance=False):
+    def __init__(self,scope,helper,helper_digest,*,maintenance=False,defer_verify=False):
         from pathlib import Path
-        import subprocess
-        if type(scope) is not CustodyScope or type(maintenance) is not bool:
+        if type(scope) is not CustodyScope or type(maintenance) is not bool or type(defer_verify) is not bool:
             raise reject()
         scope.record()
         if not 0<scope.owner<2**32 or scope.deployment=="0"*32:
@@ -248,13 +247,18 @@ class DirectKeychainCustody:
         self._maintenance=maintenance
         self._pid=os.getpid()
         self._lock=threading.Lock()
+        self._pin=None if defer_verify else self._verify_helper()
+
+    def _verify_helper(self):
+        import subprocess
         try:
-            self._pin=_helper_identity(self._helper,self._digest)
+            pin=_helper_identity(self._helper,self._digest)
             result=subprocess.run(["/usr/bin/codesign","--verify","--strict",str(self._helper)],
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                 env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},close_fds=True,timeout=_TIMEOUT,cwd="/")
-            if result.returncode or self._pin!=_helper_identity(self._helper,self._digest):
+            if result.returncode or pin!=_helper_identity(self._helper,self._digest):
                 raise reject()
+            return pin
         except (OSError,ValueError,TypeError,subprocess.SubprocessError):
             raise reject() from None
 
@@ -278,6 +282,7 @@ class DirectKeychainCustody:
                             bytes.fromhex(scope.deployment),ident,version,nonce)
         with self._lock:
             try:
+                if self._pin is None:self._pin=self._verify_helper()
                 if self._pin!=_helper_identity(self._helper,self._digest):raise reject()
                 raw=_private_exchange([str(self._helper)],packet)
                 if self._pin!=_helper_identity(self._helper,self._digest):raise reject()

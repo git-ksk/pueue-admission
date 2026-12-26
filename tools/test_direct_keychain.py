@@ -107,6 +107,16 @@ class DirectProviderTests(unittest.TestCase):
             with self.assertRaises(PayloadUnavailable):self.provider()
         self.assertEqual(self.calls,[])
 
+    def test_installed_can_defer_helper_verification_until_invocation_fence(self):
+        with patch.object(kc,"_helper_identity",side_effect=OSError("synthetic missing helper")) as pin:
+            p=kc.DirectKeychainCustody(self.scope,Path("/synthetic/private/helper"),"0"*64,
+                                      defer_verify=True)
+            pin.assert_not_called()
+            with self.assertRaisesRegex(PayloadUnavailable,"^protected delivery held$"):
+                p.identity(self.scope)
+            pin.assert_called_once()
+        self.assertEqual(self.calls,[])
+
     def test_managed_lane_uses_direct_identity_and_old_key(self):
         p=self.provider()
         with tempfile.TemporaryDirectory() as folder:
