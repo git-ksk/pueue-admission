@@ -237,3 +237,22 @@ the feasibility result is OS/version-specific. The existing disabled
 readers, standard installation, raw-default mode and package remain unchanged.
 An unsuccessful or unobserved hosted job is a HOLD, not evidence of an OS
 security defect or acceptance of real custody.
+
+### Hosted timeout diagnosis
+
+The capability experiment initially stopped at its native 120-second timeout in
+two separate disposable hosted guests. At that point the underlying blocking
+API was not known, and no access or revocation guarantee was established.
+The single diagnostic amendment does not add any Keychain operation. It adds
+fixed START/OK API-return markers in the native driver and reader, a categorical
+security-session observation (no session ID), and a bounded private progress
+monitor. OK means the API returned, not that access was granted. Only validated
+stage names are reported; raw child output and paths are not replayed. The
+monitor stops on 25 seconds without allowed progress, 150 seconds overall, or
+64 KiB of output, and may signal only the process group that it started and
+whose leader is still verified. Timeout/error means metadata restoration is
+unconfirmed; discard the hosted guest. A final success still requires the
+native acceptance and deletion/restore markers. This experiment now runs once
+per pull request head, rather than in both automatic push and PR workflows.
+If the disposable environment cannot execute the needed APIs, stop and retain
+HOLD; neither broad trust nor a plaintext fallback is authorized.

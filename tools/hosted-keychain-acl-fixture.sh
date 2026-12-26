@@ -78,32 +78,15 @@ PY
 cp "$lab/B" "$lab/B.stage"
 cmp "$lab/B" "$lab/B.stage"
 stage=native
-# Keys and password stay inside native processes. Persist only sanitized
-# status labels in a private file and never replay raw tool output.
-if ! python3 -I -B - "$lab" >"$lab/native-result" <<'PY'
-from pathlib import Path
-import subprocess, sys
-root = Path(sys.argv[1])
-success = b"HOSTED_ACL_PASS: OS A/B/C identity and path replacement, ACL rejection, rotation, lock, revoke and metadata restored\n"
-stages = ("runner","create","enroll","allowed-A","same-id-B","other-id-C","same-path",
-          "acl-shape","rotation","lock","revoke","revoke-unsupported","restore")
-try:
-    run = subprocess.run([str(root / "A"),"driver",str(root)],capture_output=True,timeout=120)
-except (OSError,subprocess.TimeoutExpired):
-    print("native-incomplete")
-    raise SystemExit(70) from None
-if run.returncode != 0 or run.stdout != success or run.stderr:
-    matched = [s for s in stages if run.stderr == f"HOSTED_ACL_HOLD: {s}\n".encode()]
-    print(matched[0] if not run.stdout and len(matched)==1 else "native")
-    raise SystemExit(70)
-PY
-then
+# Monitor private pipes from only the disposable process group. On failure
+# forward one structured categorical result produced by the monitor, never
+# raw subprocess output. It is printed only after matching the fixed grammar.
+if ! python3 -I -B "$repo/tools/monitor_hosted_acl_fixture.py" "$lab" >"$lab/native-result"; then
   detail=""
   IFS= read -r detail < "$lab/native-result" || true
-  case "$detail" in
-    runner|create|enroll|allowed-A|same-id-B|other-id-C|same-path|acl-shape|rotation|lock|revoke|revoke-unsupported|restore|native-incomplete)
-      stage="$detail" ;;
-  esac
+  if [[ "$detail" =~ ^HOSTED_ACL_DIAG\ (launch-error|idle-timeout|total-timeout|output-limit|native-error|monitor-error)\ start=([a-z.-]+)\ ok=([a-z.-]+)\ stage=([A-Za-z.-]+)\ session=([a-z.-]+)\ cleanup=unconfirmed$ ]]; then
+    printf '%s\n' "$detail" >&4
+  fi
   exit 70
 fi
 safe_success=true

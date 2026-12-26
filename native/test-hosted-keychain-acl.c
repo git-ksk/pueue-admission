@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+#include <Security/AuthSession.h>
 #include <CommonCrypto/CommonCryptor.h>
 #include <errno.h>
 #include <limits.h>
@@ -30,6 +31,27 @@ extern char **environ;
 #define RELEASE(x) do { if (x) { CFRelease(x); (x)=NULL; } } while (0)
 #define CHECK(x) do { if (!(x)) goto out; } while (0)
 
+static const char *role="driver";
+static void progress(const char *phase,const char *label) {
+    printf("HOSTED_ACL_PROGRESS %s %s.%s\n",phase,role,label);
+    fflush(stdout);
+}
+static int trace_return(const char *label,int result) {
+    /* OK means that the API returned, not that access was granted. */
+    progress("OK",label);
+    return result;
+}
+#define TRACE(label,operation) (progress("START",label),trace_return(label,(operation)))
+static bool report_session(void) {
+    SessionAttributeBits attrs=0;
+    if (TRACE("session",SessionGetInfo(callerSecuritySession,NULL,&attrs))!=errSecSuccess) return false;
+    printf("HOSTED_ACL_SESSION %s %s %s %s\n",role,
+           attrs&sessionHasGraphicAccess?"graphical":"headless",
+           attrs&sessionIsRemote?"remote":"local",
+           attrs&sessionHasTTY?"tty":"no-tty");
+    fflush(stdout);
+    return true;
+}
 static void wipe(void *buffer,size_t length) {
     volatile unsigned char *p=buffer;
     while (length--) *p++=0;
@@ -66,13 +88,13 @@ static bool fixture_database(const char *root,const char *path) {
 }
 static bool ui_disabled(void) {
     Boolean enabled=true;
-    return SecKeychainSetUserInteractionAllowed(false)==errSecSuccess
-        && SecKeychainGetUserInteractionAllowed(&enabled)==errSecSuccess && !enabled;
+    return TRACE("ui-disable",SecKeychainSetUserInteractionAllowed(false))==errSecSuccess
+        && TRACE("ui-check",SecKeychainGetUserInteractionAllowed(&enabled))==errSecSuccess && !enabled;
 }
 static bool kc_path(SecKeychainRef ref,char path[PATH_MAX]) {
     UInt32 size=PATH_MAX;
     memset(path,0,PATH_MAX);
-    return ref && SecKeychainGetPath(ref,&size,path)==errSecSuccess
+    return ref && TRACE("metadata-path",SecKeychainGetPath(ref,&size,path))==errSecSuccess
         && size<PATH_MAX && memchr(path,'\0',PATH_MAX)!=NULL;
 }
 static bool same_keychain(SecKeychainRef a,SecKeychainRef b) {
@@ -91,16 +113,16 @@ static bool restore_metadata(SecKeychainRef original,CFArrayRef search) {
     SecKeychainRef current=NULL;
     bool pass=false;
     if (!original || !search) return false;
-    CHECK(SecKeychainCopySearchList(&now)==errSecSuccess);
-    if (!same_search(search,now)) CHECK(SecKeychainSetSearchList(search)==errSecSuccess);
+    CHECK(TRACE("search-copy",SecKeychainCopySearchList(&now))==errSecSuccess);
+    if (!same_search(search,now)) CHECK(TRACE("search-restore",SecKeychainSetSearchList(search))==errSecSuccess);
     RELEASE(now);
-    if (SecKeychainCopyDefault(&current)!=errSecSuccess || !same_keychain(original,current)) {
+    if (TRACE("default-copy",SecKeychainCopyDefault(&current))!=errSecSuccess || !same_keychain(original,current)) {
         RELEASE(current);
-        CHECK(SecKeychainSetDefault(original)==errSecSuccess);
+        CHECK(TRACE("default-restore",SecKeychainSetDefault(original))==errSecSuccess);
     }
     RELEASE(current);
-    CHECK(SecKeychainCopySearchList(&now)==errSecSuccess && same_search(search,now));
-    CHECK(SecKeychainCopyDefault(&current)==errSecSuccess && same_keychain(original,current));
+    CHECK(TRACE("search-copy",SecKeychainCopySearchList(&now))==errSecSuccess && same_search(search,now));
+    CHECK(TRACE("default-copy",SecKeychainCopyDefault(&current))==errSecSuccess && same_keychain(original,current));
     pass=true;
 out:
     RELEASE(now); RELEASE(current); return pass;
@@ -117,13 +139,13 @@ static int acl_shape(SecKeychainItemRef item) {
     SecAccessRef access=NULL; CFArrayRef list=NULL,apps=NULL,any=NULL; CFStringRef name=NULL;
     CSSM_ACL_KEYCHAIN_PROMPT_SELECTOR prompt;
     int result=-1;
-    CHECK(SecKeychainItemCopyAccess(item,&access)==errSecSuccess);
-    CHECK(SecAccessCopySelectedACLList(access,CSSM_ACL_AUTHORIZATION_DECRYPT,&list)==errSecSuccess );
-    CHECK(SecAccessCopySelectedACLList(access,CSSM_ACL_AUTHORIZATION_ANY,&any)==errSecSuccess);
+    CHECK(TRACE("item-access",SecKeychainItemCopyAccess(item,&access))==errSecSuccess);
+    CHECK(TRACE("acl-select",SecAccessCopySelectedACLList(access,CSSM_ACL_AUTHORIZATION_DECRYPT,&list))==errSecSuccess );
+    CHECK(TRACE("acl-select",SecAccessCopySelectedACLList(access,CSSM_ACL_AUTHORIZATION_ANY,&any))==errSecSuccess);
     result=0;
     if (!list || CFArrayGetCount(list)!=1 || (any && CFArrayGetCount(any)!=0)) goto out;
     result=-1;
-    CHECK(SecACLCopySimpleContents((SecACLRef)CFArrayGetValueAtIndex(list,0),&apps,&name,&prompt)==errSecSuccess);
+    CHECK(TRACE("acl-read",SecACLCopySimpleContents((SecACLRef)CFArrayGetValueAtIndex(list,0),&apps,&name,&prompt))==errSecSuccess);
     result=apps && CFArrayGetCount(apps)==1 &&
         CFGetTypeID(CFArrayGetValueAtIndex(apps,0))==SecTrustedApplicationGetTypeID();
 out:
@@ -132,7 +154,7 @@ out:
 
 static bool block(CCOperation mode,const void *key,const unsigned char in[16],unsigned char out[16]) {
     size_t n=0;
-    return CCCrypt(mode,kCCAlgorithmAES,kCCOptionECBMode,key,32,NULL,in,16,out,16,&n)==kCCSuccess && n==16;
+    return TRACE("challenge",CCCrypt(mode,kCCAlgorithmAES,kCCOptionECBMode,key,32,NULL,in,16,out,16,&n))==kCCSuccess && n==16;
 }
 static int denial(OSStatus status) {
     return status==errSecInteractionNotAllowed || status==errSecAuthFailed ? DENIED : FAILED;
@@ -147,26 +169,26 @@ static int reader(const char *mode,const char *root,const char *path,const char 
     int result=FAILED;
     if (!fixture_database(root,path) || strlen(account)>32 || !ui_disabled()) return FAILED;
     CHECK(fread(cipher,1,sizeof(cipher),stdin)==sizeof(cipher) && fgetc(stdin)==EOF);
-    CHECK(SecKeychainOpen(path,&kc)==errSecSuccess && kc);
+    CHECK(TRACE("open",SecKeychainOpen(path,&kc))==errSecSuccess && kc);
     attributes(account,attrs);
-    OSStatus status=SecKeychainSearchCreateFromAttributes(kc,kSecGenericPasswordItemClass,&query,&search);
+    OSStatus status=TRACE("item-search",SecKeychainSearchCreateFromAttributes(kc,kSecGenericPasswordItemClass,&query,&search));
     if (status!=errSecSuccess) { if (!strcmp(mode,"locked")) result=denial(status); goto out; }
-    status=SecKeychainSearchCopyNext(search,&item);
+    status=TRACE("item-next",SecKeychainSearchCopyNext(search,&item));
     if (status==errSecItemNotFound) { result=MISSING; goto out; }
     if (status!=errSecSuccess) { if (!strcmp(mode,"locked")) result=denial(status); goto out; }
-    status=SecKeychainSearchCopyNext(search,&extra);
+    status=TRACE("item-next",SecKeychainSearchCopyNext(search,&extra));
     if (status==errSecSuccess) { result=BAD_ACL; goto out; }
     CHECK(status==errSecItemNotFound);
     if (!strcmp(mode,"guarded")) {
         int shape=acl_shape(item);
         if (shape!=1) { result=shape==0?BAD_ACL:FAILED; goto out; }
     }
-    status=SecKeychainItemCopyContent(item,NULL,NULL,&length,&data);
+    status=TRACE("item-copy",SecKeychainItemCopyContent(item,NULL,NULL,&length,&data));
     if (status!=errSecSuccess) { result=denial(status); goto out; }
     CHECK(data && length==32 && block(kCCDecrypt,data,cipher,plain));
     result=memcmp(plain,phrase,sizeof(phrase))==0?0:FAILED;
 out:
-    if (data) { if (length==32) wipe(data,32); SecKeychainItemFreeContent(NULL,data); }
+    if (data) { if (length==32) wipe(data,32); TRACE("item-free",SecKeychainItemFreeContent(NULL,data)); }
     wipe(plain,sizeof(plain)); RELEASE(extra); RELEASE(item); RELEASE(search); RELEASE(kc);
     return result;
 }
@@ -181,13 +203,13 @@ static bool run_child(const char *path,const char *root,const char *kc,const cha
     int rc=posix_spawn_file_actions_adddup2(&actions,pipes[0],STDIN_FILENO);
     if (!rc) rc=posix_spawn_file_actions_addclose(&actions,pipes[0]);
     if (!rc) rc=posix_spawn_file_actions_addclose(&actions,pipes[1]);
-    if (!rc) rc=posix_spawn(&pid,path,&actions,NULL,argv,environ);
+    if (!rc) rc=TRACE("child-spawn",posix_spawn(&pid,path,&actions,NULL,argv,environ));
     posix_spawn_file_actions_destroy(&actions);
     close(pipes[0]);
     if (rc) { close(pipes[1]); return false; }
     ssize_t sent=write(pipes[1],cipher,16);
     close(pipes[1]);
-    return waitpid(pid,&status,0)==pid && sent==16 && WIFEXITED(status) && WEXITSTATUS(status)==expected;
+    return TRACE("child-wait",waitpid(pid,&status,0))==pid && sent==16 && WIFEXITED(status) && WEXITSTATUS(status)==expected;
 }
 
 enum layout { SINGLE, EXTRA, EMPTY, AMBIGUOUS, NO_DECRYPT };
@@ -198,20 +220,20 @@ static bool create_item(SecKeychainRef kc,const char *account,SecTrustedApplicat
     SecKeychainAttribute attrs[2]; SecKeychainAttributeList query={2,attrs};
     bool pass=false;
     apps=CFArrayCreate(NULL,trusted,kind==EMPTY?0:kind==EXTRA?2:1,&kCFTypeArrayCallBacks);
-    CHECK(apps && SecAccessCreate(CFSTR("Disposable custody fixture"),apps,&access)==errSecSuccess);
+    CHECK(apps && TRACE("access-create",SecAccessCreate(CFSTR("Disposable custody fixture"),apps,&access))==errSecSuccess);
     if (kind==AMBIGUOUS || kind==NO_DECRYPT) {
-        CHECK(SecAccessCopySelectedACLList(access,CSSM_ACL_AUTHORIZATION_DECRYPT,&list)==errSecSuccess
+        CHECK(TRACE("acl-select",SecAccessCopySelectedACLList(access,CSSM_ACL_AUTHORIZATION_DECRYPT,&list))==errSecSuccess
               && list && CFArrayGetCount(list)==1);
         if (kind==NO_DECRYPT) {
-            CHECK(SecACLRemove((SecACLRef)CFArrayGetValueAtIndex(list,0))==errSecSuccess);
+            CHECK(TRACE("acl-remove",SecACLRemove((SecACLRef)CFArrayGetValueAtIndex(list,0)))==errSecSuccess);
         } else {
-            CHECK(SecACLCreateWithSimpleContents(access,apps,CFSTR("Second fixture ACL"),0,&extra)==errSecSuccess);
+            CHECK(TRACE("acl-append",SecACLCreateWithSimpleContents(access,apps,CFSTR("Second fixture ACL"),0,&extra))==errSecSuccess);
             CSSM_ACL_AUTHORIZATION_TAG tag=CSSM_ACL_AUTHORIZATION_DECRYPT;
-            CHECK(SecACLSetAuthorizations(extra,&tag,1)==errSecSuccess);
+            CHECK(TRACE("acl-tags",SecACLSetAuthorizations(extra,&tag,1))==errSecSuccess);
         }
     }
     attributes(account,attrs);
-    CHECK(SecKeychainItemCreateFromContent(kSecGenericPasswordItemClass,&query,32,key,kc,access,&item)==errSecSuccess);
+    CHECK(TRACE("item-create",SecKeychainItemCreateFromContent(kSecGenericPasswordItemClass,&query,32,key,kc,access,&item))==errSecSuccess);
     CHECK(acl_shape(item)==(kind==SINGLE?1:0));
     pass=true;
 out:
@@ -229,15 +251,15 @@ static int revoke_item(SecKeychainRef kc,const char *account) {
     SecKeychainAttribute attrs[2]; SecKeychainAttributeList query={2,attrs};
     int result=FAILED;
     attributes(account,attrs);
-    CHECK(SecKeychainSearchCreateFromAttributes(kc,kSecGenericPasswordItemClass,&query,&search)==errSecSuccess);
-    CHECK(SecKeychainSearchCopyNext(search,&item)==errSecSuccess && acl_shape(item)==1);
-    CHECK(SecKeychainItemCopyAccess(item,&access)==errSecSuccess);
-    CHECK(SecAccessCopySelectedACLList(access,CSSM_ACL_AUTHORIZATION_DECRYPT,&list)==errSecSuccess
+    CHECK(TRACE("item-search",SecKeychainSearchCreateFromAttributes(kc,kSecGenericPasswordItemClass,&query,&search))==errSecSuccess);
+    CHECK(TRACE("item-next",SecKeychainSearchCopyNext(search,&item))==errSecSuccess && acl_shape(item)==1);
+    CHECK(TRACE("item-access",SecKeychainItemCopyAccess(item,&access))==errSecSuccess);
+    CHECK(TRACE("acl-select",SecAccessCopySelectedACLList(access,CSSM_ACL_AUTHORIZATION_DECRYPT,&list))==errSecSuccess
           && list && CFArrayGetCount(list)==1);
     empty=CFArrayCreate(NULL,NULL,0,&kCFTypeArrayCallBacks);
-    CHECK(empty && SecACLSetContents((SecACLRef)CFArrayGetValueAtIndex(list,0),empty,
-                                           CFSTR("Revoked disposable fixture"),0)==errSecSuccess);
-    OSStatus status=SecKeychainItemSetAccess(item,access);
+    CHECK(empty && TRACE("acl-edit",SecACLSetContents((SecACLRef)CFArrayGetValueAtIndex(list,0),empty,
+                                           CFSTR("Revoked disposable fixture"),0))==errSecSuccess);
+    OSStatus status=TRACE("acl-set",SecKeychainItemSetAccess(item,access));
     if (status!=errSecSuccess) { result=denial(status); goto out; }
     result=acl_shape(item)==0?0:FAILED;
 out:
@@ -260,18 +282,18 @@ static int driver(const char *root) {
           && child_path(c,root,"C") && child_path(saved,root,"A.saved") && child_path(staged,root,"B.stage")
           && child_path(kcname,root,"custody.keychain") && child_path(kcdb,root,"custody.keychain-db"));
     CHECK(private_file(root,a) && private_file(root,b) && private_file(root,c) && private_file(root,staged));
-    CHECK(lstat(kcname,&st)!=0 && errno==ENOENT && lstat(kcdb,&st)!=0 && errno==ENOENT && SecKeychainCopyDefault(&original)==errSecSuccess
-          && original && SecKeychainCopySearchList(&search)==errSecSuccess && search);
+    CHECK(lstat(kcname,&st)!=0 && errno==ENOENT && lstat(kcdb,&st)!=0 && errno==ENOENT && TRACE("default-copy",SecKeychainCopyDefault(&original))==errSecSuccess
+          && original && TRACE("search-copy",SecKeychainCopySearchList(&search))==errSecSuccess && search);
     metadata=true;
     step="create";
-    CHECK(SecRandomCopyBytes(kSecRandomDefault,sizeof(rnd),rnd)==errSecSuccess);
-    CHECK(SecRandomCopyBytes(kSecRandomDefault,sizeof(first),first)==errSecSuccess);
-    CHECK(SecRandomCopyBytes(kSecRandomDefault,sizeof(second),second)==errSecSuccess && memcmp(first,second,32));
+    CHECK(TRACE("random",SecRandomCopyBytes(kSecRandomDefault,sizeof(rnd),rnd))==errSecSuccess);
+    CHECK(TRACE("random",SecRandomCopyBytes(kSecRandomDefault,sizeof(first),first))==errSecSuccess);
+    CHECK(TRACE("random",SecRandomCopyBytes(kSecRandomDefault,sizeof(second),second))==errSecSuccess && memcmp(first,second,32));
     for (size_t i=0;i<sizeof(rnd);++i) { password[2*i]=hex[rnd[i]>>4]; password[2*i+1]=hex[rnd[i]&15]; }
-    CHECK(SecKeychainCreate(kcname,64,password,false,NULL,&kc)==errSecSuccess && kc);
+    CHECK(TRACE("create",SecKeychainCreate(kcname,64,password,false,NULL,&kc))==errSecSuccess && kc);
     CHECK(kc_path(kc,kcpath) && fixture_database(root,kcpath) && restore_metadata(original,search));
-    CHECK(SecTrustedApplicationCreateFromPath(a,&ta)==errSecSuccess &&
-          SecTrustedApplicationCreateFromPath(b,&tb)==errSecSuccess);
+    CHECK(TRACE("trusted-app",SecTrustedApplicationCreateFromPath(a,&ta))==errSecSuccess &&
+          TRACE("trusted-app",SecTrustedApplicationCreateFromPath(b,&tb))==errSecSuccess);
     step="enroll";
     CHECK(create_item(kc,"epoch-001",ta,tb,SINGLE,first) && block(kCCEncrypt,first,phrase,c1));
     step="allowed-A";
@@ -303,11 +325,11 @@ static int driver(const char *root) {
     CHECK(run_child(a,root,kcpath,"epoch-002","guarded",c2,0));
     CHECK(run_child(a,root,kcpath,"epoch-001","guarded",c1,0));
     step="lock";
-    CHECK(SecKeychainLock(kc)==errSecSuccess);
+    CHECK(TRACE("lock",SecKeychainLock(kc))==errSecSuccess);
     SecKeychainStatus status=0;
-    CHECK(SecKeychainGetStatus(kc,&status)==errSecSuccess && !(status&kSecUnlockStateStatus));
+    CHECK(TRACE("lock-status",SecKeychainGetStatus(kc,&status))==errSecSuccess && !(status&kSecUnlockStateStatus));
     CHECK(run_child(a,root,kcpath,"epoch-001","locked",c1,DENIED));
-    CHECK(SecKeychainUnlock(kc,64,password,true)==errSecSuccess);
+    CHECK(TRACE("unlock",SecKeychainUnlock(kc,64,password,true))==errSecSuccess);
     CHECK(run_child(a,root,kcpath,"epoch-001","guarded",c1,0) && run_child(a,root,kcpath,"epoch-002","guarded",c2,0));
     step="revoke";
     CHECK(run_child(a,root,kcpath,"revoke-target","guarded",c1,0));
@@ -321,10 +343,10 @@ out:
     if (swapped && rename(a,staged)!=0) pass=false;
     if (saved_a && rename(saved,a)!=0) pass=false;
     if (kc) {
-        if (!kc_path(kc,kcpath) || !fixture_database(root,kcpath) || SecKeychainDelete(kc)!=errSecSuccess) pass=false;
+        if (!kc_path(kc,kcpath) || !fixture_database(root,kcpath) || TRACE("delete",SecKeychainDelete(kc))!=errSecSuccess) pass=false;
         else if (lstat(kcpath,&st)==0 || errno!=ENOENT) pass=false;
     }
-    if (metadata && !restore_metadata(original,search)) { step="restore"; pass=false; }
+    if (metadata && !TRACE("final-restore",restore_metadata(original,search))) { step="restore"; pass=false; }
     RELEASE(ta); RELEASE(tb); RELEASE(kc); RELEASE(search); RELEASE(original);
     wipe(rnd,sizeof(rnd)); wipe(first,sizeof(first)); wipe(second,sizeof(second));
     wipe(password,sizeof(password));
@@ -335,8 +357,14 @@ out:
 int main(int argc,char **argv) {
     if (argc<3 || !private_root(argv[2])) return FAILED;
     signal(SIGPIPE,SIG_IGN);
-    if (argc==3 && !strcmp(argv[1],"driver") && fixture_variant==1) return driver(argv[2]);
-    if (argc==5 && (!strcmp(argv[1],"raw") || !strcmp(argv[1],"guarded") || !strcmp(argv[1],"locked")))
+    if (argc==3 && !strcmp(argv[1],"driver") && fixture_variant==1) {
+        if (!report_session()) return FAILED;
+        return driver(argv[2]);
+    }
+    if (argc==5 && (!strcmp(argv[1],"raw") || !strcmp(argv[1],"guarded") || !strcmp(argv[1],"locked"))) {
+        role="reader";
+        if (!report_session()) return FAILED;
         return reader(argv[1],argv[2],argv[3],argv[4]);
+    }
     return FAILED;
 }
