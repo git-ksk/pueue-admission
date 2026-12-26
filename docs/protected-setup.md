@@ -190,8 +190,35 @@ This is the owner-only manual boundary, not a convenience provisioning
 utility in the release. Use an authorized macOS Keychain mechanism that
 allows an explicit dedicated file-based chain. The accepted disposable
 test used the direct Security framework APIs with interaction disabled
-to create only its dedicated chain and nonsecret placeholder; it
-verified the existing default and ordered search list were unchanged.
+to create only its dedicated chain and nonsecret placeholder. The
+tested owner enrollment sequence was:
+
+1. Record the existing default and ordered search-list metadata without
+   reading any existing items. Create a new dedicated file at the exact
+   pinned path using an explicitly selected file Keychain
+   (`SecKeychainCreate` with no prompt, a private in-memory password).
+   Exclude the new chain from the default and search list; verify the
+   metadata did not change. Never call global default/search setters to
+   repair an unexpected result.
+2. Confirm the dedicated chain's exact path, owner and unlocked status;
+   search only that chain for the fixed service/account below and
+   require that no matching item exists.
+3. Reconfirm the exact signed helper path and recorded SHA-256 from
+   step 3. The fixture constructed a trusted application reference with
+   `SecTrustedApplicationCreateFromPath` for that helper and a
+   `SecAccessCreate` item ACL containing only that application. The
+   owner approves this scoped item access, never unrestricted access.
+4. Create only the nonsecret placeholder in the verified dedicated
+   chain, then immediately check returned item ownership with
+   `SecKeychainItemCopyKeychain` and the default/search-list invariant.
+   If the result is ambiguous or any metadata changed, stop without
+   initializing key material. Some legacy Keychain APIs may fall back
+   to a different chain if the intended target is absent.
+
+This describes the tested API sequence, not a new executable enrollment
+utility. A general-owner initial UI/ACL procedure has not yet passed
+acceptance. If the owner needs assistance with that step, do not
+substitute Keychain-wide permissions or an unreviewed automatic setup.
 Do not use a command that adds the chain to the global search list or
 places a real password/key in process arguments. If your existing
 Keychain UI/workflow cannot create and select the dedicated file
@@ -225,13 +252,41 @@ the numeric owner, application `pueue-admission` and deployment. Use
 the exact owner-only envelope/diagnostic directories and private state
 root from step 2. Import the code only from the verified installed
 generation under the private HOME; do not invoke a source fixture.
-The manager gate is `resource_runtime.Gate`. The helper generates the
-material in memory, modifies only the exact item and verifies the new
-blob. Verify fresh identity/current references using the read-only
-provider; never print key bytes. Any unknown result or authorization
+The manager gate is `resource_runtime.Gate`. The verified runtime
+sequence below describes the API calls after the installed imports,
+private HOME, exact namespace paths and reviewed helper hash have
+already been verified. It must not be run against an existing or
+partially initialized namespace:
+
+```python
+scope = CustodyScope(os.geteuid(), "pueue-admission", deployment)
+provider = DirectKeychainCustody(scope, helper, helper_sha256, maintenance=True)
+with rt.Gate(wait=10):
+    provider.create(scope, history=endpoint / "envelopes",
+                    diagnostics=endpoint / "diagnostics", manager=rt.S)
+    identity = provider.identity(scope)
+    current = provider.current_encrypt_key(scope)
+    if identity.version != 1 or current.version != 1 or identity.key_id == current.key_id:
+        raise RuntimeError("HOLD: unexpected fresh references")
+    # Keep the gate through the activation checks and publication below.
+```
+
+The helper generates the material in memory and only replaces the
+exact enrolled placeholder after its compare-and-set check, then
+verifies the new blob. The fresh identity/current readback above checks
+the version-1 references are distinct. Never print, export or put
+their key bytes in arguments or environment variables. The example
+shows the critical API calls only; the gate must remain held through
+the complete procedure, not be reacquired for marker publication. Any unknown result or authorization
 problem is HOLD; do not invoke create again, replace the item, or
-rotate automatically. Rotation and alternate-helper reapproval remain
-separately authorized owner procedures; old references are retained.
+rotate automatically. An explicitly authorized rotation uses
+`rotate(scope, expected=KeyRef(current.key_id, current.version))` on
+the previously observed current reference; a stale expected reference
+must fail rather than rotate twice. Verify fresh metadata afterward
+without logging key material. Keep earlier references and keys for
+historical decryption; never automatically retire or recreate them.
+Rotation and alternate-helper reapproval remain separately authorized
+owner procedures.
 
 After successful endpoint verification, key initialization and fresh
 readback, publish the owner-only activation marker

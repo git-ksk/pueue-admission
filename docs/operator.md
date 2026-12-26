@@ -2,8 +2,9 @@
 
 Use a dedicated offline test namespace on Apple Silicon macOS 15 with
 Homebrew Python 3.14 at /opt/homebrew/bin/python3 and Pueue 4.0.5.
-The installer ships Python sources only. It never starts a service or
-edits a daemon, queue, PATH, shell profile or existing HOME.
+The installer ships Python sources and the two manifest-verified C/header
+sources needed to build the local direct Keychain helper. It never starts
+a service or edits a daemon, queue, PATH, shell profile or existing HOME.
 
 ## Protected v0.1.1 installation
 
@@ -54,7 +55,11 @@ python3 -B "$bin/resource_park.py" status
 "$bin/resource-status" --json
 ```
 
-The optional Codex review profile is disabled by default and requires a separately supported and approved configuration. No new profile is enabled by protected delivery.
+The optional Codex review profile is not usable in the stock installed
+generation: its exact managed Codex executable is not packaged. A separate
+supported and approved configuration is required; do not add an executable
+to the immutable generation or relax its checks. Protected delivery does
+not enable a new profile.
 Do not add executables to the managed directory. Ordinary keyed review
 remains supported. The installer provisions an empty registration index
 and registry exactly once. Missing or mismatched history blocks intake.
