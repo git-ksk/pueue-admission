@@ -28,6 +28,103 @@ GROUPS=('heavy','default','opportunistic')
 class Deferred(Exception):pass
 class LockBusy(Deferred):pass
 
+# Explicit activation: source fixture or owner-selected installed endpoint.
+SOURCE_DELIVERY=None
+def activate_source_delivery(delivery):
+    global SOURCE_DELIVERY
+    if INSTALLED or SOURCE_DELIVERY is not None:raise Deferred('source delivery unavailable')
+    SOURCE_DELIVERY=delivery
+
+def activate_installed_delivery(delivery):
+    global SOURCE_DELIVERY
+    if not INSTALLED or SOURCE_DELIVERY is not None:raise Deferred('protected delivery unavailable')
+    from resource_protected import InstalledTransport
+    if type(delivery) is not InstalledTransport:raise Deferred('protected delivery unavailable')
+    SOURCE_DELIVERY=delivery
+
+def installed_protection_selected():
+    # No crypto import just to check marker/residue; legacy read-only
+    # observation remains available on installations without protected state.
+    if not INSTALLED:return False
+    try:
+        if any(os.path.lexists(S/name) for name in ("resource-protected-delivery-v1.json","resource-protected-v1")):
+            return True
+        if not os.path.lexists(S):return False
+        fd=os.open(S,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            st=os.fstat(fd)
+            if st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700:raise Deferred('protected observation unavailable')
+            return any(n.startswith(("resource-payload","resource-envelope","resource-diagnostics")) for n in os.listdir(fd))
+        finally:os.close(fd)
+    except OSError:raise Deferred('protected observation unavailable') from None
+
+def source_legacy_available():
+    # Old raw source API remains test/compatibility-only in isolated HOME.
+    # A source checkout in the real owner's HOME is not a raw live endpoint.
+    import pwd
+    return not INSTALLED and H.resolve()!=pathlib.Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+
+def protected_fixture_needs_observer():
+    if INSTALLED:return False
+    root=H.parent
+    if root.parent!=pathlib.Path("/tmp").resolve() or not root.name.startswith("pqenv-"):return False
+    marker=root/"fixture-protected-v4"
+    def names(path):
+        try:fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        except FileNotFoundError:return set()
+        try:
+            st=os.fstat(fd)
+            if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700 or path.resolve()!=path:
+                raise Deferred('protected fixture activation unavailable')
+            return set(os.listdir(fd))
+        finally:os.close(fd)
+    try:
+        names(root)
+        if H!=root/"home":raise Deferred('protected fixture activation unavailable')
+        if os.path.lexists(marker):
+            if S!=H/".local/state":raise Deferred('protected fixture activation unavailable')
+            return True
+        entries=names(root/"home/.local/state")
+        if "resource-payload-delivery-identity.json" in entries or any(n.startswith("resource-payload-token-") for n in entries):
+            raise Deferred('protected fixture activation unavailable')
+        stored=names(root/"envelopes");output=names(root/"diagnostics")
+        if any(n.endswith(".direct-returned") for n in stored):raise Deferred('protected fixture activation unavailable')
+        # Historical source fixture v3 and earlier v4 research have their
+        # own exact local activation/continuity evidence, no manager proof.
+        old_v4=root/"fixture-managed-v4";historical_v4=False
+        if os.path.lexists(old_v4):
+            fd=os.open(old_v4,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,"rb") as stream:
+                st=os.fstat(stream.fileno())
+                historical_v4=(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and st.st_nlink==1
+                               and stat.S_IMODE(st.st_mode)==0o600 and stream.read(32)==b"managed-v4\n")
+            if not historical_v4:raise Deferred('protected fixture activation unavailable')
+        historical_v3=".key-continuity" in stored and ".identity-v4" not in stored
+        managed_residue=any(n.startswith(".generation-") or n.endswith(".reserved") for n in stored)
+        if (".identity-v4" in stored or output or managed_residue) and not (historical_v3 or historical_v4):
+            raise Deferred('protected fixture activation unavailable')
+    except OSError:raise Deferred('protected fixture activation unavailable') from None
+    return False
+
+def activate_protected_fixture_observer():
+    if SOURCE_DELIVERY is not None:return
+    if INSTALLED:
+        if installed_protection_selected():
+            try:
+                import resource_admission as ad
+                from resource_protected import activate
+                activate(sys.modules[__name__],ad)
+            except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,ImportError):
+                raise Deferred('protected observation unavailable') from None
+        return
+    if protected_fixture_needs_observer():
+        try:
+            import resource_admission as ad
+            from resource_payload_fixture import protected_fixture_observer
+            protected_fixture_observer(sys.modules[__name__],ad)
+        except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,ImportError):
+            raise Deferred('protected observation unavailable') from None
+
 def ensure_current_config():
     # A process uses one validated generation. Never reload its policy/paths
     # in place: old pending work must be drained with the original settings.
@@ -61,6 +158,12 @@ def lock(path):
         yield fd
     finally:os.close(fd)
 def state(*,env=None,timeout=10):
+    if SOURCE_DELIVERY is not None:
+        try:return SOURCE_DELIVERY.snapshot()
+        except (RuntimeError,OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
+            raise Deferred('protected queue observation unavailable') from None
+    if installed_protection_selected() or protected_fixture_needs_observer():
+        raise Deferred('private protected observer activation required')
     result=json.loads(subprocess.check_output([P,'status','-j'],env=env,text=True,timeout=timeout))
     if not isinstance(result,dict) or not isinstance(result.get('tasks'),dict):
         raise Deferred('invalid native queue snapshot')
@@ -294,8 +397,15 @@ def emergency_fence(slot,base):
         write_lease(emergency_path(slot),base)
     sync_directory(S)
 
-def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None):
+def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None,diagnostic_capture=None,protected_parallel=False):
     """Foreground-only workload contract. A durable lease fences abnormal exits."""
+    if diagnostic_capture is not None:
+        checker=getattr(SOURCE_DELIVERY,'diagnostics_authorized',None)
+        if SOURCE_DELIVERY is None or not quiet_child or (checker is not None and checker(diagnostic_capture) is not True) or (INSTALLED and checker is None):
+            raise Deferred('protected diagnostic capture unavailable')
+    if protected_parallel and (slot!='extra' or payload_identity is None or payload_identity.get('kind')!='parallel'
+            or SOURCE_DELIVERY is None or diagnostic_capture is None or not quiet_child):
+        raise Deferred('invalid protected extra-slot supervision')
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
@@ -355,17 +465,25 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
             if payload_identity is not None:
                 import resource_waiting as outcome
-                attempt=outcome.begin_outcome(S,payload_identity,base['supervisor_birth'],slot=slot,task=task,created=created)
+                attempt=outcome.begin_outcome(S,payload_identity,base['supervisor_birth'],slot=slot,task=task,created=created,
+                                              protected_parallel=protected_parallel)
                 base['launch_id']=attempt['launch_id']
                 # Persist the identity before spawn; keep existing launch fence.
                 write_lease(path,base);sync_directory(path.parent)
-                # Native state observation may block on its client. Keep the
-                # existing config/health/fence sample nearest the actual spawn.
+                if diagnostic_capture is not None:
+                    try:child_options.update(diagnostic_capture.prepare())
+                    except (OSError,RuntimeError,ValueError,TypeError):
+                        # The existing quiet-child DEVNULL policy remains safe.
+                        diagnostic_capture.abandon()
+                    if interrupted[0]:path.unlink();return refuse('interrupted before start')
+                # Preparation can block or observe a new signal/fence. Keep
+                # the existing identity/config/health check nearest spawn.
                 if verify_payload_identity is not None:verify_payload_identity()
                 ensure_current_config()
                 final_admission(path,admitted_leases)
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
+            if diagnostic_capture is not None:diagnostic_capture.launched()
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
         live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'));saved.update(live)
         write_lease(path,{**base,'phase':'running','pgid':child.pid,'observed':live,'known':known,'known_groups':sorted(known_groups)})
@@ -442,6 +560,15 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
     finally:
         unhealthy()
         gate.close()
+        if diagnostic_capture is not None:
+            try:
+                status=diagnostic_capture.finish(child is not None)
+            except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError):
+                status='unavailable'
+            # Never place exception text, raw output, paths or credentials
+            # into native logs. Diagnostic failure cannot change #40 result.
+            try:print('DIAGNOSTICS '+status,flush=True)
+            except OSError:pass
         for sig,handler in old.items():signal.signal(sig,handler)
 class Gate:
     def __init__(self,wait=0):

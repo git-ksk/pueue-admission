@@ -128,7 +128,9 @@ def audit_locked(s=None):
         # identity includes creation time so reset/reused IDs do not escape detection
         ident=str(k)+':'+str(t.get('created_at',''));
         g=t.get('group'); c=t.get('command','')
-        ident+=':'+str(g)+':'+hashlib.sha256(c.encode()).hexdigest();now.add(ident)
+        protected=t.get('_protected_delivery') and rt.SOURCE_DELIVERY is not None
+        digest=rt.SOURCE_DELIVERY.fingerprint(t) if protected else hashlib.sha256(c.encode()).hexdigest()
+        ident+=':'+str(g)+':'+digest;now.add(ident)
         if ident in seen:continue
         classification=audit_class(t)
         if classification!='managed':findings.append(f'job={k} group={g} {classification}')
@@ -143,10 +145,22 @@ def audit_locked(s=None):
     with os.fdopen(fd,'w') as f:json.dump({'seen':sorted(now)},f)
     os.replace(tmp,AUDIT)
     return 0
-def main():
-    ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('kind',choices=[*ad.GROUP,'parallel','audit','freeze-build','v2-run',*RUN_KINDS.values()])
+def main(_opaque=None):
+    class FixedParser(argparse.ArgumentParser):
+        def error(self,message):
+            if rt.INSTALLED or "--protected" in sys.argv or "--fixture-protected" in sys.argv:
+                raise SystemExit(block('invalid protected arguments'))
+            return super().error(message)
+    ap=FixedParser(description=__doc__)
+    ap.add_argument('kind',choices=[*ad.GROUP,'parallel','audit','freeze-build','v2-run','protected-run',*RUN_KINDS.values()])
     ap.add_argument('--token');ap.add_argument('--label');ap.add_argument('--class',dest='job_class');ap.add_argument('--min-free-gib',type=float)
+    ap.add_argument('--fixture-opaque',action='store_true',help=argparse.SUPPRESS)
+    ap.add_argument('--fixture-opaque-worker',action='store_true',help=argparse.SUPPRESS)
+    ap.add_argument('--fixture-opaque-tick',action='store_true',help=argparse.SUPPRESS)
+    ap.add_argument('--protected',action='store_true',help=argparse.SUPPRESS)
+    ap.add_argument('--protected-worker',action='store_true',help=argparse.SUPPRESS)
+    ap.add_argument('--fixture-protected',action='store_true',help=argparse.SUPPRESS)
+    ap.add_argument('--protected-route',help=argparse.SUPPRESS)
     ap.add_argument('--parked',choices=['v2']);ap.add_argument('--request-id');ap.add_argument('--review-profile',choices=[ad.REVIEW_PROFILE])
     ap.add_argument('--cloud-run-secret-refs',action='store_true',
                     help='deploy only: use owner-only Cloud Run Secret Manager reference manifest')
@@ -158,6 +172,68 @@ def main():
     if any(x.startswith('--cloud-run-secret-refs=') for x in argv[:split]):
         return block('Cloud Run reference option takes no inline value')
     a=ap.parse_args(argv[:split]); cmd=argv[split+1:]
+    installed_new=rt.INSTALLED and _opaque is None and a.kind in (*ad.GROUP,"parallel")
+    if installed_new or a.protected or a.protected_worker or a.fixture_protected or a.protected_route or a.kind=="protected-run":
+        # Production uses an explicit owner-selected endpoint; no fallback
+        # to the source fixture, old raw queue, or unprotected argv.
+        fixture_selected=not rt.INSTALLED and a.fixture_protected and not a.protected
+        installed_selected=rt.INSTALLED and not a.fixture_protected
+        if (not (fixture_selected or installed_selected) or _opaque is not None
+                or a.fixture_opaque or a.fixture_opaque_worker or a.fixture_opaque_tick
+                or a.parked or a.cloud_run_ref_digest):
+            return block('protected delivery unavailable')
+        try:
+            if fixture_selected:
+                from resource_payload_fixture import ProtectedSourceTransport
+                factory=lambda worker_spec=None:ProtectedSourceTransport(rt,ad,worker_spec=worker_spec)
+            else:
+                from resource_protected import activate
+                factory=lambda worker_spec=None:activate(rt,ad,worker_spec=worker_spec)
+            if a.protected_worker or a.kind=="protected-run":
+                if (a.kind!="protected-run" or not a.protected_worker or not a.protected_route
+                        or not a.token or not a.job_class or a.disk_mib is None or a.min_free_gib is None
+                        or a.config_digest!=rt.config_digest() or not rt.config_options_current(argv[:split])
+                        or a.label or cmd or a.request_id or a.review_profile or a.cloud_run_secret_refs
+                        or a.alongside or a.memory_mib is not None or a.reason):
+                    return block('invalid protected worker')
+                spec=(a.token,a.protected_route,a.job_class,a.disk_mib,a.min_free_gib)
+                transport=factory(spec)
+                return transport.worker(spec,main)
+            if a.protected_route or a.config_digest or a.token or a.job_class:return block('invalid protected submission')
+            transport=factory()
+            if a.kind=="audit":
+                if (a.label or cmd or a.request_id or a.review_profile or a.cloud_run_secret_refs or a.alongside
+                        or a.memory_mib is not None or a.reason or a.disk_mib is not None or a.min_free_gib is not None):
+                    return block('invalid protected tick')
+                return transport.tick()
+            if not a.label or not cmd:return block('protected command required')
+            if a.kind=="parallel":
+                if (not a.alongside or not a.alongside.isdigit() or a.memory_mib is None or a.disk_mib is None
+                        or not a.reason or a.request_id or a.review_profile or a.cloud_run_secret_refs or a.min_free_gib is not None):
+                    return block('invalid protected parallel submission')
+                primary=transport.snapshot()["tasks"].get(a.alongside)
+                if not primary:return block('protected primary unavailable')
+                opts=tuple(map(os.fsencode,(a.reason,str(a.memory_mib),a.alongside,rt.identity(primary))))
+                return transport.submit("parallel",a.label,cmd,a.disk_mib,ad.THRESHOLDS.extra_unit_reserve_gib,
+                                        env=transport.payload_environment(),parallel_options=opts)
+            if (a.kind not in ad.GROUP or a.alongside or a.memory_mib is not None or a.reason
+                    or (a.cloud_run_secret_refs and a.kind!="deploy") or (a.review_profile and a.kind!="review")):
+                return block('invalid protected route')
+            disk=a.disk_mib if a.disk_mib is not None else ad.DEFAULT_DISK[a.kind]
+            floor=a.min_free_gib if a.min_free_gib is not None else ad.DEFAULT_FLOOR[a.kind]
+            return transport.submit(a.kind,a.label,cmd,disk,float(floor),a.request_id,a.review_profile or "",
+                                    a.cloud_run_secret_refs,env=transport.payload_environment(a.cloud_run_secret_refs))
+        except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,IndexError,ImportError,subprocess.SubprocessError,rt.Deferred):
+            return block('protected delivery held')
+    if _opaque is None and a.kind!="freeze-build":
+        try:
+            rt.activate_protected_fixture_observer()
+            if getattr(rt.SOURCE_DELIVERY,"endpoint",None) is not None and hasattr(rt.SOURCE_DELIVERY.endpoint,"raw_worker_allowed"):
+                if a.kind not in ("audit","freeze-build","v2-run",*RUN_KINDS.values()):
+                    return block('explicit protected submission required')
+                if a.kind in ("v2-run",*RUN_KINDS.values()):rt.SOURCE_DELIVERY.endpoint.raw_worker_allowed(a,cmd)
+        except (RuntimeError,ValueError,OSError,TypeError,KeyError,AttributeError,IndexError,ImportError,rt.Deferred):
+            return block('protected observation held')
     worker=a.kind=='v2-run' or a.kind in RUN_KINDS.values()
     if ((worker and (a.config_digest!=rt.config_digest()
                      or not rt.config_options_current(argv[:split])))
@@ -173,6 +249,41 @@ def main():
     if a.review_profile and (a.kind not in ('review','v2-run') or (a.kind=='v2-run' and a.job_class!='review') or not ad.readonly_command(cmd)):return block('readonly review profile requires approved direct Codex argv')
     if a.review_profile and a.request_id:return block('combined keyed/profile intake not supported in pilot')
     if a.parked and a.kind!='v2-run':return block('parked marker only valid in v2 worker')
+    if a.fixture_opaque or a.fixture_opaque_worker or a.fixture_opaque_tick:
+        # Explicit source-only feature gate. Default/installed never import
+        # this optional crypto module or authorize arbitrary commands.
+        if (rt.INSTALLED or _opaque is not None
+                or sum((a.fixture_opaque,a.fixture_opaque_worker,a.fixture_opaque_tick))!=1
+                or a.alongside
+                or a.reason or a.memory_mib or a.config_digest):
+            return block('isolated payload fixture unavailable')
+        if a.fixture_opaque:
+            if (a.kind not in ad.GROUP or a.job_class or a.token or a.parked or not a.label
+                    or (a.kind=='deploy')!=bool(a.cloud_run_secret_refs) or digest
+                    or not ad.valid_estimates(a.kind,a.disk_mib,a.min_free_gib)):
+                return block('invalid fixture submission')
+        elif a.fixture_opaque_worker:
+            if (a.kind!='v2-run' or a.job_class not in ad.GROUP or not a.token
+                    or not ad.TOKEN.fullmatch(a.token) or a.label or cmd or a.request_id
+                    or a.review_profile or digest or a.cloud_run_secret_refs
+                    or not ad.valid_estimates(a.job_class,a.disk_mib,a.min_free_gib)):
+                return block('invalid fixture worker')
+        elif (a.kind!='audit' or a.job_class or a.token or a.parked or a.label or cmd
+                or a.request_id or a.review_profile or digest or a.cloud_run_secret_refs
+                or a.disk_mib is not None or a.min_free_gib is not None):
+            return block('invalid fixture tick')
+        try:
+            import resource_payload_fixture as payload
+            spec=(a.token,a.job_class,a.disk_mib,a.min_free_gib,a.parked is not None) if a.fixture_opaque_worker else None
+            fixture=payload.SourceFixture(rt,ad,worker_spec=spec)
+            if a.fixture_opaque:
+                return fixture.submit(a.kind,a.label,cmd,a.disk_mib,a.min_free_gib,a.request_id,
+                                      a.review_profile or "",a.cloud_run_secret_refs)
+            if a.fixture_opaque_tick:
+                return fixture.tick()
+            return fixture.worker(a.token,main,a.job_class,a.disk_mib,a.min_free_gib,a.parked is not None)
+        except (ImportError,RuntimeError,TypeError,ValueError,OSError,KeyError,AttributeError,IndexError,subprocess.SubprocessError):
+            return block('isolated payload held')
     if a.kind=='audit':
         if cmd:ap.error('audit takes no command')
         if log_is_configured():
@@ -191,11 +302,13 @@ def main():
     if a.kind=='v2-run':
         launch_cmd=cmd
         if digest is not None:
-            if any(cloud_run.CREDENTIAL.search(x) for x in cmd):
+            # Legacy source raw compatibility only. Authenticated opaque
+            # Cloud Run routes retain the actual typed option contract.
+            if _opaque is None and not rt.INSTALLED and any(cloud_run.CREDENTIAL.search(x) for x in cmd):
                 return block('credential-like argument rejected; use secure runtime retrieval')
             try:
                 filename=cloud_run.check_command(cmd)
-                observed, option=cloud_run.read_bindings(filename,pathlib.Path.cwd())
+                observed, option=cloud_run.read_bindings(filename,pathlib.Path.cwd(),protected=_opaque is not None)
             except ValueError as e:
                 return block(str(e))
             if observed!=digest:
@@ -216,12 +329,14 @@ def main():
                     if retry is None:
                         rt.ensure_current_config()
                         s=rt.state();k,t=ad.own(s,kind,token)
+                        if t.get('_protected_delivery') and _opaque is None:return block('protected worker activation required')
                         if rt.config_digest() is not None and rt.words(t)[1:]!=sys.argv[1:]:
                             return block('configured worker argv mismatch')
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib):return block('v2 arguments mismatch')
                         if pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 cwd mismatch')
                         recovery.recover_locked()
                         s=rt.state();k,t=ad.own(s,kind,token)
+                        if t.get('_protected_delivery') and _opaque is None:return block('protected worker activation required')
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib) or pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 identity changed after recovery')
                         if (digest is not None or rt.config_digest() is not None) and rt.words(t)[1:]!=sys.argv[1:]:
                             return block('Cloud Run reference worker argv mismatch' if digest is not None else 'configured worker argv mismatch')
@@ -254,6 +369,11 @@ def main():
                                 return None
                             # No retry around supervise: once launched, even exit 75 is final.
                             filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
+                            if _opaque is not None:
+                                if digest:launch_cmd=_opaque.deploy_launch(launch_cmd)
+                                filters.update(exec_env={**_opaque.execution_environment(),
+                                    **({os.fsencode(x):os.fsencode(y) for x,y in cloud_run.SDK_ENV.items()} if digest else {})},quiet_child=True,
+                                    diagnostic_capture=_opaque.diagnostics())
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
                             def verify_payload_identity():
                                 current_id,current=ad.own(rt.state(),kind,token)
@@ -264,6 +384,9 @@ def main():
                                         or pathlib.Path(current['path']).resolve()!=pathlib.Path.cwd().resolve()
                                         or rt.words(current)!=rt.words(t)):
                                     raise rt.Deferred('native launch attempt changed before spawn')
+                                if _opaque is not None:
+                                    try:_opaque.claim()
+                                    except (RuntimeError,ValueError,TypeError,OSError,KeyError,AttributeError):raise rt.Deferred('protected payload claim held') from None
                             result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,verify_payload_identity=verify_payload_identity,**filters)
                             if receipt is not None:
                                 try:waiting.mark(receipt,'terminal',None,result=result)
@@ -287,6 +410,7 @@ def main():
                 # Both slots must be clear for a new standalone job.
                 rt.check_lease("heavy"); rt.check_lease("extra")
                 s=rt.state(); k,t=rt.own(s,group,a.token)
+                if t.get('_protected_delivery') and _opaque is None:return block('protected worker activation required')
                 if rt.config_digest() is not None and rt.words(t)[1:]!=sys.argv[1:]:
                     return block('configured worker argv mismatch')
                 if rt.other(s,k):return rt.refuse('other job active; defer later job rather than interrupt existing work')
@@ -298,7 +422,10 @@ def main():
                     if pressure==4 or HOST.disk_free_bytes()/2**30<ad.THRESHOLDS.local_free_gib:return 'critical pressure or capacity'
                     return None
                 return rt.supervise(cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=set())
+    if not rt.source_legacy_available():return block('protected submission required')
     if not a.label:ap.error('--label required')
+    # Historical isolated source raw fixture only; installed submissions
+    # always use protected delivery or HOLD regardless of payload text.
     if any(cloud_run.CREDENTIAL.search(x) for x in [a.label,a.reason or '',*cmd]):
         return block('credential-like argument rejected; use secure runtime retrieval')
     if a.cloud_run_secret_refs:

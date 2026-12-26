@@ -18,6 +18,39 @@ jobs:
           python-version: '3.14'
       - name: Regression suite (isolated HOME)
         run: ./run-tests.sh
+      - name: Isolated custody source tests (hash-pinned binary wheels)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(id -u)" -ne 0
+          umask 077
+          lab="$(mktemp -d "$RUNNER_TEMP/pueue-custody.XXXXXXXX")"
+          trap 'rm -rf -- "$lab"' EXIT
+          mkdir "$lab/wheels"
+          python3 -I -B - "$PWD" <<'PYTHON'
+          import sys
+          sys.path.insert(0, sys.argv[1])
+          from resource_package import target_ok
+          target_ok()
+          PYTHON
+          python3 -I -B -m venv "$lab/venv"
+          "$lab/venv/bin/python" -I -B -m pip --isolated download \
+            --disable-pip-version-check --no-cache-dir --index-url https://pypi.org/simple \
+            --timeout 20 --retries 2 --only-binary=:all: --require-hashes --no-deps \
+            --dest "$lab/wheels" -r requirements-encryption-macos-arm64.txt
+          "$lab/venv/bin/python" -I -B -m pip --isolated install \
+            --disable-pip-version-check --no-index --no-cache-dir --only-binary=:all: --require-hashes --no-deps \
+            --find-links "$lab/wheels" -r requirements-encryption-macos-arm64.txt
+          "$lab/venv/bin/python" -I -B -m pip --isolated check
+          "$lab/venv/bin/python" -I -B - "$PWD" <<'PYTHON'
+          import importlib.metadata, sys
+          sys.path.insert(0, sys.argv[1])
+          from resource_package import WHEELS
+          for wheel in WHEELS.values():
+              assert importlib.metadata.version(wheel["name"]) == wheel["version"]
+          PYTHON
+          PATH="$lab/venv/bin:$PATH" ./run-custody-tests.sh
   native-pueue:
     runs-on: macos-15
     timeout-minutes: 5
@@ -55,3 +88,7 @@ jobs:
           python3 -B tools/native-pueue-cloud-run-refs.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
           python3 -B tools/native-pueue-migration.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
           python3 -B tools/native-pueue-config.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
+          /usr/bin/cc -std=c11 -pedantic -Wall -Wextra -Werror \
+            native/test-custody-fixture-birth.c -o "$bin_dir/custody-fixture-birth"
+          python3 -B tools/native-pueue-custody-contract.py --pueue "$bin_dir/pueue" \
+            --pueued "$bin_dir/pueued" --birth-probe "$bin_dir/custody-fixture-birth"
