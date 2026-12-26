@@ -60,8 +60,10 @@ provider remains unavailable. The legacy execution path is unchanged.
 
 “Dedicated Keychain” means the existing macOS user's application-specific
 items, not changing the system/default keychain or creating a new database
-password. The preferred next design is the Data Protection Keychain plus an
-explicit application-specific access group, not a team-wide shared group.
+password. The OSS primary feasibility route is user-scoped file-based Keychain
+with exact ACL and dedicated native launcher authority (see experiment below).
+The Data Protection Keychain with an explicit application access group is a
+separate optional route, held until verified provisioning; neither is shipped.
 Use the dedicated native signed host in a supported user context with a
 provisioning profile that authorizes its exact application identity and access
 group. Do not use ordinary Python as the entitled peer. No synchronizing items
@@ -169,3 +171,69 @@ floor, boot/queue IDs, incarnation and non-Pueue history are synthetic; only
 local child file/process and Pueue task observations are native. The fixture
 does not switch an installation, sign anything, touch the existing queue,
 or inspect a credential.
+
+## OSS alternative: disposable hosted file-based ACL experiment
+
+An Apple Developer account is not required to build the isolated ad-hoc
+A, B and C executables in this experiment. This is not a proof that such an
+identity can be deployed or upgraded without reauthorization. Apple describes
+ad-hoc designated requirements as specific to the executable version in
+[TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+The separate GitHub-hosted macOS job is the only intended execution environment.
+GitHub-hosted standard runners are normally free for this public repository
+([GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions));
+private repositories and other runner classes can have different pricing.
+Never run its mutating fixture on a real user Mac, a self-hosted runner or an
+installed service. The runner is discarded even on timeout/failure.
+
+The fixture creates one explicitly named private file-based Keychain; no
+existing user Keychain is opened for item reads or writes, and there is no
+default-keychain or search-list lookup fallback. Legacy file-based items do
+not sync through iCloud. Before creating the disposable database it records
+the default/search-list metadata, because creation may alter that list;
+it restores and verifies both the exact original default and ordered list
+immediately after creation and again after deleting the fixture. If the
+metadata cannot be established or restored, this is a failure. The fixture
+does not modify the contents of existing Keychains.
+
+Actual non-interactive Security.framework reads by A must work. B is separately
+ad-hoc signed and must be rejected by the OS when launched at its own path
+and when replacing A's path, even with the **same** signing identifier.
+Separately built C has a different signing identifier and is a controls-only
+negative case. All three must have distinct code hashes and designated
+requirements, not just different paths. A must still work after restoration. The source
+checks that extra, empty, ambiguous and missing decrypt ACL structure is
+rejected; an initially empty ACL and locked state are also checked against
+actual OS denial. Separately the experiment attempts to revoke the same
+previously readable disposable item, requiring a fresh A process to be
+denied. If explicit non-interactive revocation is unavailable, that gate
+remains HOLD (no UI or broad trust fallback). Missing item is a different result than denied. Password
+and independent generation keys exist only in native memory; children
+receive public fixture ciphertext over a private input pipe. The old and
+new generations are read and checked in separate fresh child processes.
+This verifies coexistence and readability, not durable anti-rollback or a
+trusted monotone floor.
+The one-block comparison is a test-only challenge, **not** an encryption
+design or replacement for the existing AEAD format. No secret value or raw
+OS diagnostic is returned. Normal cleanup removes only the disposable
+database and its temporary fixture directory.
+
+This is a platform capability experiment, not sufficient attestation of
+an arbitrary installed ACL. The exported trusted-application path is not
+a signing identity. Even if this job is green, an installed native launcher
+must later enforce the fixed manifest, code hash/designated requirement,
+actual peer audit token/PID birth, private descriptor and fixed child
+runtime and script entry point. A new ad-hoc binary must require explicit
+reauthorization, while preserving old keys and the independent epoch floor.
+Never trust broad interpreter or all-app access. Do not expose raw-key
+retrieval to arbitrary callers or pass the custody descriptor into the
+payload. Locked, missing, unexpected, revoked or ambiguous state must
+remain HOLD; no plaintext fallback.
+
+File-based ACL and ad-hoc signatures do not defend against hostile same-UID
+code controlling the process, privileged/root access, compromised native
+launcher or memory extraction. Keychain Services legacy APIs are deprecated;
+the feasibility result is OS/version-specific. The existing disabled
+readers, standard installation, raw-default mode and package remain unchanged.
+An unsuccessful or unobserved hosted job is a HOLD, not evidence of an OS
+security defect or acceptance of real custody.
