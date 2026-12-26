@@ -368,7 +368,7 @@ class NativeDelivery:
         import resource_cloud_run as cloud_run
         cmd=list(map(os.fsdecode,payload.argv))
         filename=cloud_run.check_command(cmd)
-        digest,_=cloud_run.read_bindings(filename,Path(os.fsdecode(payload.cwd)))
+        digest,_=cloud_run.read_bindings(filename,Path(os.fsdecode(payload.cwd)),protected=True)
         return digest
 
     def virtual(self,token,ctx,payload):
@@ -740,6 +740,7 @@ class NativeDelivery:
             lane=self.lane();lane.verify_release(bound)
             attempt=waiting.native_attempt(row["status"])
             if attempt is None or self.observed!=(bound.native,attempt):raise reject()
+            self.bind_worker_environment(ctx,row)
             lane.enter(bound,attempt)
             self.ctx,self.payload,self.bound,self.prepared,self.attempt=ctx,payload,bound,payload,attempt
         self.rt.ensure_current_config();os.chdir(payload.cwd)
@@ -747,6 +748,10 @@ class NativeDelivery:
         if route=="parallel":
             return runpy.run_path(str(Path(__file__).resolve().parent/"resource-parallel"))["main"](self)
         return main(self)
+
+    def bind_worker_environment(self,ctx,row):pass
+    def verify_worker_environment(self,row):pass
+    def execution_environment(self):return self.prepared.env
 
     def deploy_launch(self,argv):
         return self.endpoint.deploy_launch(argv,self.prepared,self.ctx)
@@ -791,6 +796,7 @@ class NativeDelivery:
     def claim(self):
         self.rt.ensure_current_config()
         row=self.project()
+        self.verify_worker_environment(row)
         if self.bound.context!=self.ctx or self.policy_digest()!=self.ctx.policy:raise reject()
         if self.ctx.route=="park":
             import resource_park as park

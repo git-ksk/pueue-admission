@@ -16,7 +16,8 @@ owner, child-controlled output/files, or full rollback by that same owner.
   directories, socket/PID and config identity); no ambient/default queue.
 - Fixed private root under the selected state directory:
   resource-protected-v1, with the pre-created envelopes, diagnostics and
-  custody subdirectories (0700). It is not created or repaired by the reader.
+  custody subdirectories (0700), plus output-control and output-exports
+  (0700) for the existing v5 retention controls. It is not created or repaired by the reader.
   Its custody directory contains the fixed executable keychain-direct, the
   dedicated queue.keychain-db, and an owner-only operations.lock.
 - The explicit owner activation file resource-protected-delivery-v1.json
@@ -69,9 +70,13 @@ owner, child-controlled output/files, or full rollback by that same owner.
 Installed new resource-submit operations, including durable keyed, direct,
 readonly, deploy/reference and parallel, select the verified protected
 transport or return a fixed HOLD before native add. The existing
-environment allowlist and default HOME/PATH are preserved byte-for-byte,
-as are final authorization, config, route, queue, reservation, gate,
-admission and lease checks. The existing typed Cloud Run reference option
+environment allowlist and default HOME/PATH are preserved byte-for-byte.
+Ordinary protected children also retain the verified Pueue-added PUEUE_GROUP
+and PUEUE_WORKER_ID (exact native row and worker values); Cloud Run references
+retain the old explicit SDK environment filtering (Pueue 4.0.5
+[spawn implementation](https://github.com/Nukesor/pueue/blob/v4.0.5/pueue/src/daemon/process_handler/spawn.rs)).
+Final authorization, config, route, queue, reservation, gate, admission and
+lease checks remain unchanged. The existing typed Cloud Run reference option
 contract still applies; arbitrary unsupported flags do not become valid
 because payloads are encrypted. A valid payload is not rejected just
 because a secret-like string occurs in label, command, allowlisted
@@ -79,10 +84,21 @@ environment, reason or a syntactically valid request ID. Native delivery
 uses the fixed label/worker/opaque token, neutral cwd/env, keyed aliases,
 authenticated metadata, encrypted payload and bounded encrypted diagnostics.
 There is no plaintext fallback on missing key, lock or ambiguous item.
+The existing v5 output capture, owner-private export/prune service, and
+16 KiB per-stream, 7-day expiry, 32 MiB budget are connected under the
+fixed endpoint. Missing/changed output settings suppress persistence without
+altering quiet child exit handling. Issuing terminal-bound grants and actual
+export/prune lifecycle remain owner acceptance conditions; no automatic deletion.
 Raw manual park submission in an installed environment is HOLD; use
 resource-submit with the existing stable request-id contract. Previously
 registered legacy raw work may drain only through its existing exact
 worker/registry checks; it is not re-encrypted or silently re-registered.
+The protected extra route still requires the exact legacy managed heavy-run
+primary and heavy lease. Protected v2 heavy remains exclusive; no widening
+of the primary proof is performed. After the legacy primary drains, the
+new protected producer cannot yet create an equivalent opaque old-slot primary:
+this is a **release blocker** for independent new parallel work, requiring a
+separate design preserving existing old-slot/lease semantics.
 The historical isolated source fixtures retain their raw compatibility
 constraints for regression testing; they are not installed activation.
 

@@ -117,7 +117,7 @@ def main(_opaque=None):
                 result=rt.supervise(a.command,'extra',fd,gate,monitor,k,rt.identity(t),
                          final_check=lambda:conflict(a,cwd,established=True),
                          admitted_leases={rt.lease_path('heavy').name},payload_identity=receipt,
-                         verify_payload_identity=verify_payload_identity,exec_env=_opaque.prepared.env,
+                         verify_payload_identity=verify_payload_identity,exec_env=_opaque.execution_environment(),
                          quiet_child=True,diagnostic_capture=_opaque.diagnostics(),protected_parallel=True)
                 try:waiting.mark(receipt,'terminal',None,result=result)
                 except (OSError,ValueError,rt.Deferred):print('WAIT RECEIPT RECONCILIATION REQUIRED',file=sys.stderr,flush=True)

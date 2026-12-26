@@ -62,8 +62,9 @@ def _unique_object(pairs):
     return obj
 
 
-def read_bindings(filename, cwd):
-    """Return a digest of exact file bytes and a normalized SDK option."""
+def read_bindings(filename, cwd, *, protected=False):
+    """Exact typed references; legacy source raw fixture compatibility only."""
+    if type(protected) is not bool:raise ValueError('invalid Cloud Run reference mode')
     try:
         root = ROOT.resolve(strict=True)
         if root.is_relative_to(cwd.resolve(strict=True)):
@@ -98,7 +99,7 @@ def read_bindings(filename, cwd):
             name, secret, version = item['name'], item['secret'], item['version']
             if (not re.fullmatch(r'[A-Z_][A-Z0-9_]{0,127}', name) or name in refs
                     or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,254}', secret)
-                    or KEY_SHAPED.fullmatch(secret)
+                    or (not protected and KEY_SHAPED.fullmatch(secret))
                     or not re.fullmatch(r'latest|[1-9][0-9]{0,18}', version)):
                 raise ValueError
             refs[name] = secret + ':' + version

@@ -140,3 +140,90 @@ class ProtectedPayloadTests(unittest.TestCase):
             for label in ("plain","password=fixture-only"):
                 with self.assertRaisesRegex(rt.Deferred,"protected submission with request-id required"):
                     park.register("unit",label,512,10,["true"])
+
+    def test_key_shaped_reference_name_only_protected_mode_accepts(self):
+        import hashlib,json
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)/"refs";root.mkdir(mode=0o700)
+            cwd=Path(folder)/"work";cwd.mkdir(mode=0o700)
+            manifest=root/"project.region.service.json"
+            raw=json.dumps({"env":[{"name":"WORKER_TOKEN","secret":"sk-abcdefghijkl","version":"1"}]}).encode()
+            manifest.write_bytes(raw);manifest.chmod(0o600)
+            with patch.object(cloud_run,"ROOT",root):
+                with self.assertRaises(ValueError):cloud_run.read_bindings(manifest.name,cwd)
+                self.assertEqual(cloud_run.read_bindings(manifest.name,cwd,protected=True),
+                    (hashlib.sha256(raw).hexdigest(),"--update-secrets=WORKER_TOKEN=sk-abcdefghijkl:1"))
+                manifest.write_bytes(raw.replace(b'"1"',b'"invalid"'))
+                with self.assertRaises(ValueError):cloud_run.read_bindings(manifest.name,cwd,protected=True)
+
+    def test_verified_native_metadata_preserved_only_for_ordinary_worker(self):
+        from types import SimpleNamespace
+        endpoint=object.__new__(protected.InstalledEndpoint)
+        transport=object.__new__(protected.InstalledTransport)
+        transport.endpoint=endpoint
+        transport.prepared=Payload((b"true",),b"/synthetic",{
+            b"HOME":b"/synthetic",b"PATH":b"/usr/bin",b"LANG":b"token=\xff"},b"label")
+        ctx=SimpleNamespace(route="direct",native_group="unit")
+        row={"envs":{"PUEUE_GROUP":"unit","PUEUE_WORKER_ID":"3","OTHER":"neutral"}}
+        parent={b"PUEUE_GROUP":b"unit",b"PUEUE_WORKER_ID":b"3",b"EXTRA_SECRET":b"not-allowed"}
+        with patch.object(os,"environb",parent):
+            transport.ctx=ctx
+            transport.bind_worker_environment(ctx,row)
+            self.assertEqual(transport.execution_environment(),{
+                **transport.prepared.env,b"PUEUE_GROUP":b"unit",b"PUEUE_WORKER_ID":b"3"})
+            transport.verify_worker_environment(row)
+            with self.assertRaises(PayloadUnavailable):
+                transport.verify_worker_environment({"envs":{**row["envs"],"PUEUE_WORKER_ID":"4"}})
+            cloud=SimpleNamespace(route="cloud-run",native_group="heavy")
+            transport.ctx=cloud
+            transport.bind_worker_environment(cloud,{})
+            self.assertEqual(transport.execution_environment(),transport.prepared.env)
+
+    def test_installed_output_only_existing_bounded_policy_not_legacy_fallback(self):
+        endpoint=object.__new__(protected.InstalledEndpoint)
+        endpoint.verify=Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            endpoint.root=Path(folder)
+            with self.assertRaises((OSError,PayloadUnavailable)):endpoint.output_settings()
+            control=endpoint.root/"output-control";control.mkdir(mode=0o700)
+            exports=endpoint.root/"output-exports";exports.mkdir(mode=0o700)
+            policy,c,e,_=endpoint.output_settings()
+            self.assertEqual((policy.ttl,policy.budget,c,e),(7*86400,32*1024*1024,control,exports))
+            control.rename(endpoint.root/"old-control")
+            control.mkdir(mode=0o700)
+            with self.assertRaises(PayloadUnavailable):endpoint.output_settings()
+
+    def test_deny_only_freeze_and_revoke_do_not_need_unlocked_custody(self):
+        with patch.object(rt,"INSTALLED",True),patch.object(rt,"activate_protected_fixture_observer",
+                side_effect=rt.Deferred("locked")) as activate, \
+             patch.object(rt,"Gate",return_value=contextlib.nullcontext()) as gate, \
+             patch.object(park.markers,"ensure_frozen") as freeze, \
+             patch.object(park,"read",return_value={"7":{"phase":"parked","authorized":True}}), \
+             patch.object(park,"save") as save, \
+             contextlib.redirect_stdout(io.StringIO()):
+            for args in (["freeze"],["revoke","7"]):
+                with patch.object(sys,"argv",["resource-park",*args]):park.main()
+            activate.assert_not_called()
+            self.assertEqual(gate.call_count,2)
+            freeze.assert_called_once()
+            save.assert_called_once_with("7",{"phase":"revoked","authorized":False})
+
+    def test_recovery_inspection_activates_verified_observer_before_state(self):
+        import resource_recovery as recovery
+        sequence=[]
+        with patch.object(recovery,"_journal_exists",return_value=False), \
+             patch.object(recovery,"_read_lease",return_value=(None,b"synthetic")), \
+             patch.object(rt,"activate_protected_fixture_observer",side_effect=lambda:sequence.append("observer")), \
+             patch.object(rt,"state",side_effect=lambda:sequence.append("state") or {}), \
+             patch.object(recovery,"snapshot",return_value={}), \
+             patch.object(recovery,"_assessment",return_value={"status":"candidate","reason":"synthetic",
+                                                               "evidence":{"task":"7"}}):
+            self.assertEqual(recovery.inspect("a"*32),{"status":"observed","reason":"synthetic","task":"7"})
+        self.assertEqual(sequence,["observer","state"])
+
+    def test_exclusive_v2_primary_is_not_widened_to_legacy_parallel(self):
+        with patch.object(rt,"valid",return_value=True),patch.object(rt,"route",return_value="v2"), \
+             patch.object(rt,"lease_path",side_effect=AssertionError("must not open primary lease")):
+            row={"group":"heavy","status":{"Running":{}},"created_at":"birth","_protected_delivery":"a"*32}
+            with self.assertRaisesRegex(rt.Deferred,"parallel not admitted"):
+                rt.primary({"tasks":{"7":row}},"7","birth","/synthetic")

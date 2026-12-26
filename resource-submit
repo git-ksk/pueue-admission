@@ -225,7 +225,7 @@ def main(_opaque=None):
                                     a.cloud_run_secret_refs,env=transport.payload_environment(a.cloud_run_secret_refs))
         except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,IndexError,ImportError,subprocess.SubprocessError,rt.Deferred):
             return block('protected delivery held')
-    if _opaque is None:
+    if _opaque is None and a.kind!="freeze-build":
         try:
             rt.activate_protected_fixture_observer()
             if getattr(rt.SOURCE_DELIVERY,"endpoint",None) is not None and hasattr(rt.SOURCE_DELIVERY.endpoint,"raw_worker_allowed"):
@@ -308,7 +308,7 @@ def main(_opaque=None):
                 return block('credential-like argument rejected; use secure runtime retrieval')
             try:
                 filename=cloud_run.check_command(cmd)
-                observed, option=cloud_run.read_bindings(filename,pathlib.Path.cwd())
+                observed, option=cloud_run.read_bindings(filename,pathlib.Path.cwd(),protected=_opaque is not None)
             except ValueError as e:
                 return block(str(e))
             if observed!=digest:
@@ -371,7 +371,7 @@ def main(_opaque=None):
                             filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
                             if _opaque is not None:
                                 if digest:launch_cmd=_opaque.deploy_launch(launch_cmd)
-                                filters.update(exec_env={**_opaque.prepared.env,
+                                filters.update(exec_env={**_opaque.execution_environment(),
                                     **({os.fsencode(x):os.fsencode(y) for x,y in cloud_run.SDK_ENV.items()} if digest else {})},quiet_child=True,
                                     diagnostic_capture=_opaque.diagnostics())
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))

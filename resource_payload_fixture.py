@@ -934,6 +934,9 @@ class SourceFixture:
                 raise reject()
         return p
 
+    def execution_environment(self):
+        return self.prepared.env
+
     def _fixture_ref_digest(self,p):
         import resource_cloud_run as cloud_run
         from pathlib import Path
@@ -945,7 +948,7 @@ class SourceFixture:
         # The exact fixture command and typed reference option validation
         # are the authorization boundary, not substring heuristics.
         filename=cloud_run.check_command(cmd)
-        digest,_=cloud_run.read_bindings(filename,Path(os.fsdecode(p.cwd)))
+        digest,_=cloud_run.read_bindings(filename,Path(os.fsdecode(p.cwd)),protected=True)
         return digest
 
     def _validate_context(self,ctx,row):

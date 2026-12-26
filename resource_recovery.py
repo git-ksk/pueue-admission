@@ -125,6 +125,7 @@ def inspect(token):
     try:
         if _journal_exists(token):return _hold('emergency_or_recovery_journal_present')
         _,raw=_read_lease(path)
+        rt.activate_protected_fixture_observer()
         result=_assessment(path,raw,rt.state(),snapshot())
         # A journal appearing after the sample is still a hold.
         if _journal_exists(token):return _hold('emergency_or_recovery_journal_present')

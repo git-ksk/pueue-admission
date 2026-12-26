@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 from resource_delivery import ConfiguredEndpoint,NativeDelivery
 from resource_keychain import DirectKeychainCustody
@@ -75,6 +76,34 @@ class InstalledEndpoint(ConfiguredEndpoint):
     def payload_allowed(self,payload,ctx):
         return super().payload_allowed(payload,ctx) and {b"HOME",b"PATH"}<=set(payload.env)
 
+    def output_settings(self):
+        from resource_output import OutputPolicy,ensure_dir
+        self.verify()
+        control=ensure_dir(self.root/"output-control")
+        exports=ensure_dir(self.root/"output-exports")
+        def identity(path):
+            st=path.lstat()
+            return st.st_dev,st.st_ino,st.st_uid,st.st_mode
+        pin=(identity(control),identity(exports))
+        if getattr(self,"_output_pin",pin)!=pin:raise reject()
+        self._output_pin=pin
+        # Existing v5 allocation/TTL, no automatic eviction or raw output.
+        return OutputPolicy(),control,exports,time.time
+
+    def worker_metadata(self,ctx,row):
+        # Pueue v4.0.5 spawn.rs injects exactly these native metadata
+        # values and saves them into the task's envs on start.
+        if ctx.route=="cloud-run":return {}
+        envs=row.get("envs")
+        group=ctx.native_group
+        worker=envs.get("PUEUE_WORKER_ID") if type(envs) is dict else None
+        if (type(envs) is not dict or envs.get("PUEUE_GROUP")!=group
+                or type(worker) is not str or not re.fullmatch(r"0|[1-9][0-9]{0,9}",worker)):
+            raise reject()
+        values={b"PUEUE_GROUP":os.fsencode(group),b"PUEUE_WORKER_ID":os.fsencode(worker)}
+        if any(os.environb.get(k)!=v for k,v in values.items()):raise reject()
+        return values
+
     def legacy_preflight(self,kind,label,cmd,cwd):
         # Existing raw workers may drain; no new raw registration.
         raise reject()
@@ -112,6 +141,15 @@ class InstalledTransport(NativeDelivery):
 
     def payload_environment(self,cloud_refs=False):
         return self.endpoint.environment(cloud_refs)
+
+    def bind_worker_environment(self,ctx,row):
+        self._worker_metadata=self.endpoint.worker_metadata(ctx,row)
+
+    def verify_worker_environment(self,row):
+        if self.endpoint.worker_metadata(self.ctx,row)!=self._worker_metadata:raise reject()
+
+    def execution_environment(self):
+        return {**self.prepared.env,**self._worker_metadata}
 
 
 def activate(rt,ad,worker_spec=None):
