@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,42 @@ class Release(unittest.TestCase):
             self.assertFalse(binary.is_symlink())
             self.assertEqual(state.read_bytes(), b"unchanged")
             self.assertEqual(resource_config.load_config(home), cfg)
+
+    def test_protected_activation_presence_fences_all_switches(self):
+        # Synthetic private legacy generations only, no daemon or actual
+        # Keychain. Contents and entry type do not weaken denial evidence.
+        for shape in ("marker","root","both","malformed","dangling-marker",
+                      "dangling-root","partial-root","unknown"):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as directory:
+                home=Path(directory).resolve()/"private"
+                install.manage("install",home)
+                link=home/".local/bin";old=link.resolve()
+                install.manage("upgrade",home);current=link.resolve()
+                state=home/".local/state";marker=state/"resource-protected-delivery-v1.json"
+                root=state/"resource-protected-v1"
+                if shape in ("marker","both","malformed"):marker.write_bytes(b"{}" if shape!="malformed" else b"invalid")
+                if shape in ("root","both"):root.mkdir(mode=0o700)
+                if shape=="dangling-marker":marker.symlink_to(state/"absent")
+                if shape=="dangling-root":root.symlink_to(state/"absent")
+                if shape=="partial-root":root.write_bytes(b"incomplete")
+                real_stat=os.stat
+                def observed(name,*args,**kwargs):
+                    if shape=="unknown" and name==marker.name and kwargs.get("dir_fd") is not None:
+                        raise PermissionError("synthetic unavailable observation")
+                    return real_stat(name,*args,**kwargs)
+                names=lambda p:set(x.name for x in p.iterdir())
+                before=(names(state),names(home/".local"),names(home/".local/admission-versions"))
+                with patch.object(install.os,"stat",side_effect=observed):
+                    for action,generation in (("upgrade",None),("rollback",old.name),("uninstall",None)):
+                        with self.subTest(action=action),self.assertRaisesRegex(ValueError,"protected state"):
+                            install.manage(action,home,generation)
+                        self.assertEqual(link.resolve(),current)
+                        self.assertEqual(before,(names(state),names(home/".local"),names(home/".local/admission-versions")))
+                    # Verified generations also run the actual offline
+                    # package guard before taking/writing any switch gate.
+                    with self.assertRaisesRegex(ValueError,"protected state"):
+                        with install.offline_package_guard(home):self.fail("protected switch admitted")
+                    self.assertEqual(before,(names(state),names(home/".local"),names(home/".local/admission-versions")))
 
     def test_installed_runtime_requires_active_private_namespace(self):
         with tempfile.TemporaryDirectory() as directory:

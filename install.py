@@ -83,11 +83,31 @@ def _state_timestamp(value):
     return datetime.datetime.fromisoformat(value)
 
 
+def require_unprotected_switch(state):
+    # Presence alone is denial evidence, including uninitialized activation,
+    # malformed contents or a dangling symlink. Never inspect key material.
+    identity=lambda st:(st.st_dev,st.st_ino,st.st_uid,st.st_mode)
+    try:
+        before=state.lstat()
+        private(state)
+        fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            if identity(os.fstat(fd))!=identity(before):raise ValueError("protected state directory changed")
+            for name in ("resource-protected-delivery-v1.json","resource-protected-v1"):
+                try:os.stat(name,dir_fd=fd,follow_symlinks=False)
+                except FileNotFoundError:continue
+                raise ValueError("unresolved or protected state; preserve compatible generation")
+            if identity(state.lstat())!=identity(before):raise ValueError("protected state directory changed")
+        finally:os.close(fd)
+    except OSError:
+        raise ValueError("protected state unavailable; preserve compatible generation") from None
+
+
 @contextlib.contextmanager
 def offline_package_guard(home):
     """Cooperative conservative fence; external producers still stop offline."""
     import resource_config as rc
-    state=home/".local/state";private(state)
+    state=home/".local/state";require_unprotected_switch(state)
     fds=[];held={}
     identity=lambda st:(st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink)
     def take(name,create=False):
@@ -127,6 +147,7 @@ def offline_package_guard(home):
                     raise ValueError("active manifest changed")
             return [identity(link.lstat()),identity(active.lstat()),identity(st),pkg.digest(raw),verified]
         def proof():
+            require_unprotected_switch(state)
             try:cfg=rc.load_config(home)
             except rc.ConfigError:raise ValueError("private configuration unavailable") from None
             if (cfg.is_default or cfg.paths.state_dir!=state or cfg.paths.bin_dir!=home/".local/bin"
@@ -254,6 +275,10 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
                 return
             if active is not None and action=="upgrade" and raw is None:
                 raise ValueError("verified package upgrade requires an explicit expected artifact")
+        if action not in ("install","doctor"):
+            # Also fence legacy-to-legacy package switches, before any
+            # staging, pending marker, or command-link mutation.
+            require_unprotected_switch(home/".local/state")
         if action=="rollback":
             if not re.fullmatch("[0-9a-f]{32}", generation or ""):
                 raise ValueError("specify the previously printed generation")
@@ -261,7 +286,8 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
             destination=verify(version)
         else:destination=None
         affected=raw is not None or active is not None or destination is not None
-        with (offline_package_guard(home) if affected and action!="install" else contextlib.nullcontext(lambda:None)) as recheck:
+        with (offline_package_guard(home) if affected and action!="install" else contextlib.nullcontext(
+                lambda: require_unprotected_switch(home/".local/state") if action!="install" else None)) as recheck:
             if action == "uninstall":
                 recheck()
                 if affected:

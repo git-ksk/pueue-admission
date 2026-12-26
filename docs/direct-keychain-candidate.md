@@ -33,7 +33,8 @@ owner, child-controlled output/files, or full rollback by that same owner.
   the fixed UID, 16 deployment bytes, exact dedicated Keychain and lock
   file paths. No developer membership is assumed; the exact locally signed
   binary (e.g. stable local/ad-hoc identity, subject to actual ACL acceptance)
-  is pinned by digest, signature verification, owner file/mode and identity
+  is compiled locally from the reviewed exact source, then pinned by
+  digest, signature verification, owner file/mode and identity
   before private execution. Source without the pins is inert. The native
   helper takes no item/path argv and uses only the explicitly selected
   file-based Keychain, no interactive UI or default search list.
@@ -62,8 +63,26 @@ owner, child-controlled output/files, or full rollback by that same owner.
   owner to verify the exact existing item, helper, namespace and continuity
   before authorizing the fixed helper again; no wildcard ACL grant or
   automatic Keychain unlock, password entry, ACL rewrite, or delete.
-  Actual onboarding, reconciliation tooling and macOS ACL acceptance are
-  **not** yet verified and are a separate release gate.
+  The disposable
+  #2945 test verified initial enrollment, noninteractive locked denial,
+  reopen, CAS rotation and old-reference continuity with no existing
+  Keychain changes. Reapproval of a different helper, reconciliation
+  tooling and actual installed onboarding remain unverified.
+
+- Owner activation is explicit and offline: stop scoped producers and
+  ticks, verify the exact installed package and dedicated endpoint,
+  prepare and check the private directories and pinned helper, enroll
+  and verify the fixed item and fresh key references while holding the
+  manager gate. Publish the exact 0600 marker atomically and durably only
+  after these checks; no overwrite or automatic recreation/rotation.
+  Verify activation and the matching endpoint before resuming any
+  authorized scoped producer. Failure or ambiguity is HOLD. The marker
+  or protected-root presence (including partial or malformed state)
+  independently fences package upgrade, rollback and uninstall, before
+  a compatible protected transition is implemented. Preserve the old
+  generation and entire state; never remove these markers or copy older
+  history just to enable an old executable. Package installation and
+  broader release packaging are separate acceptance steps.
 
 ## Submission and observation contracts
 
@@ -94,11 +113,14 @@ resource-submit with the existing stable request-id contract. Previously
 registered legacy raw work may drain only through its existing exact
 worker/registry checks; it is not re-encrypted or silently re-registered.
 The protected extra route still requires the exact legacy managed heavy-run
-primary and heavy lease. Protected v2 heavy remains exclusive; no widening
-of the primary proof is performed. After the legacy primary drains, the
-new protected producer cannot yet create an equivalent opaque old-slot primary:
-this is a **release blocker** for independent new parallel work, requiring a
-separate design preserving existing old-slot/lease semantics.
+primary and heavy lease. Ordinary existing CLI heavy submissions already
+produce v2-run and v2 heavy remains exclusive; neither the old nor the
+protected ordinary route supplies a new legacy heavy-run primary. This is
+the existing concurrency restriction, not a new #41 regression; no widening
+of primary proof is performed. Inventory any older or external native
+producers separately before migration. Adding a new opt-in protected primary
+for parallel use would require a separate approved design preserving the
+old-slot/lease contract; it is outside this change.
 The historical isolated source fixtures retain their raw compatibility
 constraints for regression testing; they are not installed activation.
 
@@ -106,10 +128,12 @@ constraints for regression testing; they are not installed activation.
 
 Current candidate: synthetic mocked provider and private-pipe tests, source
 entry parser/transport routing, existing envelope lineage and negative
-tests, compile-only native source checks. No actual dedicated Keychain
-was accessed or modified. A signed helper in an isolated disposable
-Keychain, real noninteractive read/lock/reapprove/rotate/old-key access,
-actual endpoint and Pueue execution, installed lifecycle, final full
+tests, compile-only native source checks. A separate disposable locally
+signed Keychain fixture (#2945, 8/8) verified fixed-item initialization,
+locked denial, reopen, CAS rotation and old-reference continuity,
+synthetic encrypted capture, unchanged default/search list and cleanup.
+No real credential or existing Keychain item was used. Actual installed
+endpoint and Pueue execution, installed lifecycle/reapproval, final full
 regression, independent review and release/package approval remain
 separate acceptance gates. No change to production install, daemon or
-queue is performed by these tests.
+queue was made.
