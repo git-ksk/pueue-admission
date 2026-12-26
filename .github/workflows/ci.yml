@@ -92,18 +92,3 @@ jobs:
             native/test-custody-fixture-birth.c -o "$bin_dir/custody-fixture-birth"
           python3 -B tools/native-pueue-custody-contract.py --pueue "$bin_dir/pueue" \
             --pueued "$bin_dir/pueued" --birth-probe "$bin_dir/custody-fixture-birth"
-  hosted-keychain-acl:
-    # One disposable experiment per reviewed PR head, not an additional push run.
-    if: github.event_name == 'pull_request'
-    # New disposable GitHub-hosted guest only; never a self-hosted/user Mac.
-    runs-on: macos-15
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Disposable file-based Keychain ACL enforcement
-        shell: bash
-        run: |
-          python3 -B -m unittest tools.test_hosted_keychain_fixture_gate tools.test_hosted_acl_monitor -v
-          ./tools/hosted-keychain-acl-fixture.sh

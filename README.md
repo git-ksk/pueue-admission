@@ -26,7 +26,7 @@ Run the regression suite in an isolated temporary home. It uses mocks and small 
 ./run-tests.sh
 ```
 
-The script creates a temporary HOME and removes it when tests exit. The separate `./run-custody-tests.sh` requires the exact hash-pinned binary dependencies in an isolated Python environment, runs the custody/delivery source tests and compiles the direct helper without accessing Keychain. GitHub Actions runs the same suite on hosted macOS runners. No live credentials, production state, or external AI service is required for the regression tests. Historical native custody/DPK/hosted ACL research is retained for evidence and regression only; it is not a shipping alternate runtime.
+The script creates a temporary HOME and removes it when tests exit. The separate `./run-custody-tests.sh` requires the exact hash-pinned binary dependencies in an isolated Python environment, runs the custody/delivery source tests and compiles the direct helper without accessing Keychain. GitHub Actions runs the same suite on hosted macOS runners. No live credentials, production state, or external AI service is required for the regression tests. Historical native custody/DPK research is retained for source evidence and regression only; it is not a shipping alternate runtime. The superseded hosted ACL experiment and its dedicated CI job have been removed from the current tree; its history is retained in Git.
 
 The separate [native Pueue restart check](docs/native-pueue-testing.md) uses a disposable daemon and verified Pueue 4.0.5 binaries. It checks the queue transitions that the admission design relies on; it is not full release acceptance.
 

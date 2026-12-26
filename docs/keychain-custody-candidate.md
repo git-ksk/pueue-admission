@@ -1,9 +1,14 @@
-# macOS custody candidate: source-only
+# Historical macOS custody candidate: source-only
 
-This is a disabled-by-default reader candidate for Stage 3. It does not
+This document preserves the earlier Stage 3 reader design and evidence;
+it is not the current activation guide. For the v0.1.1 protected
+delivery candidate, see [direct file-based Keychain](direct-keychain-candidate.md)
+and [owner setup](protected-setup.md).
+
+This was a disabled-by-default reader candidate for Stage 3. It does not
 enroll keys, change any ACL, install a helper, wire the runtime, alter the
-queue or history, or enable encrypted delivery. The currently installed
-provider remains unavailable. The legacy execution path is unchanged.
+queue or history, or enable encrypted delivery. That experimental reader remains unavailable for installed execution;
+this is not a description of the newer direct provider.
 
 - `resource_keychain.KeychainCustody` implements the three read-only custody
   methods over an explicitly supplied, already connected and authenticated
@@ -61,7 +66,7 @@ provider remains unavailable. The legacy execution path is unchanged.
 “Dedicated Keychain” means the existing macOS user's application-specific
 items, not changing the system/default keychain or creating a new database
 password. The OSS primary feasibility route is user-scoped file-based Keychain
-with exact ACL and dedicated native launcher authority (see experiment below).
+with exact ACL and dedicated native launcher authority (see historical summary below).
 The Data Protection Keychain with an explicit application access group is a
 separate optional route, held until verified provisioning; neither is shipped.
 Use the dedicated native signed host in a supported user context with a
@@ -172,87 +177,25 @@ local child file/process and Pueue task observations are native. The fixture
 does not switch an installation, sign anything, touch the existing queue,
 or inspect a credential.
 
-## OSS alternative: disposable hosted file-based ACL experiment
+## Retired experiment: disposable hosted file-based ACL
 
-An Apple Developer account is not required to build the isolated ad-hoc
-A, B and C executables in this experiment. This is not a proof that such an
-identity can be deployed or upgraded without reauthorization. Apple describes
-ad-hoc designated requirements as specific to the executable version in
-[TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
-The separate GitHub-hosted macOS job is the only intended execution environment.
-GitHub-hosted standard runners are normally free for this public repository
-([GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions));
-private repositories and other runner classes can have different pricing.
-Never run its mutating fixture on a real user Mac, a self-hosted runner or an
-installed service. The runner is discarded even on timeout/failure.
+The earlier disposable GitHub-hosted macOS capability experiment used
+separately ad-hoc signed executables to explore file-based Keychain ACL
+behavior. It initially stopped at a native timeout in two separate
+disposable guests; the blocking API and access/revocation guarantees
+were not established. A subsequent bounded diagnostic amendment recorded
+fixed progress categories without returning key material or raw diagnostics.
+This was platform feasibility research, not installed acceptance.
 
-The fixture creates one explicitly named private file-based Keychain; no
-existing user Keychain is opened for item reads or writes, and there is no
-default-keychain or search-list lookup fallback. Legacy file-based items do
-not sync through iCloud. Before creating the disposable database it records
-the default/search-list metadata, because creation may alter that list;
-it restores and verifies both the exact original default and ordered list
-immediately after creation and again after deleting the fixture. If the
-metadata cannot be established or restored, this is a failure. The fixture
-does not modify the contents of existing Keychains.
+The experiment, its dedicated monitor/gate tests and its separate hosted
+CI job have been retired from the current tree. Earlier source and evidence
+remain in Git history; no past timeout is reclassified as a successful
+ACL test. Do not rerun the retired fixture. The remaining source-only
+regression and isolated native Pueue checks are unchanged.
 
-Actual non-interactive Security.framework reads by A must work. B is separately
-ad-hoc signed and must be rejected by the OS when launched at its own path
-and when replacing A's path, even with the **same** signing identifier.
-Separately built C has a different signing identifier and is a controls-only
-negative case. All three must have distinct code hashes and designated
-requirements, not just different paths. A must still work after restoration. The source
-checks that extra, empty, ambiguous and missing decrypt ACL structure is
-rejected; an initially empty ACL and locked state are also checked against
-actual OS denial. Separately the experiment attempts to revoke the same
-previously readable disposable item, requiring a fresh A process to be
-denied. If explicit non-interactive revocation is unavailable, that gate
-remains HOLD (no UI or broad trust fallback). Missing item is a different result than denied. Password
-and independent generation keys exist only in native memory; children
-receive public fixture ciphertext over a private input pipe. The old and
-new generations are read and checked in separate fresh child processes.
-This verifies coexistence and readability, not durable anti-rollback or a
-trusted monotone floor.
-The one-block comparison is a test-only challenge, **not** an encryption
-design or replacement for the existing AEAD format. No secret value or raw
-OS diagnostic is returned. Normal cleanup removes only the disposable
-database and its temporary fixture directory.
-
-This is a platform capability experiment, not sufficient attestation of
-an arbitrary installed ACL. The exported trusted-application path is not
-a signing identity. Even if this job is green, an installed native launcher
-must later enforce the fixed manifest, code hash/designated requirement,
-actual peer audit token/PID birth, private descriptor and fixed child
-runtime and script entry point. A new ad-hoc binary must require explicit
-reauthorization, while preserving old keys and the independent epoch floor.
-Never trust broad interpreter or all-app access. Do not expose raw-key
-retrieval to arbitrary callers or pass the custody descriptor into the
-payload. Locked, missing, unexpected, revoked or ambiguous state must
-remain HOLD; no plaintext fallback.
-
-File-based ACL and ad-hoc signatures do not defend against hostile same-UID
-code controlling the process, privileged/root access, compromised native
-launcher or memory extraction. Keychain Services legacy APIs are deprecated;
-the feasibility result is OS/version-specific. The existing disabled
-readers, standard installation, raw-default mode and package remain unchanged.
-An unsuccessful or unobserved hosted job is a HOLD, not evidence of an OS
-security defect or acceptance of real custody.
-
-### Hosted timeout diagnosis
-
-The capability experiment initially stopped at its native 120-second timeout in
-two separate disposable hosted guests. At that point the underlying blocking
-API was not known, and no access or revocation guarantee was established.
-The single diagnostic amendment does not add any Keychain operation. It adds
-fixed START/OK API-return markers in the native driver and reader, a categorical
-security-session observation (no session ID), and a bounded private progress
-monitor. OK means the API returned, not that access was granted. Only validated
-stage names are reported; raw child output and paths are not replayed. The
-monitor stops on 25 seconds without allowed progress, 150 seconds overall, or
-64 KiB of output, and may signal only the process group that it started and
-whose leader is still verified. Timeout/error means metadata restoration is
-unconfirmed; discard the hosted guest. A final success still requires the
-native acceptance and deletion/restore markers. This experiment now runs once
-per pull request head, rather than in both automatic push and PR workflows.
-If the disposable environment cannot execute the needed APIs, stop and retain
-HOLD; neither broad trust nor a plaintext fallback is authorized.
+The current v0.1.1 candidate uses the locally compiled direct helper and
+a separately owner-enrolled, dedicated file-based Keychain. Its controlled
+disposable Keychain and installed-package Pueue acceptance are documented
+in [the direct candidate](direct-keychain-candidate.md). General owner
+enrollment and reapproval remain separate operational gates. No broad
+trust, plaintext fallback or automatic activation is implied.
