@@ -185,6 +185,44 @@ class Release(unittest.TestCase):
             self.assertEqual(package.valid_exit(bad,launch),stock._valid_exit(bad,launch))
             self.assertFalse(package.valid_exit(bad,launch))
 
+    def test_package_only_pins_required_direct_helper_sources(self):
+        import io,json,stat,zipfile
+        import resource_package as pkg
+        required={"native/keychain-direct.c","native/keychain-custody-wire.h"}
+        self.assertEqual({n for n in pkg.SOURCE_FILES if n.startswith("native/")},required)
+        sources={n:("synthetic "+n).encode() for n in pkg.SOURCE_FILES}
+        revision="a"*40
+        metadata={"schema":2,"version":pkg.VERSION,"target":pkg.TARGET,"revision":revision,
+                  "source":pkg.source_record(sources),"wheels":pkg.WHEELS}
+        entries={"package.json":pkg.canonical(metadata),**{"source/"+n:v for n,v in sources.items()},
+                 **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}}
+        def archive(values,link=None):
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_STORED) as z:
+                for name,value in sorted(values.items()):
+                    member=zipfile.ZipInfo(name,date_time=(1980,1,1,0,0,0))
+                    member.create_system=3
+                    member.external_attr=((stat.S_IFLNK if name==link else stat.S_IFREG)|0o600)<<16
+                    z.writestr(member,value)
+            return buf.getvalue()
+        # Stub wheel decoding only; real wheel/package assembly and
+        # installed dependency verification are separate acceptance checks.
+        with patch.object(pkg,"wheel_data",return_value={}):
+            good=archive(entries)
+            _,result=pkg.parse_artifact(good,pkg.digest(good),revision)
+            for n in required:
+                self.assertEqual(result[n],sources[n])
+                self.assertEqual(metadata["source"][n]["mode"],0o400)
+                self.assertEqual(metadata["source"][n]["sha256"],pkg.digest(sources[n]))
+                member="source/"+n
+                for bad in (archive({**entries,member:b"changed"}),
+                            archive({k:v for k,v in entries.items() if k!=member}),
+                            archive(entries,link=member)):
+                    with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
+            for extra in ("source/native/legacy-helper.c","source/native/../outside.c"):
+                bad=archive({**entries,extra:b"unexpected"})
+                with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
+
     def test_deploy_not_parkable(self):
         with self.assertRaises(rt.Deferred):
             park.register_locked("deploy", "deploy", 3072, 15, ["true"], Path("/work"), {}, {})

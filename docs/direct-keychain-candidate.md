@@ -1,9 +1,11 @@
-# Direct file-based Keychain candidate (#41, source-only)
+# Direct file-based Keychain (#41, v0.1.1 release candidate)
 
-This is a candidate for the existing Python managed-delivery lane, not an
-installed or accepted Keychain integration. The earlier hosted socket/ACL
-experiments remain separate. No new cryptographic algorithm, native queue
-manager, automatic setup, migration, or real Keychain access is implied.
+This is the protected path for new isolated v0.1.1 installations. It uses
+the existing Python managed-delivery lane. The earlier hosted socket/ACL
+and Data Protection Keychain experiments remain historical research, not
+alternate shipping runtimes. No new cryptographic algorithm, native queue
+manager, automatic setup or migration is introduced. See the
+[owner setup guide](protected-setup.md).
 The local owner and Python worker can see the chosen keys/payload in process
 memory. This design prevents plaintext persistence by the manager through
 the existing opaque delivery, not inspection of a running process by its
@@ -33,7 +35,8 @@ owner, child-controlled output/files, or full rollback by that same owner.
   the fixed UID, 16 deployment bytes, exact dedicated Keychain and lock
   file paths. No developer membership is assumed; the exact locally signed
   binary (e.g. stable local/ad-hoc identity, subject to actual ACL acceptance)
-  is compiled locally from the reviewed exact source, then pinned by
+  is compiled locally from the exact read-only source and wire header
+  included in the verified artifact, then pinned by
   digest, signature verification, owner file/mode and identity
   before private execution. Source without the pins is inert. The native
   helper takes no item/path argv and uses only the explicitly selected
@@ -63,11 +66,11 @@ owner, child-controlled output/files, or full rollback by that same owner.
   owner to verify the exact existing item, helper, namespace and continuity
   before authorizing the fixed helper again; no wildcard ACL grant or
   automatic Keychain unlock, password entry, ACL rewrite, or delete.
-  The disposable
-  #2945 test verified initial enrollment, noninteractive locked denial,
+  The disposable 8-case Keychain trial verified initial enrollment, noninteractive locked denial,
   reopen, CAS rotation and old-reference continuity with no existing
   Keychain changes. Reapproval of a different helper, reconciliation
-  tooling and actual installed onboarding remain unverified.
+  tooling and general-owner onboarding remain separate; the disposable
+  installed integration verified one explicitly prepared new fixture.
 
 - Owner activation is explicit and offline: stop scoped producers and
   ticks, verify the exact installed package and dedicated endpoint,
@@ -95,7 +98,11 @@ and PUEUE_WORKER_ID (exact native row and worker values); Cloud Run references
 retain the old explicit SDK environment filtering (Pueue 4.0.5
 [spawn implementation](https://github.com/Nukesor/pueue/blob/v4.0.5/pueue/src/daemon/process_handler/spawn.rs)).
 Final authorization, config, route, queue, reservation, gate, admission and
-lease checks remain unchanged. The existing typed Cloud Run reference option
+lease checks remain unchanged. Protected dispatcher inspection reuses
+identity/current/historical key reads only in one manager-gate operation;
+fresh provider reads reconfirm exact key references/material before
+release and enqueue. Recovery and final worker claim are uncached.
+Any mismatch or uncertain journal holds, not replay. The existing typed Cloud Run reference option
 contract still applies; arbitrary unsupported flags do not become valid
 because payloads are encrypted. A valid payload is not rejected just
 because a secret-like string occurs in label, command, allowlisted
@@ -126,14 +133,27 @@ constraints for regression testing; they are not installed activation.
 
 ## Verification boundary
 
-Current candidate: synthetic mocked provider and private-pipe tests, source
-entry parser/transport routing, existing envelope lineage and negative
-tests, compile-only native source checks. A separate disposable locally
-signed Keychain fixture (#2945, 8/8) verified fixed-item initialization,
-locked denial, reopen, CAS rotation and old-reference continuity,
-synthetic encrypted capture, unchanged default/search list and cleanup.
-No real credential or existing Keychain item was used. Actual installed
-endpoint and Pueue execution, installed lifecycle/reapproval, final full
-regression, independent review and release/package approval remain
-separate acceptance gates. No change to production install, daemon or
-queue was made.
+Current candidate: synthetic provider, private-pipe, source entry and
+envelope/diagnostic/dispatch/recovery regressions, plus native helper
+compile-only tests. An actual disposable locally signed Keychain trial
+passed 8/8: exact fixed-item enrollment, locked denial, reopen, CAS
+rotation and old-reference continuity, encrypted synthetic capture,
+unchanged default/search list and cleanup. A second actual isolated
+installed Pueue 4.0.5 trial passed all 9 cases on the corrected runtime:
+verified artifact, explicit custody activation, unkeyed direct child,
+keyed stash and same-ID/changed-payload checks, owned daemon restart,
+single dispatch and exact child exit, encrypted bounded diagnostics
+and status/telemetry without observed synthetic plaintext persistence,
+locked submission with no native add or child, and fixture cleanup.
+No real credential or existing Keychain item was used. The prior
+interrupted trial held without replay; it is not represented as success.
+
+These results establish the limited tested installed path, not all
+operators' onboarding, ACL/reapproval, grant issuer/actual export or
+prune, production deployment, protected-state rollback, every legacy
+producer, or all fault scenarios. Release packaging now includes only
+the byte-identical necessary native source/header; package verification
+and compilation are separate from real custody acceptance. Final CI,
+independent review, maintainer approval and operational acceptance for
+remaining release issues remain separate gates. No production install,
+daemon or queue was changed.

@@ -27,7 +27,8 @@ LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config
                 "resource_ledger.py","resource_m1_dispatch.py","resource_markers.py","resource_park.py",
                 "resource_platform.py","resource_recovery.py","resource_runtime.py","resource_waiting.py")
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py","resource_diagnostics.py","resource_delivery.py","resource_output.py","resource_keychain.py","resource_protected.py",
-    "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
+    "install.py","LICENSE","requirements-encryption-macos-arm64.txt",
+    "native/keychain-direct.c","native/keychain-custody-wire.h")
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,

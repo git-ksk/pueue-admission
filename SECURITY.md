@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-This repository is currently a development snapshot, not an installable or supported release. Do not test against a production Pueue queue.
+The published v0.1.0 supports only isolated installations. v0.1.1 is a release candidate until publication; its protected delivery is explicit owner opt-in, not a production rollout. Do not test against a production Pueue queue.
 
 ## Reporting a vulnerability
 
