@@ -146,3 +146,168 @@ class KeychainCustody:
 
     def retire(self,scope,ref):
         raise reject()
+
+# The direct provider is a separate, explicitly selected candidate from
+# the earlier hosted socket experiment. The actual helper executable is
+# signed once and pinned by its owner in a private deployment manifest.
+# No private key material is passed as a command argument or environment.
+_DIRECT_CREATE=4
+_DIRECT_ROTATE=5
+
+
+def _helper_identity(path,digest):
+    import hashlib
+    import re
+    import stat
+    from pathlib import Path
+    path=Path(path)
+    if (not path.is_absolute() or path.resolve()!=path
+            or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest)):
+        raise reject()
+    # Every directory under the explicitly selected private helper root
+    # must be owner-controlled; parent is 0700, executable is 0700/0500.
+    parent=path.parent.lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.geteuid()
+            or stat.S_IMODE(parent.st_mode)!=0o700):
+        raise reject()
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as stream:
+        before=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.geteuid()
+                or stat.S_IMODE(before.st_mode) not in (0o500,0o700)
+                or before.st_nlink!=1 or not 0<before.st_size<=8*1024*1024):
+            raise reject()
+        identity=lambda st:(st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink,
+                           st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        raw=stream.read(8*1024*1024+1)
+        if (len(raw)!=before.st_size or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(),digest)
+                or identity(os.fstat(stream.fileno()))!=identity(before)
+                or identity(path.lstat())!=identity(before)):
+            raise reject()
+        return identity(before)
+
+
+def _private_exchange(command,packet,timeout=_TIMEOUT):
+    """One bounded private request, response, and exit. No stderr capture."""
+    import selectors
+    import subprocess
+    deadline=time.monotonic()+timeout
+    proc=None
+    received=bytearray()
+    try:
+        proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,close_fds=True,
+            env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},cwd="/")
+        proc.stdin.write(packet)
+        proc.stdin.close()
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout,selectors.EVENT_READ)
+            while True:
+                remaining=deadline-time.monotonic()
+                if remaining<=0 or not selector.select(remaining):
+                    raise reject()
+                chunk=os.read(proc.stdout.fileno(),_RESPONSE.size+1-len(received))
+                if not chunk:break
+                received.extend(chunk)
+                if len(received)>_RESPONSE.size:raise reject()
+        remaining=deadline-time.monotonic()
+        if remaining<=0 or proc.wait(timeout=remaining)!=0 or len(received)!=_RESPONSE.size:
+            raise reject()
+        return bytes(received)
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        raise reject() from None
+    finally:
+        received[:]=bytes(len(received))
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+
+
+class DirectKeychainCustody:
+    """Explicit fixed signed helper, pinned by file digest and identity.
+
+    Only this private parent reads key bytes; the helper never receives
+    arbitrary Keychain path/item names or command values. Owner operations
+    are not part of routine delivery and must be selected separately.
+    """
+
+    def __init__(self,scope,helper,helper_digest,*,maintenance=False):
+        from pathlib import Path
+        import subprocess
+        if type(scope) is not CustodyScope or type(maintenance) is not bool:
+            raise reject()
+        scope.record()
+        if not 0<scope.owner<2**32 or scope.deployment=="0"*32:
+            raise reject()
+        self._scope=scope
+        self._helper=Path(helper)
+        self._digest=helper_digest
+        self._maintenance=maintenance
+        self._pid=os.getpid()
+        self._lock=threading.Lock()
+        try:
+            self._pin=_helper_identity(self._helper,self._digest)
+            result=subprocess.run(["/usr/bin/codesign","--verify","--strict",str(self._helper)],
+                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},close_fds=True,timeout=_TIMEOUT,cwd="/")
+            if result.returncode or self._pin!=_helper_identity(self._helper,self._digest):
+                raise reject()
+        except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+            raise reject() from None
+
+    def _read(self,scope,op,ref=None):
+        if os.getpid()!=self._pid or type(scope) is not CustodyScope or scope!=self._scope:
+            raise reject()
+        scope.record()
+        if op==_DECRYPT:
+            if type(ref) is not KeyRef:raise reject()
+            ref.record()
+            ident=bytes.fromhex(ref.key_id)
+            if ident==_ZERO_ID or ref.version>_EPOCH_LIMIT:raise reject()
+            version=ref.version
+        elif op in (_IDENTITY,_CURRENT,_DIRECT_CREATE,_DIRECT_ROTATE) and ref is None:
+            if op in (_DIRECT_CREATE,_DIRECT_ROTATE) and not self._maintenance:raise reject()
+            ident,version=_ZERO_ID,0
+        else:raise reject()
+        nonce=os.urandom(16)
+        packet=_REQUEST.pack(_MAGIC,_PROTOCOL,op,0,scope.owner,
+                            bytes.fromhex(scope.deployment),ident,version,nonce)
+        with self._lock:
+            try:
+                if self._pin!=_helper_identity(self._helper,self._digest):raise reject()
+                raw=_private_exchange([str(self._helper)],packet)
+                if self._pin!=_helper_identity(self._helper,self._digest):raise reject()
+                magic,protocol,status,flags,echo,key_id,generation,key=_RESPONSE.unpack(raw)
+                if (magic!=_MAGIC or protocol!=_PROTOCOL or status!=0 or flags!=0
+                        or not hmac.compare_digest(echo,nonce) or key_id==_ZERO_ID
+                        or key==_ZERO_KEY or not 1<=generation<=_EPOCH_LIMIT
+                        or op in (_IDENTITY,_DIRECT_CREATE) and generation!=1
+                        or op==_DECRYPT and (generation!=version or not hmac.compare_digest(key_id,ident))):
+                    raise reject()
+                return KeyMaterial(key_id.hex(),generation,key)
+            except (OSError,RuntimeError,TypeError,ValueError,struct.error):
+                raise reject() from None
+
+    def identity(self,scope):return self._read(scope,_IDENTITY)
+    def current_encrypt_key(self,scope):return self._read(scope,_CURRENT)
+    def decrypt_key(self,scope,ref):return self._read(scope,_DECRYPT,ref).key
+
+    def create(self,scope):
+        # Explicit create only; a pre-existing item is a HOLD.
+        self._read(scope,_DIRECT_CREATE)
+
+    def rotate(self,scope):
+        if not self._maintenance:raise reject()
+        before=self.current_encrypt_key(scope)
+        result=self._read(scope,_DIRECT_ROTATE)
+        if result.version!=before.version+1 or result.key_id==before.key_id or hmac.compare_digest(result.key,before.key):
+            raise reject()
+        return KeyRef(result.key_id,result.version)
+
+    def retire(self,scope,ref):
+        # Never delete keys automatically; historical envelopes must remain
+        # readable. Retirement and ACL recovery remain owner procedures.
+        raise reject()
