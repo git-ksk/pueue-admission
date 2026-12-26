@@ -399,3 +399,34 @@ Failure or unavailable runner is HOLD; do not automatically retry.
 A successful proof is evidence of the tested official interpreter and
 synthetic peer only; it does not authorize the real login item, production
 launcher/import closure, installation or release.
+
+#### Existing framework proof candidate (no installer)
+
+The one authorized manual proof run at this ref held before download or
+installation because the stock macOS runner already had the canonical
+3.14 framework. The exact image's software report includes Python 3.14.11,
+and the public image generation script and Python release asset setup
+template install the Python.org package into that framework path and use
+toolcache symlinks. These facts are **not** actual image or signature proof.
+The ordinary source regression reached the independent native delivery
+wire cases, but the launcher stopped at the coarse initial pin gate;
+its exact failing field was not recorded.
+
+The next source candidate removes installer execution entirely. It
+would download and authenticate the same fixed official package and
+expand only a private reference copy; it accepts the existing canonical
+Python framework only after exact executable/library hashes, enclosing app
+resource seal and Info.plist equality, four strict signatures and PSF DR
+requirements, root-owned non-group/world-writable immutable import tree and
+reference comparison. It uses an owner-only copy of the reviewed fixed
+script, isolated flags including a private empty pycache prefix (with
+-S excluding site-packages), verifies the exact expected import paths
+and dynamic loaded image scope/hash/signature against the reference, and
+requires the actual spawned image, peer token and child birth. Only OS
+system image paths or exact canonical distribution images are accepted.
+Any missing, changed or unverified state HOLDs; there is no installer,
+framework modification, replacement, new signature, DYLD override or
+arbitrary path fallback. The ordinary fixture also uses a private copy of
+the script and emits bounded categorical pin failure roles; it still
+fails if runtime pins do not verify. No proof run is authorized by this
+source edit; the previous one-trial approval is exhausted.

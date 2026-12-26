@@ -22,9 +22,9 @@ readonly app="$framework/Resources/Python.app"
 readonly runtime="$app/Contents/MacOS/Python"
 readonly wrapper="$framework/bin/python3.14"
 readonly library="$framework/Python"
-# No modification of an existing canonical 3.14 framework.
-if [[ -e "$framework" || -L "$framework" ]]; then
-    printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD framework-already-present'
+# Existing canonical framework ONLY; never install/replace/re-sign it.
+if [[ ! -d "$framework" || -L "$framework" ]]; then
+    printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD framework-missing-or-link'
     exit 75
 fi
 cd "$(dirname "$0")/.."
@@ -53,12 +53,14 @@ if ! /usr/bin/grep -Eq '^[[:space:]]*Status: signed by a developer certificate i
     printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD package-signer';exit 75
 fi
 printf '%s\n' 'OFFICIAL_PYTHON_PACKAGE_VERIFIED'
-# Approved only for this disposable standard CI guest. No install in the
-# development Mac; no sudo credential/askpass and no other package.
-if ! /usr/bin/sudo -n /usr/sbin/installer -pkg "$lab/python.pkg" -target / >"$lab/install.log" 2>&1; then
-    printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD disposable-install';exit 75
+# Expand the verified official archive only for comparison. Never run
+# installer or a package script; never replace the runner's existing Python.
+if ! /usr/sbin/pkgutil --expand-full "$lab/python.pkg" "$lab/reference" >"$lab/expand.log" 2>&1; then
+    printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD reference-expand';exit 75
 fi
-printf '%s\n' 'OFFICIAL_PYTHON_DISPOSABLE_INSTALL_RETURNED'
+readonly ref="$lab/reference/Python_Framework.pkg/Payload/Versions/3.14"
+[[ -d "$ref" && ! -L "$ref" ]] || { printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD reference-layout';exit 75; }
+printf '%s\n' 'OFFICIAL_PYTHON_REFERENCE_EXPANDED'
 # Both runtime images and the linked framework are pinned to the exact
 # bytes measured in the independently verified official pkg. Validate the
 # enclosing bundle resources as well as the executable itself.
@@ -77,21 +79,56 @@ verify_hash() {
        $(/usr/bin/stat -f %u "$1") = 0 &&
        $(/usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}') = "$2" ]]
 }
+# Enclosing bundle seal plus all executable/library hashes must match
+# the authenticated package reference. Whole app signature also binds
+# sealed resources, unlike comparing its pathname or bundle ID alone.
+readonly ref_app="$ref/Resources/Python.app"
+readonly ref_runtime="$ref_app/Contents/MacOS/Python"
+readonly ref_wrapper="$ref/bin/python3.14"
+readonly ref_library="$ref/Python"
 if ! verify_hash "$runtime" "$runtime_sha" ||
    ! verify_hash "$wrapper" "$wrapper_sha" ||
    ! verify_hash "$library" "$library_sha" ||
+   [[ $(/usr/bin/shasum -a 256 "$ref_runtime" | /usr/bin/awk '{print $1}') != "$runtime_sha" ]] ||
+   [[ $(/usr/bin/shasum -a 256 "$ref_wrapper" | /usr/bin/awk '{print $1}') != "$wrapper_sha" ]] ||
+   [[ $(/usr/bin/shasum -a 256 "$ref_library" | /usr/bin/awk '{print $1}') != "$library_sha" ]] ||
+   ! /usr/bin/cmp -s "$app/Contents/_CodeSignature/CodeResources" "$ref_app/Contents/_CodeSignature/CodeResources" ||
+   ! /usr/bin/cmp -s "$app/Contents/Info.plist" "$ref_app/Contents/Info.plist" ||
    ! verify_code "$app" org.python.python ||
    ! verify_code "$runtime" org.python.python ||
    ! verify_code "$wrapper" python3 ||
-   ! verify_code "$library" org.python.python; then
-    printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD installed-code';exit 75
+   ! verify_code "$library" org.python.python ||
+   ! verify_code "$ref_app" org.python.python ||
+   ! verify_code "$ref_runtime" org.python.python ||
+   ! verify_code "$ref_wrapper" python3 ||
+   ! verify_code "$ref_library" org.python.python; then
+    printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD existing-code';exit 75
 fi
+# Compare the existing root-owned import tree against archive bytes BEFORE
+# starting official Python. Site-packages is disabled by -S; a separate
+# empty pycache_prefix and -B exclude installed bytecode caches.
+mkdir -m 700 "$lab/pycache"
+if ! /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -B -S tools/official-python-reference-closure.py "$framework" "$ref" >"$lab/closure.log" 2>&1; then
+    case "$(cat "$lab/closure.log")" in
+      'OFFICIAL_PYTHON_CLOSURE_HOLD path'|'OFFICIAL_PYTHON_CLOSURE_HOLD mode'|\
+      'OFFICIAL_PYTHON_CLOSURE_HOLD inventory'|'OFFICIAL_PYTHON_CLOSURE_HOLD digest'|\
+      'OFFICIAL_PYTHON_CLOSURE_HOLD link'|'OFFICIAL_PYTHON_CLOSURE_HOLD bounds') cat "$lab/closure.log";;
+      *) printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD reference-closure';;
+    esac
+    exit 75
+fi
+printf '%s\n' 'OFFICIAL_PYTHON_REFERENCE_CLOSURE_PASS'
+# A checkout may have group-write bits; the fixed fixture itself remains
+# owner-only without weakening system-runtime checks. Read exact Git blob.
+git show "${GITHUB_SHA}:tools/custody-launcher-client-fixture.py" > "$lab/client.py"
+cmp -s "$script" "$lab/client.py" || { printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD fixture-blob';exit 75; }
+chmod 400 "$lab/client.py"
 printf '%s\n' 'OFFICIAL_PYTHON_STATIC_SIGNATURES_PASS four'
 # The fixed verified wrapper may exec the exact verified framework app.
 # Obtain the actual kernel image under this official CPython and require
 # one of the two explicitly pinned signed images, not a basename match.
-if ! "$wrapper" -I -B -S - "$lab/launch-pins.h" "$script" >"$lab/pins.log" 2>&1 <<'PY'
-import ctypes, hashlib, json, os, platform, sys, sysconfig
+if ! /usr/bin/env -i PATH=/usr/bin:/bin "$wrapper" -I -B -S -X "pycache_prefix=$lab/pycache" - "$lab/launch-pins.h" "$lab/client.py" "$ref" "$lab/pycache" >"$lab/pins.log" 2>&1 <<'PY'
+import ctypes, hashlib, json, os, platform, runpy, sys, sysconfig
 from pathlib import Path
 base=Path("/Library/Frameworks/Python.framework/Versions/3.14")
 wrapper=base/"bin/python3.14"
@@ -110,10 +147,17 @@ assert probe(os.getpid(),image,len(image))>0
 actual=Path(os.fsdecode(image.value)).resolve(strict=True)
 assert actual in expected and all(digest(p)==h for p,h in expected.items())
 script=Path(sys.argv[2]).resolve(strict=True)
+ref=Path(sys.argv[3]).resolve(strict=True)
+cache=Path(sys.argv[4]).resolve(strict=True)
+assert sys.pycache_prefix==str(cache) and not list(cache.iterdir())
+client=runpy.run_path(str(script),run_name="__fixture_audit__")
+client["verify_loaded_images"](ref)
 with Path(sys.argv[1]).open("x",encoding="ascii") as out:
     for name,value in (("PYTHON",wrapper),("RUNTIME",actual),("SCRIPT",script)):
         out.write("#define FIXTURE_"+name+" "+json.dumps(str(value),ensure_ascii=True)+"\n")
         out.write("#define FIXTURE_"+name+"_SHA "+json.dumps(digest(value))+"\n")
+    out.write("#define FIXTURE_REFERENCE "+json.dumps(str(ref))+"\n")
+    out.write("#define FIXTURE_PYCACHE "+json.dumps(str(cache))+"\n")
 print("inner" if actual!=wrapper else "outer")
 PY
 then
@@ -135,14 +179,16 @@ if [[ $launch_rc != 0 || $(cat "$lab/launch.log") != NATIVE_FIXED_LAUNCH_FIXTURE
     # Allowlisted categorical evidence only. Never print raw compiler/OS,
     # installer or child output.
     case "$(cat "$lab/launch.log")" in
-      'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD initial-pins'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD static-code'|\
+      'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD initial-pins identity'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD static-code'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD static-requirement'|\
       'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD listen'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD spawn'|\
       'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-birth'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-connect'|\
       'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD peer-attestation'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-challenge'|\
       'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-reap'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-argument-hold'|\
       'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-environment-hold'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-socket-hold'|\
-      'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-response-hold') cat "$lab/launch.log";;
-      *) printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD synthetic-launch';;
+      'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD child-response-hold'|'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD loaded-image-or-fd-hold') cat "$lab/launch.log";;
+      *) if /usr/bin/grep -Exq 'NATIVE_FIXED_LAUNCH_FIXTURE_HOLD initial-pins (launcher|runtime|script)-(open|file|owner|mode|read|inode|hash)' "$lab/launch.log" && [[ $(wc -l < "$lab/launch.log") -eq 1 ]]; then
+          cat "$lab/launch.log"
+         else printf '%s\n' 'OFFICIAL_PYTHON_PROOF_HOLD synthetic-launch';fi;;
     esac
     exit 75
 fi

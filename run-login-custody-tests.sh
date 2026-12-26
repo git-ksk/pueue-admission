@@ -39,8 +39,12 @@ PINS
     -framework CoreFoundation -framework Security -o "$lab/enroll-held"
 rc=0; "$lab/enroll-held" init >"$lab/out" 2>&1 || rc=$?
 test "$rc" -eq 75 && test ! -s "$lab/out"
-# Pin exact local interpreter and *one* fixed fixture script at build time.
-python3 -I -B - "$lab/launch-pins.h" "$PWD/tools/custody-launcher-client-fixture.py" <<'PY'
+# Pin exact local interpreter and *one* fixed owner-only fixture script at
+# build time; group-writable checkout modes cannot relax the runtime gate.
+cp "$PWD/tools/custody-launcher-client-fixture.py" "$lab/client.py"
+cmp "$PWD/tools/custody-launcher-client-fixture.py" "$lab/client.py"
+chmod 400 "$lab/client.py"
+python3 -I -B - "$lab/launch-pins.h" "$lab/client.py" <<'PY'
 import ctypes,hashlib,json,os,sys
 from pathlib import Path
 python=Path(sys.executable).resolve(strict=True)

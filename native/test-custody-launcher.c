@@ -31,23 +31,29 @@
 static const char python[]=FIXTURE_PYTHON;
 static const char runtime[]=FIXTURE_RUNTIME;
 static const char script[]=FIXTURE_SCRIPT;
+static const char *pin_failure="unknown";
 static bool sha_match(const char *path,const char *expected){
+    pin_failure="open";
     int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return false;
     struct stat before,after,seen;
     CC_SHA256_CTX ctx;uint8_t data[32768],hash[32];char text[65];ssize_t n;
-    bool ok=fstat(fd,&before)==0 && S_ISREG(before.st_mode) && !(before.st_mode&022) &&
-        (before.st_uid==0||before.st_uid==geteuid()) && before.st_size>0 && before.st_size<=64*1024*1024;
+    bool ok=fstat(fd,&before)==0 && S_ISREG(before.st_mode) && before.st_size>0 && before.st_size<=64*1024*1024;
+    pin_failure="file";
+    if(ok && (before.st_uid!=0&&before.st_uid!=geteuid())){pin_failure="owner";ok=false;}
+    if(ok && (before.st_mode&022)){pin_failure="mode";ok=false;}
     CC_SHA256_Init(&ctx);
-    if(ok){while((n=read(fd,data,sizeof(data)))>0)CC_SHA256_Update(&ctx,data,(CC_LONG)n);ok=n==0;}
+    if(ok){pin_failure="read";while((n=read(fd,data,sizeof(data)))>0)CC_SHA256_Update(&ctx,data,(CC_LONG)n);ok=n==0;}
     CC_SHA256_Final(hash,&ctx);
-    if(ok)ok=fstat(fd,&after)==0 && lstat(path,&seen)==0 &&
+    if(ok){pin_failure="inode";ok=fstat(fd,&after)==0 && lstat(path,&seen)==0 &&
         before.st_dev==after.st_dev && before.st_ino==after.st_ino && before.st_size==after.st_size &&
         before.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec && before.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec &&
         before.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec && before.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec &&
-        before.st_dev==seen.st_dev && before.st_ino==seen.st_ino;
+        before.st_dev==seen.st_dev && before.st_ino==seen.st_ino;}
     close(fd);
     for(size_t i=0;i<sizeof(hash);i++)snprintf(text+2*i,3,"%02x",hash[i]);
-    return ok && !strcmp(text,expected);
+    if(!ok)return false;
+    pin_failure="hash";
+    return !strcmp(text,expected);
 }
 static uint64_t birth(pid_t child){
     struct proc_bsdinfo b;
@@ -79,16 +85,21 @@ static bool verify_peer(int fd,pid_t child,uint64_t began,SecRequirementRef requ
 int main(int argc,char **argv){
     (void)argv;
     const char *stage="initial-pins";
-    if(argc!=1 || getuid()!=geteuid() || !geteuid() || !sha_match(python,FIXTURE_PYTHON_SHA) ||
-       !sha_match(runtime,FIXTURE_RUNTIME_SHA) || !sha_match(script,FIXTURE_SCRIPT_SHA)){puts("NATIVE_FIXED_LAUNCH_FIXTURE_HOLD initial-pins");return 75;}
+    if(argc!=1 || getuid()!=geteuid() || !geteuid()){puts("NATIVE_FIXED_LAUNCH_FIXTURE_HOLD initial-pins identity");return 75;}
+    if(!sha_match(python,FIXTURE_PYTHON_SHA)){printf("NATIVE_FIXED_LAUNCH_FIXTURE_HOLD initial-pins launcher-%s\n",pin_failure);return 75;}
+    if(!sha_match(runtime,FIXTURE_RUNTIME_SHA)){printf("NATIVE_FIXED_LAUNCH_FIXTURE_HOLD initial-pins runtime-%s\n",pin_failure);return 75;}
+    if(!sha_match(script,FIXTURE_SCRIPT_SHA)){printf("NATIVE_FIXED_LAUNCH_FIXTURE_HOLD initial-pins script-%s\n",pin_failure);return 75;}
     CFURLRef url=CFURLCreateFromFileSystemRepresentation(NULL,(const UInt8 *)runtime,strlen(runtime),false);
     SecStaticCodeRef code=NULL;SecRequirementRef requirement=NULL;
     if(!url || SecStaticCodeCreateWithPath(url,kSecCSDefaultFlags,&code)!=errSecSuccess ||
-       SecStaticCodeCheckValidity(code,kSecCSDefaultFlags,NULL)!=errSecSuccess ||
-       SecCodeCopyDesignatedRequirement(code,kSecCSDefaultFlags,&requirement)!=errSecSuccess){
+       SecStaticCodeCheckValidity(code,kSecCSDefaultFlags,NULL)!=errSecSuccess){
         if(code)CFRelease(code);
         if(url)CFRelease(url);
         puts("NATIVE_FIXED_LAUNCH_FIXTURE_HOLD static-code");return 75;
+    }
+    if(SecCodeCopyDesignatedRequirement(code,kSecCSDefaultFlags,&requirement)!=errSecSuccess || !requirement){
+        CFRelease(code);CFRelease(url);
+        puts("NATIVE_FIXED_LAUNCH_FIXTURE_HOLD static-requirement");return 75;
     }
     CFRelease(code);CFRelease(url);
     umask(077);char dir[]="/private/tmp/pueue-launch-fixture.XXXXXX";
@@ -113,7 +124,11 @@ int main(int argc,char **argv){
     if(!e)e=posix_spawn_file_actions_addopen(&actions,0,"/dev/null",O_RDONLY,0);
     if(!e)e=posix_spawn_file_actions_addopen(&actions,1,"/dev/null",O_WRONLY,0);
     if(!e)e=posix_spawn_file_actions_addopen(&actions,2,"/dev/null",O_WRONLY,0);
+#if defined(FIXTURE_REFERENCE) && defined(FIXTURE_PYCACHE)
+    char *const av[]={(char *)python,"-I","-B","-S","-X","pycache_prefix=" FIXTURE_PYCACHE,(char *)script,addr.sun_path,FIXTURE_REFERENCE,NULL};
+#else
     char *const av[]={(char *)python,"-I","-B","-S",(char *)script,addr.sun_path,NULL};
+#endif
     char *const env[]={NULL};
     if(!e)e=posix_spawn(&child,python,&actions,&attr,av,env);
     posix_spawn_file_actions_destroy(&actions);
@@ -124,7 +139,11 @@ int main(int argc,char **argv){
     if(!began)goto done;
     stage="child-connect";
     struct pollfd p={.fd=listener,.events=POLLIN};
+#ifdef FIXTURE_REFERENCE
+    if(poll(&p,1,45000)!=1)goto done;
+#else
     if(poll(&p,1,5000)!=1)goto done;
+#endif
     stage="peer-attestation";
     peer=accept(listener,NULL,NULL);
     struct timeval timeout={.tv_sec=2,.tv_usec=0};
@@ -157,6 +176,7 @@ done:
                 case 62:stage="child-environment-hold";break;
                 case 63:stage="child-socket-hold";break;
                 case 64:stage="child-response-hold";break;
+                case 65:stage="loaded-image-or-fd-hold";break;
             }
         }else if(reaped==0){kill(child,SIGKILL);while(waitpid(child,&s,0)<0&&errno==EINTR){}}
         rc=75;
