@@ -244,41 +244,45 @@ def reconciled_snapshot(records):
  JOURNAL.unlink();sync_state()
  return s
 
-def tick():
+def tick(report=lambda reason:None):
+ def none(reason):
+  report(reason);return None
  with rt.lock(rt.S/'resource-park-controller.lock'),tick_budget():
   # Avoid a native snapshot or start-gate acquisition on idle, lease-free
   # ticks. An orphan may remain even when there is no parked work to dispatch.
-  if markers.present(FREEZE):return None
+  if markers.present(FREEZE):return none("frozen")
   if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
   if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
   records=read()
-  if not any(r['phase']=='parked' for r in records.values()) and not rt.lease_names(v2_only=True):return None
-  with rt.Gate(wait=1):
+  if not any(r['phase']=='parked' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
+  with rt.Gate(wait=1) as gate:
    rt.ensure_current_config()
-   if markers.present(FREEZE):return None
+   if markers.present(FREEZE):return none("frozen")
    if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
    if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
    records=read()
    parked=sum(r['phase']=='parked' for r in records.values())
    if parked>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
-   recovery.recover_locked()
-   # With no registered work, do not reconcile the registry or enqueue a
-   # native task. Recovery remains the same bounded, cooperative check.
-   if not parked:return None
-   s=reconciled_snapshot(records)
-   eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
-   if not eligible:return None
-   blocked=pending_groups(s)
-   if all(s['tasks'][i].get('group') in blocked for i in eligible):return None
-   active=ad.active_jobs(s,'-1')
-   def enqueue(i):
-    if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.enqueue_parked(i)
-    subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
-   def refresh():
-    fresh=reconciled_snapshot(records)
-    return fresh
-   sample=ad.snapshot()
-   return dispatch.dispatch_once(s,records,active,sample,save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,recheck=lambda fresh:dispatch.choose(fresh,records,ad.active_jobs(fresh,'-1'),ad.snapshot(),pending_groups(fresh)),fence=rt.ensure_current_config)
+   scope=getattr(rt.SOURCE_DELIVERY,'dispatch_read_scope',None)
+   with scope(gate) if scope is not None else contextlib.nullcontext():
+    recovery.recover_locked()
+    # With no registered work, do not reconcile the registry or enqueue a
+    # native task. Recovery remains the same bounded, cooperative check.
+    if not parked:return none("idle")
+    s=reconciled_snapshot(records)
+    eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
+    if not eligible:return none("no-authorized-candidate")
+    blocked=pending_groups(s)
+    if all(s['tasks'][i].get('group') in blocked for i in eligible):return none("resource-postpone")
+    active=ad.active_jobs(s,'-1')
+    def enqueue(i):
+     if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.enqueue_parked(i)
+     subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
+    def refresh():
+     fresh=reconciled_snapshot(records)
+     return fresh
+    sample=ad.snapshot()
+    return dispatch.dispatch_once(s,records,active,sample,save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,recheck=lambda fresh:dispatch.choose(fresh,records,ad.active_jobs(fresh,'-1'),ad.snapshot(),pending_groups(fresh),report=report),fence=rt.ensure_current_config,report=report)
 
 def pending_groups(s):
  # Ordinary waiting wrappers reserve their own class, not every class.
@@ -305,16 +309,29 @@ def main():
  ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
  # Deny-only controls remain available while custody is locked or
  # unavailable. No observation/release authorization is granted here.
- if a.action not in ('freeze','revoke'):rt.activate_protected_fixture_observer()
+ if a.action not in ('freeze','revoke'):
+  try:rt.activate_protected_fixture_observer()
+  except rt.Deferred:
+   if a.action=='service-tick':print('DISPATCH HOLD authority',file=sys.stderr,flush=True)
+   raise
  if a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))
  elif a.action=='tick':print('dispatch',tick())
  elif a.action=='service-tick':
+  reason=[]
+  def diagnostic(category):
+   # Fixed categories only, never exception text, native args, or key data.
+   try:partial=journal_exists()
+   except OSError:partial=True
+   print('DISPATCH '+category+(' partial-reconciliation' if partial else ''),file=sys.stderr,flush=True)
   try:
-   i=tick()
+   i=tick(reason.append)
    if i is not None:print('DISPATCH '+i,flush=True)
-  except rt.LockBusy:pass
-  except TickExpired:print('DISPATCH HOLD tick budget exhausted',file=sys.stderr,flush=True) # next scheduled scan; do not contend for the gate
-  except (rt.Deferred,OSError,ValueError,subprocess.SubprocessError) as e:print('DISPATCH HOLD '+type(e).__name__,file=sys.stderr,flush=True)
+   else:diagnostic('WAIT '+(reason[-1] if reason else 'idle'))
+  except rt.LockBusy:diagnostic('WAIT lock-busy')
+  except ad.RetryAdmission:diagnostic('WAIT resource-postpone')
+  except TickExpired:diagnostic('HOLD tick-budget')
+  except (OSError,subprocess.SubprocessError):diagnostic('HOLD io')
+  except (rt.Deferred,RuntimeError,ValueError,TypeError,KeyError,AttributeError):diagnostic('HOLD authority')
  elif a.action=='revoke':
   with rt.Gate(wait=30):
    records=read();r=records[a.id]

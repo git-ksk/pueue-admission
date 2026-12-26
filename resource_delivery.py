@@ -18,9 +18,10 @@ import secrets
 import shlex
 import stat
 import sys
+import threading
 
 from resource_payload import (ManagedLane,ManagedContext,ManagedAttempt,ManagedBinding,
-    Payload,PrivateRecords,CustodyScope,PayloadUnavailable,attempt_record,_json,reject)
+    Payload,PrivateRecords,CustodyScope,KeyMaterial,KeyRef,PayloadUnavailable,attempt_record,_json,reject)
 from resource_diagnostics import ProtectedCapture
 
 NATIVE_LABEL="protected-resource-task-v4"
@@ -39,6 +40,83 @@ class TransportAuthority:
     def claim(self,bound,attempt):return self.transport.authorized("claim",bound,attempt)
 
 
+class _DispatchCustody:
+    """Read-only, per-manager-gate key view for one dispatch inspection.
+
+    This is not launch authority. A fresh provider read must reconfirm the
+    exact view before release and enqueue. No persistence, TTL, cross-thread
+    or cross-process reuse; close drops only references, not a memory-wipe claim.
+    """
+    def __init__(self,provider,scope,gate):
+        scope.record()
+        self.provider=provider
+        self.scope=scope
+        self.gate=gate
+        self.pid=os.getpid()
+        self.thread=threading.get_ident()
+        self._identity=self._current=None
+        self._refs={}
+        self.active=True
+
+    def _check(self,scope):
+        if (not self.active or self.gate.fd is None or os.getpid()!=self.pid
+                or threading.get_ident()!=self.thread or scope!=self.scope):
+            raise reject()
+        scope.record()
+
+    @staticmethod
+    def _material(value):
+        if type(value) is not KeyMaterial:raise reject()
+        KeyRef(value.key_id,value.version).record()
+        if type(value.key) is not bytes or len(value.key)!=32:raise reject()
+        return value
+
+    @staticmethod
+    def _bytes(value):
+        if type(value) is not bytes or len(value)!=32:raise reject()
+        return value
+
+    @staticmethod
+    def _same(a,b):
+        return (a.key_id,a.version)==(b.key_id,b.version) and hmac.compare_digest(a.key,b.key)
+
+    def identity(self,scope):
+        self._check(scope)
+        if self._identity is None:self._identity=self._material(self.provider.identity(scope))
+        return self._identity
+
+    def current_encrypt_key(self,scope):
+        self._check(scope)
+        if self._current is None:self._current=self._material(self.provider.current_encrypt_key(scope))
+        return self._current
+
+    def decrypt_key(self,scope,ref):
+        self._check(scope)
+        if type(ref) is not KeyRef:raise reject()
+        ref.record()
+        if ref not in self._refs:self._refs[ref]=self._bytes(self.provider.decrypt_key(scope,ref))
+        return self._refs[ref]
+
+    def reconfirm(self):
+        self._check(self.scope)
+        if (self._identity is None or not self._same(self._identity,
+                self._material(self.provider.identity(self.scope)))):
+            raise reject()
+        if self._current is not None and not self._same(self._current,
+                self._material(self.provider.current_encrypt_key(self.scope))):
+            raise reject()
+        for ref,key in self._refs.items():
+            if not hmac.compare_digest(key,self._bytes(self.provider.decrypt_key(self.scope,ref))):
+                raise reject()
+
+    def close(self):
+        self.active=False
+        self._identity=self._current=None
+        self._refs.clear()
+        self.provider=None
+        self.gate=None
+
+
 class NativeDelivery:
     """Common transport used by producer, dispatcher, worker and readers.
 
@@ -51,6 +129,7 @@ class NativeDelivery:
         self.scope=scope;scope.record()
         self.history=Path(history);self.diagnostic_root=Path(diagnostics)
         self.provider=provider
+        self._dispatch_custody=None
         self.permit=None;self.bound=None;self.attempt=None
         self.ctx=self.payload=self.prepared=None
         self.endpoint.verify()
@@ -62,12 +141,36 @@ class NativeDelivery:
         self._identity_pin=self.provider.identity(scope)
         self.authority=TransportAuthority(self)
 
+    @contextlib.contextmanager
+    def dispatch_read_scope(self,gate):
+        if self._dispatch_custody is not None or gate.fd is None:raise reject()
+        view=_DispatchCustody(self.provider,self.scope,gate)
+        self._dispatch_custody=view
+        try:
+            # Establish an identity even in a mixed/legacy inspection.
+            fresh=view.identity(self.scope)
+            if ((fresh.key_id,fresh.version)!=(self._identity_pin.key_id,self._identity_pin.version)
+                    or not hmac.compare_digest(fresh.key,self._identity_pin.key)):
+                raise reject()
+            yield
+        finally:
+            self._dispatch_custody=None
+            view.close()
+
+    def _reconfirm_dispatch(self):
+        view=getattr(self,"_dispatch_custody",None)
+        if view is not None:
+            self.rt.ensure_current_config()
+            self.endpoint.verify()
+            view.reconfirm()
+
     def lane(self,*,initialize=False):
         self.endpoint.verify()
-        fresh=self.provider.identity(self.scope)
+        provider=getattr(self,"_dispatch_custody",None) or self.provider
+        fresh=provider.identity(self.scope)
         if (fresh.key_id,fresh.version)!=(self._identity_pin.key_id,self._identity_pin.version) or not hmac.compare_digest(fresh.key,self._identity_pin.key):
             raise reject()
-        lane=ManagedLane(self.history,self.scope,self.provider,self.authority)
+        lane=ManagedLane(self.history,self.scope,provider,self.authority)
         manager=PrivateRecords(self.rt.S)
         local=os.path.lexists(self.history/".identity-v4")
         remote=os.path.lexists(self.rt.S/_MANAGER_IDENTITY)
@@ -536,7 +639,12 @@ class NativeDelivery:
         if fresh!=native:raise reject()
         bound=ManagedAttempt(native,ctx)
         self.pre_release(bound)
+        self._reconfirm_dispatch()
         with self.authorize("release",bound):self.lane().authorize_release(bound)
+        # Cached inspection never authorizes a native enqueue. Fresh custody
+        # checks also detect a lock/rotation after durable release; retain
+        # existing uncertainty fences on any mismatch, never replay.
+        self._reconfirm_dispatch()
         self.endpoint.call(["enqueue",native.task_id])
         self.after_enqueue()
         if ctx.route!="park":
@@ -572,6 +680,7 @@ class NativeDelivery:
                     or dispatch.record_state({**record,"phase":"parked"},raw)!="eligible"):
                 raise reject()
             self.endpoint.raw_enqueue_allowed(raw)
+            self._reconfirm_dispatch()
             self.endpoint.call(["enqueue",ident]);return
         bound,payload=self.inspect_row(ident,raw)
         self.park_record(park.read()[ident],bound,row,("dispatching",))
@@ -794,6 +903,9 @@ class NativeDelivery:
         return snap["tasks"][fresh.task_id]
 
     def claim(self):
+        # Worker claim remains uncached, including the fresh identity,
+        # current generation and exact ref/commitment in lane.consume.
+        if getattr(self,"_dispatch_custody",None) is not None:raise reject()
         self.rt.ensure_current_config()
         row=self.project()
         self.verify_worker_environment(row)
