@@ -88,10 +88,15 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
   if existing is not None:return existing
  if sum(r['phase']=='parked' for r in records.values())>=MAX_PARKED:raise rt.Deferred('parked capacity reached; no task registered')
  if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; reconcile before retry')
- token=uuid.uuid4().hex; argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2',*rt.config_worker_args(),'--',*cmd]
+ transport=rt.SOURCE_DELIVERY
+ protected=transport is not None and hasattr(transport,'preflight_token') and getattr(transport,'ctx',None) is not None
+ token=transport.new_token() if protected else uuid.uuid4().hex
+ if protected:transport.preflight_token(token)
+ elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
+ argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2',*rt.config_worker_args(),'--',*cmd]
  # Persist intent before the non-idempotent external action. A crash, lost
  # response or failed registry sync leaves the journal to block dispatch.
- intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest(),'request_id':request_id}
+ intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':(rt.SOURCE_DELIVERY.request_hash(kind,label,disk,floor,cmd,cwd) if rt.SOURCE_DELIVERY is not None else hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest()),'request_id':request_id}
  owned=write_registration_intent(intent)
  sync_state()
  try:rt.ensure_current_config()
@@ -100,7 +105,10 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
   except (OSError,rt.Deferred):raise rt.Deferred('registration intent rollback unavailable; reconcile') from None
   raise
  try:
-  i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
+  if rt.SOURCE_DELIVERY is not None:
+   i=rt.SOURCE_DELIVERY.add_parked(token,kind,label,disk,floor,cmd,cwd,argv)
+  else:
+   i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
   if not i.isdigit() or i in records:raise rt.Deferred('ambiguous parked registration')
   t=rt.state()['tasks'][i];rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':dispatch.fingerprint(t),'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
   if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t):raise rt.Deferred('parked identity mismatch')
@@ -137,6 +145,7 @@ def should_park(kind,disk,floor,cwd,s,records):
  return False
 
 def request_hash(kind,label,disk,floor,cmd,cwd):
+ if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.request_hash(kind,label,disk,floor,cmd,cwd)
  return hashlib.sha256(json.dumps([kind,label,int(disk),float(floor),list(cmd),str(cwd)],separators=(',',':')).encode()).hexdigest()
 
 def request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records):
@@ -259,6 +268,7 @@ def tick():
    if all(s['tasks'][i].get('group') in blocked for i in eligible):return None
    active=ad.active_jobs(s,'-1')
    def enqueue(i):
+    if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.enqueue_parked(i)
     subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
    def refresh():
     fresh=reconciled_snapshot(records)
@@ -283,6 +293,7 @@ def pending_groups(s):
 def pending(s):return bool(pending_groups(s))
 
 def main():
+ rt.activate_protected_fixture_observer()
  import argparse
  ap=argparse.ArgumentParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
  if a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))

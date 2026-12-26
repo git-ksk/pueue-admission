@@ -72,6 +72,18 @@ def recovery_summary(running_names, queue_observed):
  return {'state':state,'state_observation':'available','queue_observation':queue_state,
          'lease_entries':len(lease_names),'unmatched_lease_entries':unmatched,
          'emergency_entries':emergency_count}
+def task_info(t):
+ if t.get('_protected_route')=='parallel' and t.get('_protected_delivery') and rt.SOURCE_DELIVERY is not None:
+  info=t.get('_protected_info')
+  if (type(info) is tuple and len(info)==4 and info[0]=='parallel' and info[1]==t['_protected_delivery']
+      and t.get('group')=='opportunistic'):
+   return info
+  return None
+ return ad.task_info(t)
+
+def task_slot(info):
+ return 'extra' if info[0]=='parallel' else 'v2-'+info[1]
+
 def observe(s,now,read=record):
  rows=[];warnings=[];leases={};receipts={};parked={};infos={};running_names=set();running_ids=set()
  queue_observed=s is not None
@@ -84,9 +96,9 @@ def observe(s,now,read=record):
  tasks={str(i):t for i,t in s['tasks'].items()}
  for i,t in tasks.items():
   if not any(k in t['status'] for k in ('Running','Queued','Paused','Stashed')):continue
-  info=ad.task_info(t);infos[i]=info
+  info=task_info(t);infos[i]=info
   if info:
-   path=rt.lease_path('v2-'+info[1])
+   path=rt.lease_path(task_slot(info))
    l=get(path,i);w=get(rt.S/'resource-waiting'/(info[1]+'.json'),i)
    if matches(l,i,t):
     leases[i]=l
@@ -135,10 +147,10 @@ def payload_observation(s,task):
   tasks={str(i):t for i,t in s['tasks'].items()}
   t=tasks.get(task)
   if not t or type(t.get('id')) is not int or str(t['id'])!=task:return result
-  info=ad.task_info(t);created=rt.identity(t)
+  info=task_info(t);created=rt.identity(t)
   if not info or not recovery._timestamp(created):return result
   kind,token=info[:2]
-  if [i for i,row in tasks.items() if (ad.task_info(row) or (None,None))[1]==token]!=[task]:
+  if [i for i,row in tasks.items() if (task_info(row) or (None,None))[1]==token]!=[task]:
    return result
   status=t.get('status')
   if not isinstance(status,dict) or len(status)!=1:return result
@@ -148,15 +160,27 @@ def payload_observation(s,task):
   done=recovery._terminal(status)
   if done is not None:result['wrapper_result']=done['result']
   names=rt.state_names()
-  fences={rt.lease_path('v2-'+token).name,rt.emergency_path('v2-'+token).name,
-          rt.emergency_path('v2-'+token+'-recovery').name}
-  result['cleanup_fence']='FENCE_OBSERVED' if fences.intersection(names) else 'NO_FENCE_OBSERVED'
+  slot=task_slot(info)
+  fences={rt.lease_path(slot).name,rt.emergency_path(slot).name,
+          rt.emergency_path(slot+'-recovery').name}
+  if kind=='parallel':
+   # Legacy extra slot is reused by different attempts. Attribute only
+   # exact task/birth fences to this protected child.
+   relations=[]
+   for name in fences.intersection(names):
+    try:found=outcome._read(rt.S/name,outcome.LEASE_LIMIT)
+    except (OSError,ValueError,TypeError,RecursionError):found=None
+    relations.append(outcome.extra_fence_relation(found,task,created,tasks))
+   result['cleanup_fence']=('FENCE_OBSERVED' if 'same' in relations else
+                            'UNKNOWN' if 'unknown' in relations else 'NO_FENCE_OBSERVED')
+  else:
+   result['cleanup_fence']='FENCE_OBSERVED' if fences.intersection(names) else 'NO_FENCE_OBSERVED'
   receipt=outcome.read_waiting_for_outcome(rt.S,token)
   native=outcome.native_attempt(status)
   if native is None:return result
-  code=outcome.observe_payload_exit(rt.S,receipt,task=task,created=created,token=token,kind=kind,native=native)
+  code=outcome.observe_payload_exit(rt.S,receipt,task=task,created=created,token=token,kind=kind,native=native,native_tasks=tasks)
   result.update(payload_state='EXIT_OBSERVED',payload_exit_code=code)
- except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,rt.Deferred):
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,rt.Deferred):
   pass
  return result
 
@@ -165,8 +189,8 @@ def main():
  if a.task is not None:
   import resource_waiting as outcome
   if not outcome.TASK.fullmatch(a.task):ap.error('expected a native numeric task ID')
- try:snapshot=rt.state();data=observe(snapshot,now)
- except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError,rt.Deferred):
+ try:rt.activate_protected_fixture_observer();snapshot=rt.state();data=observe(snapshot,now)
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,subprocess.SubprocessError,rt.Deferred):
   snapshot=None;data=observe(None,now)
  if a.task is not None:data['payload_observation']=payload_observation(snapshot,a.task)
  recovery=data['recovery'];exit_code=int('unavailable' in (recovery['queue_observation'],recovery['state_observation']))

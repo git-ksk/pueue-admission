@@ -1,7 +1,10 @@
 """Offline installer. No daemon commands, shell startup edits or queue mutations."""
 import argparse
+import contextlib
 import fcntl
 import hashlib
+import datetime
+import math
 import json
 import os
 from pathlib import Path
@@ -10,6 +13,7 @@ import re
 import stat
 import sys
 import uuid
+import resource_package as pkg
 
 SOURCE = Path(__file__).resolve().parent
 COMMANDS = ("resource-submit", "resource-status", "resource-guard",
@@ -48,14 +52,164 @@ def verify(folder):
     manifest = folder / "manifest.json"
     if manifest.is_symlink() or not manifest.is_file():
         raise ValueError("missing manifest")
+    if stat.S_IMODE(folder.lstat().st_mode)==0o500:
+        return pkg.verify_generation(folder)
+    fd=os.open(manifest,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as stream:
+        st=os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_size>1024*1024:
+            raise ValueError("unsafe legacy manifest")
+        raw=stream.read(1024*1024+1)
+        if len(raw)!=st.st_size:raise ValueError("legacy manifest changed")
+    data=pkg.strict_json(raw)
+    if type(data) is dict and "schema" in data:
+        return pkg.verify_generation(folder)
     files = inventory(folder)
-    if set(COMMANDS + MODULES) != files.keys() or files != json.loads(manifest.read_text()):
+    if set(COMMANDS + MODULES) != files.keys() or files != data:
         raise ValueError("modified installation")
+    return None
 
 
-def manage(action, home, generation=None):
+def _worker_locks(names):
+    known={"resource-heavy-slot.lock","resource-extra-slot.lock","resource-launch-serial.lock"}
+    return {n for n in names if n in known or
+            re.fullmatch(r"resource-v2-[0-9a-f]{32}\.lock",n) or
+            re.fullmatch(r"resource-(?:heavy|extra|v2-[0-9a-f]{32})-health\.lock",n)}
+
+
+def _state_timestamp(value):
+    if type(value) is not str or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})",value):
+        raise ValueError("invalid native timestamp")
+    return datetime.datetime.fromisoformat(value)
+
+
+@contextlib.contextmanager
+def offline_package_guard(home):
+    """Cooperative conservative fence; external producers still stop offline."""
+    import resource_config as rc
+    state=home/".local/state";private(state)
+    fds=[];held={}
+    identity=lambda st:(st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink)
+    def take(name,create=False):
+        path=state/name
+        if os.path.lexists(path):
+            before=path.lstat()
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.getuid() or before.st_nlink!=1
+                    or before.st_mode&0o077):
+                raise ValueError("unsafe package-operation gate")
+        elif not create:raise ValueError("missing known worker gate")
+        flags=os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK|(os.O_CREAT if create else 0)
+        fd=os.open(path,flags,0o600)
+        fds.append(fd);st=os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
+            raise ValueError("unsafe package-operation gate")
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if identity(state.joinpath(name).lstat())!=identity(st):
+            raise ValueError("package-operation gate changed")
+        held[name]=(fd,identity(st))
+    try:
+        marker=state/"resource-park-dispatch-frozen"
+        marker_mode=stat.S_IMODE(marker.lstat().st_mode)
+        if marker_mode not in (0o400,0o600):raise ValueError("unsafe offline freeze marker")
+        for name in ("resource-park-controller.lock","resource-start.lock"):
+            take(name,True)
+        locks=_worker_locks(os.listdir(state))
+        for name in sorted(locks):take(name)
+        link=home/".local/bin";active=link.resolve()
+        def active_stamp():
+            verified=verify(active)
+            manifest=active/"manifest.json"
+            fd=os.open(manifest,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,"rb") as f:
+                st=os.fstat(f.fileno());raw=f.read(2*1024*1024+1)
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1
+                        or len(raw)!=st.st_size or identity(manifest.lstat())!=identity(st)):
+                    raise ValueError("active manifest changed")
+            return [identity(link.lstat()),identity(active.lstat()),identity(st),pkg.digest(raw),verified]
+        def proof():
+            try:cfg=rc.load_config(home)
+            except rc.ConfigError:raise ValueError("private configuration unavailable") from None
+            if (cfg.is_default or cfg.paths.state_dir!=state or cfg.paths.bin_dir!=home/".local/bin"
+                    or cfg.paths.pueue!=home/"private-client" or (home/".local/bin").resolve()!=active):
+                raise ValueError("unexpected private state authority")
+            mark=pkg.private_file(marker,65536,marker_mode)
+            config_hash=pkg.digest(pkg.private_file(home/".config/pueue-admission/config.json",1024*1024))
+            for name,(fd,original) in held.items():
+                if identity(os.fstat(fd))!=original or identity((state/name).lstat())!=original:
+                    raise ValueError("package-operation gate changed")
+            names=os.listdir(state)
+            if (_worker_locks(names)!=locks or any(n in ("resource-park-registration.json","resource-park-reconcile.json")
+               or n.startswith(("resource-payload","resource-envelope","resource-diagnostics"))
+               or n.startswith("resource-") and n.endswith(("-lease.json","-emergency.json"))
+               for n in names)):
+                raise ValueError("unresolved or protected state; preserve compatible generation")
+            root=state/"resource-parked";private(root);records={}
+            required={"id","version","phase","authorized","fingerprint","token","created","task_created_at"}
+            for name in os.listdir(root):
+                if not re.fullmatch(r"(?:0|[1-9][0-9]{0,19})\.json",name):
+                    raise ValueError("unknown registration history")
+                ident=name[:-5];rec=pkg.strict_json(pkg.private_file(root/name,1024*1024))
+                if (type(rec) is not dict or set(rec) not in (required,required|{"request_id","request_hash"})
+                        or rec.get("id")!=ident or type(rec.get("version")) is not int or rec["version"]!=2
+                        or rec.get("phase") not in ("dispatched","revoked")
+                        or type(rec.get("authorized")) is not bool or rec["authorized"]!=(rec["phase"]=="dispatched")
+                        or type(rec.get("token")) is not str or not re.fullmatch(r"[0-9a-f]{32}",rec["token"])
+                        or type(rec.get("fingerprint")) is not str or not pkg.HEX.fullmatch(rec["fingerprint"])
+                        or type(rec.get("created")) not in (float,int) or not math.isfinite(rec["created"]) or rec["created"]<=0):
+                    raise ValueError("undrained or unverified registration")
+                _state_timestamp(rec["task_created_at"])
+                if "request_id" in rec and (type(rec["request_id"]) is not str
+                        or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",rec["request_id"])
+                        or type(rec["request_hash"]) is not str or not pkg.HEX.fullmatch(rec["request_hash"])):
+                    raise ValueError("invalid durable request history")
+                records[ident]=rec
+            identifiers=[r["request_id"] for r in records.values() if "request_id" in r]
+            if len(set(identifiers))!=len(identifiers):raise ValueError("ambiguous durable request history")
+            index=pkg.strict_json(pkg.private_file(state/"resource-registration-index.json",4*1024*1024))
+            expected={i:[r.get(k) for k in ("token","fingerprint","request_id","request_hash","created")] for i,r in records.items()}
+            if pkg.canonical(index)!=pkg.canonical(expected):
+                raise ValueError("registration history changed")
+            history=pkg.validate_outcomes(state,records)
+            return pkg.digest(pkg.canonical([cfg.identity_digest,config_hash,pkg.digest(mark),identity(marker.lstat()),records,index,history,sorted(locks),active_stamp()]))
+        initial=proof()
+        def recheck():
+            if proof()!=initial:raise ValueError("offline authority changed during package preparation")
+        yield recheck
+    finally:
+        for fd in reversed(fds):os.close(fd)
+
+
+def finish_package_switch(local,pending,expected):
+    st=pending.lstat()
+    identity=lambda x:(x.st_dev,x.st_ino,x.st_uid,x.st_mode,x.st_nlink,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
+    if pkg.private_file(pending,65536,0o600)!=expected or identity(pending.lstat())!=identity(st):
+        raise ValueError("switch marker changed; inspect offline")
+    pending.unlink()
+    try:pkg.sync_dir(local)
+    except OSError:
+        # Preserve our exact uncertainty marker if possible, without
+        # overwriting a different marker another actor may have published.
+        try:
+            if not os.path.lexists(pending):
+                pkg.write_file(pending,expected,0o600)
+            pkg.sync_dir(local)
+        except (OSError,ValueError):pass
+        raise ValueError("switch marker durability uncertain; inspect offline") from None
+
+
+def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None):
     if not home.is_absolute() or home.resolve() != home or home == Path.home().resolve():
         raise ValueError("use a separate absolute canonical HOME")
+    # Verify external provenance before creating any target namespace.
+    if artifact is not None:
+        if action not in ("install","upgrade") or artifact_sha256 is None or revision is None:
+            raise ValueError("artifact, external checksum and exact revision required")
+        pkg.target_ok()
+        raw=pkg.private_file(artifact,pkg.MAX_ARCHIVE)
+        pkg.parse_artifact(raw,artifact_sha256,revision)
+    elif artifact_sha256 is not None or revision is not None:
+        raise ValueError("artifact required with provenance")
+    else:raw=None
     local = home / ".local"
     packages = local / "admission-versions"
     link = local / "bin"
@@ -79,42 +233,84 @@ def manage(action, home, generation=None):
     fd = os.open(packages, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pending=local/".package-switch-pending"
+        if (os.path.lexists(pending) or any(n.startswith(".switch-") for n in os.listdir(local))
+                or any(n.startswith(".pending-") for n in os.listdir(packages))):
+            raise ValueError("unfinished package operation; inspect offline before retry")
+        active=None
         if action != "install":
             target = os.readlink(link)
             if not re.fullmatch(r"admission-versions/[0-9a-f]{32}", target):
                 raise ValueError("foreign bin link")
-            verify(local / target)
+            active=verify(local / target)
             if action == "doctor":
                 print("Verified package", target)
+                if active is not None:
+                    print("Version",active["version"],"revision",active["revision"],"artifact SHA256",active["artifact_sha256"])
+                    print(pkg.package_selfcheck(local/target,home))
                 print("Private client executable:", os.access(home / "private-client", os.X_OK))
                 print("Required: macOS arm64, Python 3.14, Pueue 4.0.5")
                 print("Observed:", platform.system(), platform.machine(), platform.python_version())
                 return
-            if action == "uninstall":
-                link.unlink()
-                print("Commands detached. Offline versions, configuration and state retained.")
-                return
-        if action == "rollback":
+            if active is not None and action=="upgrade" and raw is None:
+                raise ValueError("verified package upgrade requires an explicit expected artifact")
+        if action=="rollback":
             if not re.fullmatch("[0-9a-f]{32}", generation or ""):
                 raise ValueError("specify the previously printed generation")
-            version = packages / generation
-        elif action in ("install", "upgrade"):
-            version = packages / uuid.uuid4().hex
-            version.mkdir(mode=0o700)
-            (version / "__pycache__").mkdir(mode=0o700)
-            for name in COMMANDS + MODULES:
-                source = SOURCE / name
-                dest = version / source.name
-                dest.write_bytes(source.read_bytes())
-                dest.chmod(0o700 if source.name in COMMANDS else 0o600)
-            (version / "manifest.json").write_text(json.dumps(inventory(version)))
-        else:
-            raise ValueError("unknown operation")
-        verify(version)
-        temp = local / (".switch-" + uuid.uuid4().hex)
-        temp.symlink_to(version.relative_to(local))
-        temp.replace(link)
-        print("Active generation", version.name)
+            version=packages/generation
+            destination=verify(version)
+        else:destination=None
+        affected=raw is not None or active is not None or destination is not None
+        with (offline_package_guard(home) if affected and action!="install" else contextlib.nullcontext(lambda:None)) as recheck:
+            if action == "uninstall":
+                recheck()
+                if affected:
+                    marker_data=pkg.canonical({"schema":1,"from":os.readlink(link),"to":None})
+                    pkg.write_file(pending,marker_data,0o600)
+                    pkg.sync_dir(local);recheck()
+                link.unlink()
+                if affected:
+                    pkg.sync_dir(local);finish_package_switch(local,pending,marker_data)
+                print("Commands detached. Offline versions, configuration and state retained.")
+                return
+            if action in ("install","upgrade"):
+                version=packages/uuid.uuid4().hex
+                if raw is not None:
+                    staging=packages/(".pending-"+version.name)
+                    staging.mkdir(mode=0o700)
+                    pkg.populate(staging,raw,artifact_sha256,revision)
+                    pkg.package_selfcheck(staging,home)
+                    staging.rename(version);pkg.sync_dir(packages)
+                else:
+                    version.mkdir(mode=0o700)
+                    (version / "__pycache__").mkdir(mode=0o700)
+                    for name in COMMANDS + MODULES:
+                        source = SOURCE / name
+                        dest = version / source.name
+                        dest.write_bytes(source.read_bytes())
+                        dest.chmod(0o700 if source.name in COMMANDS else 0o600)
+                    (version / "manifest.json").write_text(json.dumps(inventory(version)))
+            elif action!="rollback":
+                raise ValueError("unknown operation")
+            selected=verify(version)
+            if selected is not None:pkg.package_selfcheck(version,home)
+            temp=local/(".switch-"+uuid.uuid4().hex)
+            temp.symlink_to(version.relative_to(local))
+            # Once the atomic switch has occurred, a failed directory sync
+            # is an uncertain activation; never auto-retry or roll it back.
+            recheck()
+            if affected:
+                marker_data=pkg.canonical({"schema":1,
+                    "from":os.readlink(link) if os.path.lexists(link) else None,
+                    "to":str(version.relative_to(local))})
+                pkg.write_file(pending,marker_data,0o600)
+                pkg.sync_dir(local)
+                recheck()
+            temp.replace(link)
+            if affected:
+                pkg.sync_dir(local)
+                finish_package_switch(local,pending,marker_data)
+            print("Active generation",version.name)
     finally:
         os.close(fd)
 
@@ -124,12 +320,16 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=["doctor", "install", "upgrade", "rollback", "uninstall"])
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--generation")
+    parser.add_argument("--artifact",type=Path)
+    parser.add_argument("--artifact-sha256")
+    parser.add_argument("--revision")
     parser.add_argument("--confirm-offline", action="store_true")
     args = parser.parse_args()
     if args.action != "doctor" and not args.confirm_offline:
         parser.error("freeze producers, drain, stop the private namespace and pass --confirm-offline")
     os.umask(0o077)
     try:
-        manage(args.action, args.target, args.generation)
+        manage(args.action,args.target,args.generation,artifact=args.artifact,
+               artifact_sha256=args.artifact_sha256,revision=args.revision)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"Installer stopped: {exc}\n")

@@ -5,7 +5,9 @@ Dispatch uncertainty is terminal for automation, never a reason to retry enqueue
 
 import resource_admission as ad,resource_runtime as rt
 
-fingerprint = ad.command_digest
+def fingerprint(task):
+    if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.fingerprint(task)
+    return ad.command_digest(task)
 
 def record_state(rec,t):
     if rec.get('phase')!='parked' or rec.get('version')!=2 or not rt.identity(t) or rec.get('fingerprint')!=fingerprint(t):return 'changed'
