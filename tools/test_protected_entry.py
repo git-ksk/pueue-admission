@@ -183,7 +183,7 @@ class ProtectedPayloadTests(unittest.TestCase):
         endpoint=object.__new__(protected.InstalledEndpoint)
         endpoint.verify=Mock()
         with tempfile.TemporaryDirectory() as folder:
-            endpoint.root=Path(folder)
+            endpoint.root=Path(folder).resolve()
             with self.assertRaises((OSError,PayloadUnavailable)):endpoint.output_settings()
             control=endpoint.root/"output-control";control.mkdir(mode=0o700)
             exports=endpoint.root/"output-exports";exports.mkdir(mode=0o700)
