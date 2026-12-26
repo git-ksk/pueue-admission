@@ -88,3 +88,7 @@ jobs:
           python3 -B tools/native-pueue-cloud-run-refs.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
           python3 -B tools/native-pueue-migration.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
           python3 -B tools/native-pueue-config.py --pueue "$bin_dir/pueue" --pueued "$bin_dir/pueued"
+          /usr/bin/cc -std=c11 -pedantic -Wall -Wextra -Werror \
+            native/test-custody-fixture-birth.c -o "$bin_dir/custody-fixture-birth"
+          python3 -B tools/native-pueue-custody-contract.py --pueue "$bin_dir/pueue" \
+            --pueued "$bin_dir/pueued" --birth-probe "$bin_dir/custody-fixture-birth"

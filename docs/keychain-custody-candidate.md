@@ -113,3 +113,59 @@ References:
 [Apple: Keychain access groups](https://developer.apple.com/documentation/security/sharing-access-to-keychain-items-among-a-collection-of-apps),
 [Apple: dynamic code validation](https://developer.apple.com/documentation/security/seccodecheckvalidity(_:_:_:)),
 [Apple Security: trusted application path export](https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/SecTrustedApplication.cpp#L684).
+
+## Unprovisioned Data Protection Keychain and installed-transition fixtures
+
+The second Stage 3 slice adds only source/test artifacts. The unprovisioned
+app-like wrapper is not installed and always returns HOLD (75), including
+when built with arbitrary signing or enable flags. The macOS fixture makes
+a Core Foundation dictionary with Data Protection Keychain explicitly
+selected, synchronizable explicitly false, interaction denied and one exact
+**synthetic** application access group. It neither invokes a Keychain
+operation nor requests a value. The placeholder Info.plist contains no
+entitlements. An application bundle identifier by itself is not a signing identity,
+an access group grant, or evidence of a provisioned user login context.
+
+A real adapter would need a verified profile authorizing the exact App ID
+and dedicated access group and a fixed hardened, non-debug native host
+plus a distinct helper with separately pinned dynamic signing requirements.
+Obtain caller identity from the kernel audit token associated with the connected
+peer, verify dynamic code validity against those requirements and bind the
+token to effective UID, PID/incarnation and the actual parent relationship.
+A matching path, same UID, PID claimed by the caller, ad-hoc signature, generic
+interpreter or Team ID alone is insufficient. The user-session, prompt denial,
+locked/unavailable Keychain and profile behavior still require separate
+acceptance. See [Apple TN3125: Inside Code Signing: Provisioning Profiles](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles)
+and TN3137 above. No provisioning or Keychain lookup runs in this slice;
+the disabled file-based reader has not been wired to the wrapper.
+
+The source-only transition checker compares bounded, canonical manifest
+fixtures with two observations. It matches the exact owner, dedicated
+identity, from/to artifacts and generations, client and daemon executable,
+explicit config, socket and state path/owner/mode/device/inode, queue ID,
+daemon PID/birth/boot/incarnation, and queue/ledger/claim/lease/history/outcome
+digests before and after. It requires the independent deployment/generation
+epoch floor, no ambiguous running work or protected submission during the
+switch, and raw-default unchanged. The reversal fixture supplies the exact
+known pair in reverse and the floor for the current generation. Do not treat
+a caller-provided digest, identity booleans, fixture match, or snapshot
+equality as real evidence; there is no manifest issuer, trusted observation
+adapter, transition or rollback implementation. A future rollback must
+reference the exact previously verified package/manifest pair without
+lowering custody's trusted epoch floor, discarding state or rewriting queue
+history. Any drift, conflicting/unknown observations or missing independent
+attestation must hold pending maintenance. The maintenance gate must prove an independently
+authorized historical package and manifest, fresh single-use transition
+authority, and an epoch lower bound independent of the candidate or restored
+state; this fixture provides none of those real proofs.
+The installed status is HOLD
+unconditionally, regardless of fixture output.
+
+The native fixture uses only a disposable Pueue 4.0.5 child and actual
+kernel-reported start time for that child. It compares an unchanged
+stashed task and completed result, then rejects a stale endpoint fixture
+after an isolated restart. Identity/profile/access-group proof, epoch
+floor, boot/queue IDs, incarnation and non-Pueue history are synthetic; only
+local child file/process and Pueue task observations are native. The fixture
+does not switch an installation, sign anything, touch the existing queue,
+or inspect a credential.

@@ -11,7 +11,7 @@ if ! python3 -I -B -c 'import importlib.util, sys; sys.exit(importlib.util.find_
 fi
 test_home=$(mktemp -d "${TMPDIR:-/tmp}/pueue-custody-tests.XXXXXXXX")
 trap 'rm -rf -- "$test_home"' EXIT HUP INT TERM
-HOME="$test_home" python3 -B -m unittest tools.test_keychain_custody -v
+HOME="$test_home" python3 -B -m unittest tools.test_keychain_custody tools.test_custody_activation_contract -v
 /usr/bin/cc -std=c11 -pedantic -Wall -Wextra -Werror \
     native/test-keychain-custody-wire.c -o "$test_home/custody-wire-test"
 "$test_home/custody-wire-test"
@@ -22,3 +22,20 @@ disabled_rc=0
 test "$disabled_rc" -eq 75
 test ! -s "$test_home/custody-disabled-output"
 printf '%s\n' 'CUSTODY_DISABLED_HELPER_PASS'
+/usr/bin/cc -std=c11 -pedantic -Wall -Wextra -Werror \
+    -DPUEUE_EXPECTED_TEAM_ID=FIXTURE001 -DPUEUE_EXPECTED_UID=501 \
+    -DPUEUE_EXPECTED_PROFILE=fixture -DPUEUE_ENABLE_KEYCHAIN=1 \
+    native/dpk-custody-wrapper.c -o "$test_home/dpk-disabled-test"
+disabled_rc=0
+"$test_home/dpk-disabled-test" >"$test_home/dpk-disabled-output" 2>&1 || disabled_rc=$?
+test "$disabled_rc" -eq 75
+test ! -s "$test_home/dpk-disabled-output"
+printf '%s\n' 'DPK_WRAPPER_DISABLED_PASS'
+if [ "$(uname -s)" = Darwin ]; then
+    /usr/bin/cc -std=c11 -pedantic -Wall -Wextra -Werror -Wno-deprecated-declarations \
+        -DPUEUE_DPK_QUERY_FIXTURE native/dpk-custody-wrapper.c \
+        -framework CoreFoundation -framework Security -o "$test_home/dpk-flags-test"
+    "$test_home/dpk-flags-test"
+else
+    printf '%s\n' 'DPK query dictionary check requires macOS; ordinary wrapper is still held.'
+fi
