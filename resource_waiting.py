@@ -298,8 +298,8 @@ def extra_fence_relation(live,task,created,native_tasks=None):
     return "other"
 
 
-def observe_payload_exit(state, receipt, *, task, created, token, kind, native, native_tasks=None):
-    """Return only an exit code bound to the native task, never raw receipts."""
+def verified_launch(state, receipt, *, task, created, token, kind, native):
+    """Bind the native attempt to both receipts, even if the supervisor died before reap."""
     if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
         raise ValueError("invalid outcome identity")
     root = _root(state)
@@ -317,6 +317,13 @@ def observe_payload_exit(state, receipt, *, task, created, token, kind, native, 
             or (launch["task"], launch["created_at"], launch["token"], launch["kind"]) != (task, created, token, kind)
             or native != (launch["native_enqueued_at"],launch["native_start"])):
         raise ValueError("outcome identity mismatch")
+    return launch
+
+
+def observe_payload_exit(state, receipt, *, task, created, token, kind, native, native_tasks=None):
+    """Return only an exit code bound to the native task, never raw receipts."""
+    launch = verified_launch(state, receipt, task=task, created=created, token=token, kind=kind, native=native)
+    root = _root(state)
     final = _read(root / (token + "-exit.json"))
     if not _valid_exit(final, launch):raise ValueError("outcome evidence uncertain")
     lease = state / ("resource-extra-lease.json" if kind=="parallel" else "resource-v2-" + token + "-lease.json")

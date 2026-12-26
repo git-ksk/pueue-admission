@@ -451,36 +451,38 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         # authorize Popen while a power loss could lose the only launch fence.
         sync_directory(path.parent)
         if interrupted[0]:path.unlink();return refuse('interrupted before start')
+        # Gate still excludes other starts. Do slow preparation and the native
+        # round trip without blocking another supervisor's health withdrawal.
+        ensure_current_config()
+        final_admission(path,admitted_leases)
+        if interrupted[0]:path.unlink();return refuse('interrupted before start')
+        child_options={'stdin':subprocess.DEVNULL} if review_profile is not None else {}
+        if quiet_child:
+            # Keep actual child streams out of the queue log from the
+            # moment of spawn, not by redacting persisted output later.
+            child_options.update(stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        if exec_env is not None:child_options['env']=exec_env
+        ensure_current_config()
+        if interrupted[0]:path.unlink();return refuse('interrupted before start')
+        if payload_identity is not None:
+            import resource_waiting as outcome
+            attempt=outcome.begin_outcome(S,payload_identity,base['supervisor_birth'],slot=slot,task=task,created=created,
+                                          protected_parallel=protected_parallel)
+            base['launch_id']=attempt['launch_id']
+            # Persist the identity before spawn; keep existing launch fence.
+            write_lease(path,base);sync_directory(path.parent)
+            if diagnostic_capture is not None:
+                try:child_options.update(diagnostic_capture.prepare())
+                except (OSError,RuntimeError,ValueError,TypeError):
+                    # The existing quiet-child DEVNULL policy remains safe.
+                    diagnostic_capture.abandon()
+                if interrupted[0]:path.unlink();return refuse('interrupted before start')
+            # Preparation can block or observe a new signal/fence. Keep
+            # the existing identity/config/health check nearest spawn.
+            if verify_payload_identity is not None:verify_payload_identity()
         with launch_serial():
             ensure_current_config()
             final_admission(path,admitted_leases)
-            if interrupted[0]:path.unlink();return refuse('interrupted before start')
-            child_options={'stdin':subprocess.DEVNULL} if review_profile is not None else {}
-            if quiet_child:
-                # Keep actual child streams out of the queue log from the
-                # moment of spawn, not by redacting persisted output later.
-                child_options.update(stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            if exec_env is not None:child_options['env']=exec_env
-            ensure_current_config()
-            if interrupted[0]:path.unlink();return refuse('interrupted before start')
-            if payload_identity is not None:
-                import resource_waiting as outcome
-                attempt=outcome.begin_outcome(S,payload_identity,base['supervisor_birth'],slot=slot,task=task,created=created,
-                                              protected_parallel=protected_parallel)
-                base['launch_id']=attempt['launch_id']
-                # Persist the identity before spawn; keep existing launch fence.
-                write_lease(path,base);sync_directory(path.parent)
-                if diagnostic_capture is not None:
-                    try:child_options.update(diagnostic_capture.prepare())
-                    except (OSError,RuntimeError,ValueError,TypeError):
-                        # The existing quiet-child DEVNULL policy remains safe.
-                        diagnostic_capture.abandon()
-                    if interrupted[0]:path.unlink();return refuse('interrupted before start')
-                # Preparation can block or observe a new signal/fence. Keep
-                # the existing identity/config/health check nearest spawn.
-                if verify_payload_identity is not None:verify_payload_identity()
-                ensure_current_config()
-                final_admission(path,admitted_leases)
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
             if diagnostic_capture is not None:diagnostic_capture.launched()
@@ -510,12 +512,23 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             phase='stopping'
             # Release the health lock before any potentially failing write.
             with launch_serial():unhealthy()
-            # The existing lease already fences the workload. Failed persistence
-            # enters emergency cleanup rather than abandoning the child.
-            transition_lease(path,{**base,'phase':phase,'pgid':child.pid,'observed':saved,'known':known,'known_groups':sorted(known_groups)},gate,wait=2)
-            if not cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap) or outcome_failed:
-                transition_lease(path,{**base,'phase':'unresolved','pgid':child.pid,'remaining':known,'known_groups':sorted(known_groups)},gate,wait=2)
+            # A slow admission can still own Gate. The running lease and
+            # withdrawn health already block spawn. Reap promptly, then
+            # serialize publication with Gate before any fence is removed.
+            stopping={**base,'phase':phase,'pgid':child.pid,'observed':saved,
+                      'known':known,'known_groups':sorted(known_groups)}
+            try:
+                transition_lease(path,stopping,gate,wait=0)
+            except LockBusy:
+                stopping_pending=True
+            else:
+                stopping_pending=False
+            clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+            if not clean or outcome_failed:
+                transition_lease(path,{**base,'phase':'unresolved','pgid':child.pid,'remaining':known,'known_groups':sorted(known_groups)},gate)
                 print('RESULT INTERRUPTED: cleanup uncertain; lease retained',flush=True);return 75
+            if stopping_pending:
+                transition_lease(path,{**stopping,'known_groups':sorted(known_groups)},gate)
         live=observe()
         if live or poll_payload() is None:
             transition_lease(path,{**base,'pgid':child.pid,'remaining':live,'known':known,'known_groups':sorted(known_groups),'phase':'unresolved'},gate)

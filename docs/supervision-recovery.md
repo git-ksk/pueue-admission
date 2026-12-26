@@ -46,7 +46,21 @@ change between observations.
 
 After a normal helper shutdown, the existing audit/start recovery path can
 archive only the exact terminal lease after matching it twice under the
-global gate and nonblocking slot lock. Each sample has its own bounded reads;
+global gate and nonblocking slot lock. Both samples record enqueue time,
+start time and the lease launch ID. An in-place restart can preserve task
+ID, creation time and command. For leases with a launch ID, each sample
+must also match the launch and waiting receipts, including the native
+attempt times and supervisor identity. Missing or conflicting evidence
+keeps the lease held. A supervisor can die before publishing an exit
+record, so absence of an exit alone does not prevent recovery. A pending
+publication still requires reconciliation.
+
+Older leases without a launch ID retain the earlier identity checks only
+when no modern outcome files or attempt timestamps in a waiting receipt
+are present. They cannot provide the same assurance about an earlier
+in-place restart. Never strip a field or remove a receipt to clear a hold.
+
+Each sample has its own bounded reads;
 the recovery pass can inspect multiple leases. Recovery itself does not signal or
 enqueue. The dispatcher's budgeted tick runs this same pass when a v2 lease
 remains even if no work is parked. The registry reconcile/enqueue path is
@@ -57,6 +71,14 @@ If archive and audit have been made durable and final journal removal has
 uncertain persistence, a later reboot may restore the hold conservatively.
 
 ## Locking and failure boundaries
+
+Native attempt verification and diagnostic preparation run under the
+start gate, outside the launch lock. A stopping supervisor can withdraw
+health and reap its own child while that observation is in progress.
+If the gate is busy, the old lease may still say running until the
+supervisor can publish its transition. The final check under the launch
+lock verifies configuration, lease membership and health before spawn.
+Lease removal still requires the gate.
 
 The supervisor acquires health under the slot/start context, durably records
 the starting lease before launch serialization and `Popen`, then releases

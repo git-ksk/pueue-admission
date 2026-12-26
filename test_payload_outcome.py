@@ -20,6 +20,87 @@ TASK = "88"
 
 
 class PayloadOutcome(unittest.TestCase):
+    def test_recovery_requires_original_native_attempt(self):
+        import resource_recovery as recovery
+        attempt = self.attempt()
+        self.done(75)
+        lease = {"task":TASK, "created_at":CREATED, "phase":"running",
+                 "supervisor":os.getpid(), "supervisor_birth":"fixture-birth",
+                 "pgid":os.getpid()+1, "leader_birth":"child-birth", "launch_id":attempt["launch_id"]}
+        path = rt.lease_path(self.slot)
+        rt.write_lease(path,lease)
+        terminal = self.row["status"]["Done"]
+        # Mock an absent supervisor, without touching a live native queue.
+        with patch.object(rt,"state",return_value={"tasks":{TASK:self.row}}), \
+             patch.object(recovery,"snapshot",return_value={1:(0,1,"init","S")}), rt.Gate():
+            for field in ("start","enqueued_at"):
+                with self.subTest(field=field), patch.dict(terminal,{field:"2026-12-25T19:00:01+09:00"}):
+                    self.assertEqual(recovery.recover_locked(),[])
+                    self.assertEqual(recovery.inspect(TOKEN)["status"],"held")
+            for change in ({"launch_id":"b"*32},{"supervisor_birth":"other"},{"supervisor":os.getpid()+2}):
+                rt.write_lease(path,{**lease,**change})
+                self.assertEqual(recovery.recover_locked(),[])
+            rt.write_lease(path,{k:v for k,v in lease.items() if k!="launch_id"})
+            self.assertEqual(recovery.recover_locked(),[])
+            rt.write_lease(path,lease)
+            with patch.object(recovery.time,"sleep",side_effect=lambda _:terminal.update(start="2026-12-26T19:00:00+09:00")):
+                self.assertEqual(recovery.recover_locked(),[])
+            terminal["start"]=CREATED
+            launch = self.state/"resource-outcomes"/(TOKEN+"-launch.json")
+            launch.rename(launch.with_suffix(".saved"))
+            self.assertEqual(recovery.recover_locked(),[])
+            launch.with_suffix(".saved").rename(launch)
+            # An interrupted supervisor may have no exit record.
+            self.assertEqual(recovery.recover_locked(),[TASK])
+            audit=json.loads(next(self.state.glob("*-evidence.json")).read_text())
+            self.assertEqual(audit["checks"][0]["launch_id"],attempt["launch_id"])
+            self.assertEqual(audit["checks"][0],audit["checks"][1])
+
+    def test_slow_identity_probe_does_not_strand_stopping_supervisor(self):
+        import time
+        script = """
+import resource_runtime as rt, sys, time, pathlib
+rt.S=pathlib.Path(sys.argv[1])
+rt.START=rt.S/'start.lock'
+def stop():
+    (rt.S/'ready').touch()
+    deadline=time.monotonic()+12
+    while not (rt.S/'checking').exists() and time.monotonic()<deadline:time.sleep(.02)
+    return 'fixture stop'
+with rt.lock(rt.S/'other.lock') as fd, rt.Gate() as gate:
+    result=rt.supervise([sys.executable,'-B','-c','import time;time.sleep(15)'],'other',fd,gate,monitor=stop)
+sys.exit(result)
+"""
+        with subprocess.Popen([sys.executable,"-B","-c",script,str(self.state)],
+                              cwd=Path(__file__).parent, stdout=subprocess.PIPE, text=True) as other:
+            deadline=time.monotonic()+8
+            while not (self.state/"ready").exists() and time.monotonic()<deadline:
+                time.sleep(.02)
+            self.assertTrue((self.state/"ready").exists())
+            def slow_probe():
+                (self.state/"checking").touch()
+                time.sleep(3)
+            # The first worker has withdrawn health while we observed the queue.
+            # Our final check must refuse spawn even though we still hold Gate.
+            with self.assertRaises(rt.Deferred):
+                self.supervise(0,verify_payload_identity=slow_probe)
+            output=other.communicate(timeout=15)[0]
+            self.assertEqual(other.returncode,75,output)
+            self.assertIn("RESULT INTERRUPTED: fixture stop",output)
+            self.assertFalse((self.root/"payload-marker").exists())
+            self.assertFalse(rt.lease_path("other").exists())
+            rt.check_emergency()
+
+    def test_identity_timeout_never_spawns(self):
+        def timeout():
+            raise subprocess.TimeoutExpired("fixture",3)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.supervise(0,verify_payload_identity=timeout)
+        self.assertFalse((self.root/"payload-marker").exists())
+        self.assertFalse(rt.lease_path(self.slot).exists())
+        with self.assertRaises(rt.Deferred):
+            waiting.previous(self.receipt)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
