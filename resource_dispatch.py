@@ -84,7 +84,7 @@ def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_g
         if state=='changed':
             persist(i,{**records[i],'phase':'held','reason':'identity or stash changed'});report('authority-hold');return None
         if not ad.group_ok(fresh):report('authority-hold');return None
-        if recheck is not None and recheck(fresh)!=i:return None
+        if recheck is not None and recheck(fresh)!=i:report('admission-changed');return None
         g=t['group']
         if refresh_blocked is not None and g in refresh_blocked(fresh):report('resource-postpone');return None
         if sum(x.get('group')==g and any(k in x['status'] for k in ('Queued','Running','Paused')) for x in fresh['tasks'].values())>=fresh['groups'][g]['parallel_tasks']:report('resource-postpone');return None

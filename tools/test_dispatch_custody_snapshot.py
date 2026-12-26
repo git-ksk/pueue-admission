@@ -208,6 +208,38 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(reasons,["resource-postpone"])
             self.assertFalse(journal.exists())
 
+    def test_tick_recovery_is_uncached_before_dispatch_scope(self):
+        for parked in (False,True):
+            with self.subTest(parked=parked):
+                t=self.transport();observations=[]
+                self.p.locked=False
+                def recovery():
+                    self.assertIsNone(t._dispatch_custody)
+                    observations.append("recovery")
+                def snapshot(records):
+                    self.assertIsNotNone(t._dispatch_custody)
+                    observations.append("inspect")
+                    return {"tasks":{}}
+                records={"1":{"phase":"parked"}} if parked else {}
+                with patch.object(rt,"SOURCE_DELIVERY",t),patch.object(rt,"lock"), \
+                     patch.object(rt,"Gate"),patch.object(rt,"ensure_current_config"), \
+                     patch.object(rt,"exists_strict",return_value=False), \
+                     patch.object(rt,"lease_names",return_value={"owned-fixture-lease"}), \
+                     patch.object(park,"tick_budget"),patch.object(park,"journal_exists",return_value=False), \
+                     patch.object(park.markers,"present",return_value=False),patch.object(park,"read",return_value=records), \
+                     patch.object(park.recovery,"recover_locked",side_effect=recovery), \
+                     patch.object(park,"reconciled_snapshot",side_effect=snapshot):
+                    self.assertIsNone(park.tick())
+                self.assertEqual(observations,["recovery","inspect"] if parked else ["recovery"])
+                self.assertIsNone(t._dispatch_custody)
+
+    def test_fresh_admission_candidate_change_is_not_idle(self):
+        import test_dispatch
+        state,records=test_dispatch.Dispatch().fixture();reasons=[]
+        self.assertIsNone(dispatch.dispatch_once(state,records,[],(40,1,(1,1)),
+            self.fail,self.fail,refresh=lambda:state,recheck=lambda _:"2",report=reasons.append))
+        self.assertEqual(reasons,["admission-changed"])
+
     def test_worker_claim_refuses_any_accidental_cached_view(self):
         t=self.transport()
         with t.dispatch_read_scope(self.gate):

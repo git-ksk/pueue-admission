@@ -263,12 +263,14 @@ def tick(report=lambda reason:None):
    records=read()
    parked=sum(r['phase']=='parked' for r in records.values())
    if parked>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
+   # Recovery/archive is a separate mutation authority, not read-only
+   # dispatch inspection. Keep its independent custody observations fresh.
+   recovery.recover_locked()
+   # With no registered work, do not reconcile the registry or enqueue a
+   # native task. Recovery remains the same bounded, cooperative check.
+   if not parked:return none("idle")
    scope=getattr(rt.SOURCE_DELIVERY,'dispatch_read_scope',None)
    with scope(gate) if scope is not None else contextlib.nullcontext():
-    recovery.recover_locked()
-    # With no registered work, do not reconcile the registry or enqueue a
-    # native task. Recovery remains the same bounded, cooperative check.
-    if not parked:return none("idle")
     s=reconciled_snapshot(records)
     eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
     if not eligible:return none("no-authorized-candidate")
