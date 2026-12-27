@@ -20,6 +20,53 @@ and socket identity before using it. It uses small bounded fixtures and
 only stops the daemon and tasks it created; never point a test at your
 normal queue.
 
+### Additional v0.1.1 checks
+
+Use a disposable environment with the pinned wheels from the
+[release procedure](releasing.md). Run the protected fixtures with an
+owner-only umask so the daemon socket and intermediate directories are
+private from creation. Each command creates its own temporary namespace.
+
+```sh
+(
+  set -eu
+  umask 077
+  for suite in protected-output protected-delivery; do
+    python3 -B "tools/native-pueue-$suite.py" \
+      --pueue /opt/homebrew/bin/pueue --pueued /opt/homebrew/bin/pueued
+  done
+)
+```
+
+These fixtures use synthetic custody and local payloads. They exercise
+output grants, export, expiry and delivery without enrolling a Keychain
+item. The cancellation suite also uses a harmless deploy-class payload
+with an independent helper. It checks that the original payload result
+survives a cleanup hold and that both recovery samples match its attempt.
+
+For the offline package lifecycle check, use a local checkout containing
+pre-protection commit `c1d363ab29a143609400706a002d077c2457d012`.
+The fixture reads the original flat commands and modules from that Git
+object. A shallow clone may lack it. Supply the private artifact's
+absolute path, verified digest and exact packaged revision.
+
+```sh
+(
+  umask 077
+  python3 -B tools/native-pueue-package.py --repo "$PWD" \
+    --pueue /opt/homebrew/bin/pueue --pueued /opt/homebrew/bin/pueued \
+    --artifact "$private_artifact" --sha256 "$reviewed_sha256" \
+    --revision "$reviewed_commit"
+)
+```
+
+The legacy worker can look up a matching request before upgrade. After
+upgrade, status must still show its original result. Until the owner
+activates protected delivery, even the same submission must return 75
+and leave the native queue unchanged.
+
+### Restart and ordering
+
 The check verifies that:
 
 - A queued task can be stashed without occupying the only execution slot.

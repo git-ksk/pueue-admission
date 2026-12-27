@@ -645,21 +645,29 @@ def standalone_guard_entry():
     lease=rt.S/("resource-v2-"+token+"-lease.json")
     private_file(lease,b"{}")
     original=lease.read_bytes()
-    with patch.object(rt.subprocess,"check_output",side_effect=AssertionError("must not reach default native client")):
-        try:rt.state()
-        except rt.Deferred:pass
-        else:raise RuntimeError("standalone protected state fell back")
-        require(recovery.inspect(token)["status"]=="held","standalone recovery inspected host queue")
-    require(lease.read_bytes()==original,"read-only recovery altered fixture lease")
-    lease.unlink()
+    # Exercise the standalone guard before inspection activates the observer.
     old=sys.argv
     try:
-        sys.argv=[str(REPO/"resource-parallel"),"--alongside","1","--memory-mib","128",
+        sys.argv=[str(REPO/"resource-parallel"),"--alongside","1","--created-at","fixture","--memory-mib","128",
                   "--disk-mib","128","--reason","harmless fixture","check"]
         with patch.object(rt.subprocess,"run",side_effect=AssertionError("must not reach raw Guard")):
             require(runpy.run_path(str(REPO/"resource-parallel"))["main"]()==75,
                     "standalone source parallel fell back")
     finally:sys.argv=old
+    check_output=subprocess.check_output
+    def process_probe_only(argv,**kwargs):
+        # Recovery reads the process table through the same subprocess module.
+        require(tuple(argv[:2])==("/bin/ps","-axo"),"unexpected native client")
+        return check_output(argv,**kwargs)
+    with patch.object(rt.subprocess,"check_output",side_effect=process_probe_only):
+        try:rt.state()
+        except rt.Deferred:pass
+        else:raise RuntimeError("standalone protected state fell back")
+        require(recovery.inspect(token)["reason"]=="launch_identity_uncertain",
+                "standalone recovery did not inspect the owned fixture")
+        require(rt.SOURCE_DELIVERY.endpoint.root==root,"wrong protected observer")
+    require(lease.read_bytes()==original,"read-only recovery altered fixture lease")
+    lease.unlink()
 
 
 def standalone_boundaries(q):

@@ -80,10 +80,24 @@ def guarded(q,home,fn,before=None):
     if q.child is not None:require(q.tasks()==queue,"denied switch changed native tasks")
 
 
-def scenario(q,artifact,sha,revision):
+def install_legacy_fixture(home,repo):
+    # Last pre-protected main with native-attempt receipts. A flat copy
+    # of today's submitter already requires an activated protected endpoint.
+    legacy="c1d363ab29a143609400706a002d077c2457d012"
+    with tempfile.TemporaryDirectory(dir=home.parent) as directory:
+        source=Path(directory)
+        for name in install.COMMANDS + install.MODULES:
+            data=subprocess.check_output(["/usr/bin/git","--no-replace-objects","-C",str(repo),
+                                          "cat-file","blob",legacy+":"+name],timeout=10)
+            (source/name).write_bytes(data)
+        with patch.object(install,"SOURCE",source):
+            install.manage("install",home)
+
+
+def scenario(q,artifact,sha,revision,repo):
     # NativeQueue provisions an empty HOME; installer deliberately accepts
     # only a new separate namespace. Remove only that known empty fixture.
-    home=q.root/"home";home.rmdir();install.manage("install",home)
+    home=q.root/"home";home.rmdir();install_legacy_fixture(home,repo)
     legacy=(home/".local/bin").resolve()
     work=q.root/"work";work.mkdir(mode=0o700)
     q.verify_versions();q.start();owned_client(q,home)
@@ -116,6 +130,7 @@ def scenario(q,artifact,sha,revision):
     require(q.status(manual,"Stashed")==manual_initial,"manual stash changed")
     observed=json.loads(invoke(q,home,"resource-status","--json","--task",ident))
     require(observed["payload_observation"]["payload_exit_code"]==0,"payload outcome unavailable")
+    require(invoke(q,home,*submit)==ident and len(q.tasks())==2,"legacy identity lookup changed queue")
     # One explicitly owned historical direct (unkeyed) fixture, rather
     # than a normal resource job. Its #40 receipt must also gate cutover.
     (state/"resource-park-dispatch-frozen").unlink()
@@ -284,7 +299,12 @@ assert Path(cryptography.__file__).resolve().is_relative_to(active/'deps')
     require(q.status(ident,"Done","Success")==terminal and q.status(manual,"Stashed")==manual_initial
             and q.status(direct,"Done","Success")==final_direct,
             "native accepted/manual/direct identities not preserved")
-    require(invoke(q,home,*submit)==ident and len(q.tasks())==3,"old ID was registered again")
+    # The new package has no owner activation. Historical observation
+    # remains available but even an identical submission must hold.
+    current=json.loads(invoke(q,home,"resource-status","--json","--task",ident))
+    require(current["payload_observation"]==observed["payload_observation"],
+            "old payload evidence changed after upgrade")
+    invoke(q,home,*submit,expected=75)
     invoke(q,home,"resource-submit","unit","--label","new-while-frozen","--request-id","package-new-denied","--","/usr/bin/true",expected=75)
     invoke(q,home,"resource-submit","unit","--fixture-opaque","--label","opaque-disabled","--","/usr/bin/true",expected=75)
     invoke(q,home,"resource-submit","unit","--protected","--label","protected-disabled","--","/usr/bin/true",expected=75)
@@ -375,13 +395,14 @@ def corrupt_archives(raw,revision):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--repo",type=Path,default=REPO,help="checkout containing the pinned pre-protected commit")
     p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
     p.add_argument("--artifact",type=Path,required=True);p.add_argument("--sha256",required=True);p.add_argument("--revision",required=True)
     a=p.parse_args();raw=pkg.private_file(a.artifact,pkg.MAX_ARCHIVE)
     corrupt_archives(raw,a.revision)
     with tempfile.TemporaryDirectory(prefix="pueue-native-",dir="/tmp") as folder:
         q=NativeQueue(Path(folder).resolve(),N["executable"](a.pueue),N["executable"](a.pueued))
-        try:scenario(q,a.artifact,a.sha256,a.revision)
+        try:scenario(q,a.artifact,a.sha256,a.revision,a.repo.resolve(strict=True))
         finally:
             q.cleanup()
             # Only our private disposable generations; owner read-only
