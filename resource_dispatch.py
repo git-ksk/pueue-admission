@@ -5,7 +5,9 @@ Dispatch uncertainty is terminal for automation, never a reason to retry enqueue
 
 import resource_admission as ad,resource_runtime as rt
 
-fingerprint = ad.command_digest
+def fingerprint(task):
+    if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.fingerprint(task)
+    return ad.command_digest(task)
 
 def record_state(rec,t):
     if rec.get('phase')!='parked' or rec.get('version')!=2 or not rt.identity(t) or rec.get('fingerprint')!=fingerprint(t):return 'changed'
@@ -28,22 +30,24 @@ def record_state(rec,t):
 def eligible_record(rec,t):
     return record_state(rec,t)=='eligible'
 
-def choose(s,records,active,sample,blocked_groups=()):
+def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None):
     """Select one eligible task per scan. Admission is repeated by its worker.
     A queued or starting task consumes its group reservation. Age ordering provides
     opportunistic backfill, not a promised start time or starvation freedom.
     """
+    def none(reason):
+        report(reason);return None
     if not ad.group_ok(s):raise rt.Deferred('queue topology mismatch')
     # A lost enqueue acknowledgement is an unresolved reservation even
     # if the snapshot still shows Stashed. Never release it by age.
     for key,record in records.items():
-        if record.get('phase')=='dispatching':return None
+        if record.get('phase')=='dispatching':return none('authority-hold')
         if record.get('phase')=='dispatched':
             task=s['tasks'].get(key)
-            if not task or record.get('fingerprint')!=fingerprint(task):return None
+            if not task or record.get('fingerprint')!=fingerprint(task):return none('authority-hold')
             status=task.get('status')
             if (not isinstance(status,dict) or len(status)!=1
-                    or not set(status)<= {'Queued','Running','Done'}):return None
+                    or not set(status)<= {'Queued','Running','Done'}):return none('authority-hold')
     tasks=s['tasks']; counts={g:0 for g in ad.CAP}
     # A queued/starting job may start before the next scan: do not overbook slots.
     for t in tasks.values():
@@ -52,6 +56,7 @@ def choose(s,records,active,sample,blocked_groups=()):
     ordered=sorted(records.items(),key=lambda x:(x[1].get('created',0),int(x[0])))
     # Retained intents count even when the enqueue response was lost.
     younger=sum(r.get('phase') in ('dispatching','dispatched') for _,r in ordered)
+    postponed=False
     for i,rec in ordered:
         younger-=rec.get('phase') in ('dispatching','dispatched')
         t=tasks.get(i)
@@ -62,26 +67,27 @@ def choose(s,records,active,sample,blocked_groups=()):
                 raise ad.RetryAdmission('group reserved')
             ad.evaluate(kind,disk,floor,t['path'],active,sample)
         except ad.RetryAdmission:
-            if younger>=8:return None
+            postponed=True
+            if younger>=8:return none('resource-postpone')
             continue
         return i
-    return None
+    return none('resource-postpone' if postponed else 'no-authorized-candidate')
 
-def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_groups=(),refresh_blocked=None,fence=None,recheck=None):
+def dispatch_once(s,records,active,sample,persist,enqueue,refresh=None,blocked_groups=(),refresh_blocked=None,fence=None,recheck=None,report=lambda reason:None):
     # Caller must hold the shared admission gate and single-controller lock.
-    i=choose(s,records,active,sample,blocked_groups)
+    i=choose(s,records,active,sample,blocked_groups,report=report)
     if i is None:return None
     if refresh is not None:
         fresh=refresh(); t=fresh['tasks'].get(i)
         state=record_state(records[i],t) if t else 'changed'
-        if state=='stale':return None
+        if state=='stale':report('authority-hold');return None
         if state=='changed':
-            persist(i,{**records[i],'phase':'held','reason':'identity or stash changed'});return None
-        if not ad.group_ok(fresh):return None
-        if recheck is not None and recheck(fresh)!=i:return None
+            persist(i,{**records[i],'phase':'held','reason':'identity or stash changed'});report('authority-hold');return None
+        if not ad.group_ok(fresh):report('authority-hold');return None
+        if recheck is not None and recheck(fresh)!=i:report('admission-changed');return None
         g=t['group']
-        if refresh_blocked is not None and g in refresh_blocked(fresh):return None
-        if sum(x.get('group')==g and any(k in x['status'] for k in ('Queued','Running','Paused')) for x in fresh['tasks'].values())>=fresh['groups'][g]['parallel_tasks']:return None
+        if refresh_blocked is not None and g in refresh_blocked(fresh):report('resource-postpone');return None
+        if sum(x.get('group')==g and any(k in x['status'] for k in ('Queued','Running','Paused')) for x in fresh['tasks'].values())>=fresh['groups'][g]['parallel_tasks']:report('resource-postpone');return None
     if fence is not None:fence()
     original={**records[i]}
     rec={**original,'phase':'dispatching'}

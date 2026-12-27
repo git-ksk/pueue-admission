@@ -18,6 +18,23 @@ class Recovery(unittest.TestCase):
         self.path.chmod(0o600)
     def check(self):return rec.check(self.path,json.dumps(self.lease),self.s,self.rows)
     def test_terminal_orphan(self):self.assertEqual(self.check()['ids_checked'],[100,101,102,103])
+    def test_legacy_receipt_must_identify_the_launched_worker(self):
+        directory=self.root/'resource-waiting'
+        directory.mkdir(mode=0o700)
+        path=directory/(self.token+'.json')
+        receipt=dict(task='42',created_at=TIME,token=self.token,kind='unit',
+                     generation=rec.waiting.GEN,owner_pid=100,first_wait=1,updated=2,
+                     phase='launch-boundary',reason=None,result=None,auto_replay=False)
+        for bad in ({},[],dict(receipt,owner_pid=100.0),dict(receipt,task='43'),
+                    dict(receipt,token='b'*32),dict(receipt,kind='build'),
+                    dict(receipt,phase='waiting'),dict(receipt,native_start=TIME),
+                    dict(receipt,generation='unknown'),dict(receipt,auto_replay=True)):
+            with self.subTest(bad=bad):
+                r.write_lease(path,bad)
+                self.assertIsNone(self.check())
+        for valid in (receipt,dict(receipt,phase='terminal',result=75)):
+            r.write_lease(path,valid)
+            self.assertIsNotNone(self.check())
     def test_pinned_terminal_result_contract(self):
         valid=self.task['status']['Done'].copy()
         for result in ('Success','Killed','Errored',{'Failed':75},{'Failed':-(2**31)}):

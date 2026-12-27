@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,42 @@ class Release(unittest.TestCase):
             self.assertFalse(binary.is_symlink())
             self.assertEqual(state.read_bytes(), b"unchanged")
             self.assertEqual(resource_config.load_config(home), cfg)
+
+    def test_protected_activation_presence_fences_all_switches(self):
+        # Synthetic private legacy generations only, no daemon or actual
+        # Keychain. Contents and entry type do not weaken denial evidence.
+        for shape in ("marker","root","both","malformed","dangling-marker",
+                      "dangling-root","partial-root","unknown"):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as directory:
+                home=Path(directory).resolve()/"private"
+                install.manage("install",home)
+                link=home/".local/bin";old=link.resolve()
+                install.manage("upgrade",home);current=link.resolve()
+                state=home/".local/state";marker=state/"resource-protected-delivery-v1.json"
+                root=state/"resource-protected-v1"
+                if shape in ("marker","both","malformed"):marker.write_bytes(b"{}" if shape!="malformed" else b"invalid")
+                if shape in ("root","both"):root.mkdir(mode=0o700)
+                if shape=="dangling-marker":marker.symlink_to(state/"absent")
+                if shape=="dangling-root":root.symlink_to(state/"absent")
+                if shape=="partial-root":root.write_bytes(b"incomplete")
+                real_stat=os.stat
+                def observed(name,*args,**kwargs):
+                    if shape=="unknown" and name==marker.name and kwargs.get("dir_fd") is not None:
+                        raise PermissionError("synthetic unavailable observation")
+                    return real_stat(name,*args,**kwargs)
+                names=lambda p:set(x.name for x in p.iterdir())
+                before=(names(state),names(home/".local"),names(home/".local/admission-versions"))
+                with patch.object(install.os,"stat",side_effect=observed):
+                    for action,generation in (("upgrade",None),("rollback",old.name),("uninstall",None)):
+                        with self.subTest(action=action),self.assertRaisesRegex(ValueError,"protected state"):
+                            install.manage(action,home,generation)
+                        self.assertEqual(link.resolve(),current)
+                        self.assertEqual(before,(names(state),names(home/".local"),names(home/".local/admission-versions")))
+                    # Verified generations also run the actual offline
+                    # package guard before taking/writing any switch gate.
+                    with self.assertRaisesRegex(ValueError,"protected state"):
+                        with install.offline_package_guard(home):self.fail("protected switch admitted")
+                    self.assertEqual(before,(names(state),names(home/".local"),names(home/".local/admission-versions")))
 
     def test_installed_runtime_requires_active_private_namespace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -123,6 +160,68 @@ class Release(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     park.read()
                 self.assertFalse(root.exists())
+
+    def test_package_schema_matches_stock_payload_identity(self):
+        import resource_package as package
+        import resource_waiting as stock
+        launch={"schema":1,"task":"1","created_at":"2026-12-25T01:00:00+00:00",
+                "token":"a"*32,"kind":"unit","generation":stock.GEN,
+                "owner_pid":123,"supervisor_birth":"fixture-birth","launch_id":"b"*32,
+                "native_enqueued_at":"2026-12-25T01:00:01+00:00","native_start":"2026-12-25T01:00:02+00:00"}
+        self.assertEqual(package.OUTCOME_GEN,stock.GEN)
+        self.assertTrue(package.valid_launch(launch) and stock._valid_identity(launch))
+        for field in launch:
+            missing={k:v for k,v in launch.items() if k!=field}
+            self.assertEqual(package.valid_launch(missing),stock._valid_identity(missing))
+            self.assertFalse(package.valid_launch(missing))
+        for field,v in (("schema",True),("owner_pid",1),("native_start","unknown"),("task","not-id")):
+            bad={**launch,field:v}
+            self.assertEqual(package.valid_launch(bad),stock._valid_identity(bad))
+            self.assertFalse(package.valid_launch(bad))
+        exit={**launch,"child_pid":456,"exit_code":0}
+        self.assertTrue(package.valid_exit(exit,launch) and stock._valid_exit(exit,launch))
+        for field,v in (("exit_code",0.0),("child_pid",True),("native_start","2026-12-25T01:00:03+00:00")):
+            bad={**exit,field:v}
+            self.assertEqual(package.valid_exit(bad,launch),stock._valid_exit(bad,launch))
+            self.assertFalse(package.valid_exit(bad,launch))
+
+    def test_package_only_pins_required_direct_helper_sources(self):
+        import io,json,stat,zipfile
+        import resource_package as pkg
+        required={"native/keychain-direct.c","native/keychain-custody-wire.h"}
+        self.assertEqual({n for n in pkg.SOURCE_FILES if n.startswith("native/")},required)
+        sources={n:("synthetic "+n).encode() for n in pkg.SOURCE_FILES}
+        revision="a"*40
+        metadata={"schema":2,"version":pkg.VERSION,"target":pkg.TARGET,"revision":revision,
+                  "source":pkg.source_record(sources),"wheels":pkg.WHEELS}
+        entries={"package.json":pkg.canonical(metadata),**{"source/"+n:v for n,v in sources.items()},
+                 **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}}
+        def archive(values,link=None):
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_STORED) as z:
+                for name,value in sorted(values.items()):
+                    member=zipfile.ZipInfo(name,date_time=(1980,1,1,0,0,0))
+                    member.create_system=3
+                    member.external_attr=((stat.S_IFLNK if name==link else stat.S_IFREG)|0o600)<<16
+                    z.writestr(member,value)
+            return buf.getvalue()
+        # Stub wheel decoding only; real wheel/package assembly and
+        # installed dependency verification are separate acceptance checks.
+        with patch.object(pkg,"wheel_data",return_value={}):
+            good=archive(entries)
+            _,result=pkg.parse_artifact(good,pkg.digest(good),revision)
+            for n in required:
+                self.assertEqual(result[n],sources[n])
+                self.assertEqual(metadata["source"][n]["mode"],0o400)
+                self.assertEqual(metadata["source"][n]["sha256"],pkg.digest(sources[n]))
+                member="source/"+n
+                for bad in (archive({**entries,member:b"changed"}),
+                            archive({k:v for k,v in entries.items() if k!=member}),
+                            archive(entries,link=member)):
+                    with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
+            for extra in ("source/native/legacy-helper.c","source/native/../outside.c"):
+                bad=archive({**entries,extra:b"unexpected"})
+                with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
 
     def test_deploy_not_parkable(self):
         with self.assertRaises(rt.Deferred):

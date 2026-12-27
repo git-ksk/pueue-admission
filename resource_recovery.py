@@ -2,6 +2,7 @@
 import argparse, datetime, json, os, re, stat, time, subprocess
 import resource_runtime as rt
 import resource_admission as ad
+import resource_waiting as waiting
 from resource_platform import MacOSPlatform
 
 HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
@@ -42,8 +43,11 @@ def _hold(reason, **details):
 def _assessment(path, raw, s, rows):
     m=NAME.fullmatch(path.name)
     if not m:return _hold('unrecognized_lease')
-    d=json.loads(raw)
-    if d.get('phase') not in ('running','stopping','unresolved'):return _hold('launch_identity_uncertain')
+    try:
+        d=waiting._strict_json(raw if isinstance(raw,bytes) else raw.encode())
+    except (ValueError,RecursionError):
+        return _hold('invalid_lease_record')
+    if not isinstance(d,dict) or d.get('phase') not in ('running','stopping','unresolved'):return _hold('launch_identity_uncertain')
     i=str(d.get('task'))
     if re.fullmatch(r'(?:0|[1-9][0-9]{0,19})',i) is None:
         return _hold('native_identity_unconfirmed')
@@ -66,6 +70,32 @@ def _assessment(path, raw, s, rows):
         return _hold('invalid_process_evidence')
     if not isinstance(d.get('supervisor_birth'),str) or not d['supervisor_birth'] or not isinstance(d.get('leader_birth'),str) or not d['leader_birth']:
         return _hold('invalid_process_evidence')
+    native=(done['enqueued_at'],done['start'])
+    exit_code=None
+    legacy_phase=None
+    try:
+        if 'launch_id' in d:
+            receipt=waiting.read_waiting_for_outcome(path.parent,token)
+            launch=waiting.verified_launch(path.parent,receipt,task=i,created=d['created_at'],
+                                           token=token,kind=ad.task_info(t)[0],native=native)
+            if (d['launch_id']!=launch['launch_id'] or supervisor!=launch['owner_pid']
+                    or d['supervisor_birth']!=launch['supervisor_birth']):
+                return _hold('launch_identity_uncertain')
+            exit_code=waiting.recovery_exit(path.parent,launch,pgid)
+        else:
+            # An incomplete modern lease must never use the legacy path.
+            root=path.parent/'resource-outcomes'
+            if any(rt.exists_strict(root/(token+suffix)) for suffix in
+                   ('-launch.json','-pending.json','-exit.json')):
+                return _hold('launch_identity_uncertain')
+            if rt.exists_strict(path.parent/'resource-waiting'/(token+'.json')):
+                receipt=waiting.read_waiting_for_outcome(path.parent,token)
+                if not waiting.valid_legacy_wait(receipt,task=i,created=d['created_at'],token=token,
+                                                 kind=ad.task_info(t)[0],supervisor=supervisor):
+                    return _hold('launch_identity_uncertain')
+                legacy_phase=receipt['phase']
+    except (OSError,ValueError,KeyError,TypeError,RecursionError,rt.Deferred):
+        return _hold('launch_identity_uncertain')
     births={supervisor:d['supervisor_birth'],pgid:d['leader_birth']}
     for key in ('observed','remaining','known'):
         observed=d.get(key,{})
@@ -94,6 +124,8 @@ def _assessment(path, raw, s, rows):
         return _hold('residual_process_evidence',task=str(i),reused_pids=reused,
                      observed_detached_pids=detached,residual_pids=residual)
     evidence={'task':str(i),'token':m[1],'created_at':d['created_at'],'result':done['result'],'end':done['end'],
+              'enqueued_at':native[0],'start':native[1],'launch_id':d.get('launch_id'),
+              'exit_code':exit_code,'legacy_phase':legacy_phase,
               'ids_checked':sorted(ids),'pgid':pgid,'groups_checked':sorted(groups)}
     return {'status':'candidate','reason':'needs_two_locked_samples','evidence':evidence}
 
@@ -116,7 +148,8 @@ def _recovery_journal(token):
     return rt.emergency_path('v2-'+token+'-recovery')
 
 def _journal_exists(token):
-    return rt.exists_strict(_recovery_journal(token)) or rt.exists_strict(rt.emergency_path('v2-'+token))
+    return (rt.exists_strict(_recovery_journal(token)) or rt.exists_strict(rt.emergency_path('v2-'+token))
+            or rt.exists_strict(rt.cleanup_path('v2-'+token)))
 
 def inspect(token):
     """One bounded read-only observation; never authorization or proof of absence."""
@@ -125,6 +158,7 @@ def inspect(token):
     try:
         if _journal_exists(token):return _hold('emergency_or_recovery_journal_present')
         _,raw=_read_lease(path)
+        rt.activate_protected_fixture_observer()
         result=_assessment(path,raw,rt.state(),snapshot())
         # A journal appearing after the sample is still a hold.
         if _journal_exists(token):return _hold('emergency_or_recovery_journal_present')

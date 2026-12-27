@@ -100,13 +100,17 @@ def fixture_worker(root, worker_args):
     owned_root(root)
     require(Path.home() == root / "home" and rt.S == root / "home/.local/state",
             "fixture worker HOME does not match the owned queue")
-    require(len(worker_args) in (10, 11) and worker_args[:4] == ["v2-run", "--class", GROUP, "--token"]
+    kind = worker_args[2] if len(worker_args) >= 3 else None
+    require(len(worker_args) in (10, 11) and kind in (GROUP, "deploy")
+            and worker_args[:4] == ["v2-run", "--class", kind, "--token"]
             and ad.TOKEN.fullmatch(worker_args[4])
             and worker_args[5:10] == ["--disk-mib", "32", "--min-free-gib", "10", "--"]
             and (len(worker_args) == 10 or worker_args[10] == str(uuid.UUID(hex=worker_args[4]))),
             "unsupported fixture worker command")
     token = worker_args[4]
     meta = json.loads((root / (token + "-native-task.json")).read_text(encoding="utf-8"))
+    require(kind == meta.get("kind", GROUP) and (kind == GROUP or meta.get("detached") is True),
+            "fixture workload class changed")
     require(meta["token"] == token and meta["id"].isascii() and meta["id"].isdecimal()
             and type(meta["seconds"]) is int and meta["seconds"] in (0, 10),
             "fixture worker identity changed")
@@ -133,10 +137,10 @@ def fixture_worker(root, worker_args):
             output=subprocess.check_output([meta["client"],"--config",str(config),"--color","never","status","--json"],
                                            text=True,timeout=5)
             task=json.loads(output)["tasks"][meta["id"]]
-            require(task["created_at"]==meta["created_at"] and ad.task_info(task)[:2]==(GROUP,token)
+            require(task["created_at"]==meta["created_at"] and ad.task_info(task)[:2]==(kind,token)
                     and "Running" in task["status"],"fixture native attempt not running")
             return task
-        receipt = waiting.identity(meta["id"], native_row(), GROUP, token)
+        receipt = waiting.identity(meta["id"], native_row(), kind, token)
         if meta.get("pause_after_reap"):
             original_record = waiting.record_payload_exit
             def pause_after_reap(*args):
@@ -163,23 +167,23 @@ def run_recovery():
         return recovery.recover_locked()
 
 
-def register_managed(q, wrapper, seconds, *, detached=False,pause_after_reap=False,same_group=False):
+def register_managed(q, wrapper, seconds, *, detached=False,pause_after_reap=False,same_group=False,kind=GROUP):
     token = uuid.uuid4().hex
-    command = [str(wrapper), "v2-run", "--class", GROUP, "--token", token,
+    command = [str(wrapper), "v2-run", "--class", kind, "--token", token,
                "--disk-mib", "32", "--min-free-gib", "10", "--"]
-    task = q.add(*command, options=("--stashed", "--group", GROUP))
+    task = q.add(*command, options=("--stashed", "--group", ad.GROUP[kind]))
     original = q.status(task, "Stashed")
-    require(ad.task_info(original) == (GROUP, token, 32, 10), "native task is not recognized")
+    require(ad.task_info(original) == (kind, token, 32, 10), "native task is not recognized")
     (q.root / (token + "-native-task.json")).write_text(json.dumps({
         "id": task, "token": token, "created_at": original["created_at"], "seconds": seconds, "detached": detached, "pause_after_reap":pause_after_reap,"same_group":same_group,
-        "client":q.client,"daemon_pid":q.child.pid,
+        "client":q.client,"daemon_pid":q.child.pid,"kind":kind,
     }), encoding="utf-8")
     return token, task, original
 
 
 
-def detached_scenario(q, wrapper, *, same_group=False):
-    token, task, original = register_managed(q, wrapper, 0, detached=True,same_group=same_group)
+def detached_scenario(q, wrapper, *, same_group=False,kind=GROUP):
+    token, task, original = register_managed(q, wrapper, 0, detached=True,same_group=same_group,kind=kind)
     slot = "v2-" + token
     lease = rt.lease_path(slot)
     marker, quit_parent, quit_helper, ready = (
@@ -266,6 +270,8 @@ def detached_scenario(q, wrapper, *, same_group=False):
             "idle tick did not preserve the original lease and evidence")
     checks = json.loads(evidence[0].read_text(encoding="utf-8"))["checks"]
     require(len(checks) == 2 and checks[0] == checks[1]
+            and checks[0]["launch_id"] == json.loads(raw)["launch_id"]
+            and (checks[0]["enqueued_at"], checks[0]["start"]) == waiting.native_attempt(terminal["status"])
             and checks[0]["task"] == task and checks[0]["result"] == {"Failed": 75}
             and checks[0]["created_at"] == original["created_at"],
             "idle tick did not corroborate terminal identity twice")
@@ -422,6 +428,10 @@ def scenario(q):
             "manual stash, terminal identity or observed launch count changed")
     detached_scenario(q, wrapper)
     detached_scenario(q, wrapper,same_group=True)
+    # Same harmless local child, with deploy identity and its native group.
+    # No credentials, SDK, upload, or access to a real deployment endpoint.
+    q.cli("group", "add", ad.GROUP["deploy"], "--parallel", "1")
+    detached_scenario(q, wrapper,kind="deploy")
     crash_after_reap(q, wrapper)
     require(q.status(manual, "Stashed") == manual_row, "manual stash changed during detached recovery")
     q.stop()

@@ -36,6 +36,8 @@ def readonly_command(cmd):
             f'model_reasoning_effort="{profile.reasoning_effort}"','-s','read-only','--json','--']
     return len(cmd)==len(prefix)+1 and list(cmd[:-1])==prefix and bool(cmd[-1].strip()) and cmd[-1].strip()!='-'
 def command_digest(t):
+    if rt.SOURCE_DELIVERY is not None and t.get("_source_opaque"):
+        return rt.SOURCE_DELIVERY.fingerprint(t)
     return hashlib.sha256(json.dumps([rt.identity(t),t.get('group'),t.get('path'),t.get('command')],separators=(',',':')).encode()).hexdigest()
 def review_profile(t):
     w=rt.words(t)
@@ -95,6 +97,9 @@ def own(s,kind,token):
     if len(matches)!=1 or matches[0][1].get('group')!=os.environ.get('PUEUE_GROUP'):raise rt.Deferred('cannot identify v2 task')
     return matches[0]
 def snapshot():
+    if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.sample()
+    return native_sample()
+def native_sample():
     try:
         pressure=HOST.pressure()
         return HOST.disk_free_bytes()/2**30,pressure,HOST.load_averages()[:2]

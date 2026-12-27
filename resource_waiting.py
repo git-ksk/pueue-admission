@@ -202,14 +202,16 @@ def _publish_new(path, record):
     finally:
         os.close(parent)
 
-def begin_outcome(state, receipt, supervisor_birth, *, slot, task, created):
+def begin_outcome(state, receipt, supervisor_birth, *, slot, task, created, protected_parallel=False):
     if not isinstance(receipt,dict) or any(k not in receipt for k in ("native_enqueued_at","native_start")):
         raise rt.Deferred("native launch attempt evidence unavailable")
     attempt = {k: receipt[k] for k in ("task", "created_at", "token", "kind", "generation", "owner_pid", "native_enqueued_at", "native_start")}
     attempt.update(schema=1, supervisor_birth=supervisor_birth, launch_id=uuid.uuid4().hex)
     if (not _valid_identity(attempt) or attempt["owner_pid"] != os.getpid()
             or attempt["task"] != task or attempt["created_at"] != created
-            or slot != "v2-" + attempt["token"]):
+            or type(protected_parallel) is not bool
+            or (protected_parallel and (slot!="extra" or attempt["kind"]!="parallel"))
+            or (not protected_parallel and (slot!="v2-"+attempt["token"] or attempt["kind"]=="parallel"))):
         raise ValueError("invalid launch identity")
     root = _root(state, create=True)
     token = attempt["token"]
@@ -267,8 +269,37 @@ def read_waiting_for_outcome(state, token):
     return _read(root / (token + ".json"))
 
 
-def observe_payload_exit(state, receipt, *, task, created, token, kind, native):
-    """Return only an exit code bound to the native task, never raw receipts."""
+def extra_fence_relation(live,task,created,native_tasks=None):
+    """Only a complete, distinct native lease identity is unrelated.
+
+    Unreadable, missing or malformed records are not clearance. The
+    exit receipt remains an independent observation from cleanup status.
+    """
+    if (type(live) is not dict or type(live.get("task")) is not str or not TASK.fullmatch(live["task"])
+            or not _timestamp(live.get("created_at")) or live.get("phase") not in ("starting","running","stopping","unresolved")
+            or type(live.get("supervisor")) is not int or live["supervisor"]<=1
+            or type(live.get("supervisor_birth")) is not str or not live["supervisor_birth"].strip()
+            or type(live.get("health_protocol")) is not int or live["health_protocol"]!=1
+            or type(live.get("time")) not in (int,float) or not 0<live["time"]<=10**12 or not math.isfinite(live["time"])
+            or ("launch_id" in live and (type(live["launch_id"]) is not str or not TOKEN.fullmatch(live["launch_id"])))):
+        return "unknown"
+    if live["phase"]!="starting" or "pgid" in live:
+        if (type(live.get("pgid")) is not int or live["pgid"]<=1 or live["pgid"]==live["supervisor"]
+                or type(live.get("leader_birth")) is not str or not live["leader_birth"].strip()):
+            return "unknown"
+    if (live["task"],live["created_at"])==(task,created):return "same"
+    row=native_tasks.get(live["task"]) if type(native_tasks) is dict else None
+    if (type(row) is not dict or type(row.get("id")) is not int or str(row["id"])!=live["task"]
+            or type(row.get("created_at")) is not str or row["created_at"]!=live["created_at"]
+            or row.get("group")!="opportunistic" or type(row.get("status")) is not dict
+            or len(row["status"])!=1 or not set(row["status"])<={"Running","Paused","Done"}
+            or rt.route(row)!="opportunistic"):
+        return "unknown"
+    return "other"
+
+
+def verified_launch(state, receipt, *, task, created, token, kind, native):
+    """Bind the native attempt to both receipts, even if the supervisor died before reap."""
     if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
         raise ValueError("invalid outcome identity")
     root = _root(state)
@@ -286,12 +317,51 @@ def observe_payload_exit(state, receipt, *, task, created, token, kind, native):
             or (launch["task"], launch["created_at"], launch["token"], launch["kind"]) != (task, created, token, kind)
             or native != (launch["native_enqueued_at"],launch["native_start"])):
         raise ValueError("outcome identity mismatch")
+    return launch
+
+
+def recovery_exit(state, launch, pgid):
+    """An interrupted supervisor can leave no exit, but never a conflicting one."""
+    root = _root(state)
+    path = root / (launch["token"] + "-exit.json")
+    if not _exists(path):
+        return None
+    final = _read(path)
+    if not _valid_exit(final, launch) or final["child_pid"] != pgid:
+        raise ValueError("conflicting recovery outcome")
+    return final["exit_code"]
+
+
+def valid_legacy_wait(receipt, *, task, created, token, kind, supervisor):
+    expected = dict(task=task, created_at=created, token=token, kind=kind,
+                    owner_pid=supervisor, generation=GEN)
+    return (isinstance(receipt, dict)
+            and set(receipt) == set(expected) | {"first_wait", "updated", "phase", "reason", "result", "auto_replay"}
+            and all(type(receipt[k]) is type(v) and receipt[k] == v for k, v in expected.items())
+            and all(type(receipt[k]) in (int, float) and 0 < receipt[k] <= 10**12
+                    for k in ("first_wait", "updated"))
+            and receipt["auto_replay"] is False and receipt["reason"] is None
+            and ((receipt["phase"] == "launch-boundary" and receipt["result"] is None)
+                 or (receipt["phase"] == "terminal" and type(receipt["result"]) is int
+                     and -(2**31) <= receipt["result"] < 2**31)))
+
+
+def observe_payload_exit(state, receipt, *, task, created, token, kind, native, native_tasks=None):
+    """Return only an exit code bound to the native task, never raw receipts."""
+    launch = verified_launch(state, receipt, task=task, created=created, token=token, kind=kind, native=native)
+    root = _root(state)
     final = _read(root / (token + "-exit.json"))
     if not _valid_exit(final, launch):raise ValueError("outcome evidence uncertain")
-    lease = state / ("resource-v2-" + token + "-lease.json")
+    lease = state / ("resource-extra-lease.json" if kind=="parallel" else "resource-v2-" + token + "-lease.json")
     if _exists(lease):
         live = _read(lease, LEASE_LIMIT)
-        if (not isinstance(live, dict) or live.get("task") != task
+        # The extra slot can contain another independently bound task;
+        # never attribute that new lease to a historical protected child.
+        if kind=="parallel":
+            relation=extra_fence_relation(live,task,created,native_tasks)
+            if relation=="unknown":raise ValueError("extra lease identity unavailable")
+            if relation=="other":live=None
+        if live is not None and (not isinstance(live, dict) or live.get("task") != task
                 or live.get("created_at") != created or live.get("launch_id") != launch["launch_id"]
                 or live.get("supervisor") != launch["owner_pid"]
                 or live.get("supervisor_birth") != launch["supervisor_birth"]

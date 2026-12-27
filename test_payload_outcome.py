@@ -20,6 +20,114 @@ TASK = "88"
 
 
 class PayloadOutcome(unittest.TestCase):
+    def test_recovery_checks_exit_before_archiving_in_both_samples(self):
+        import resource_recovery as recovery
+        attempt = self.attempt()
+        self.done()
+        child = os.getpid()+1
+        path = rt.lease_path(self.slot)
+        rt.write_lease(path, dict(task=TASK, created_at=CREATED, phase="running",
+                       supervisor=os.getpid(), supervisor_birth="fixture-birth",
+                       pgid=child, leader_birth="child-birth", launch_id=attempt["launch_id"]))
+        final = self.state/"resource-outcomes"/(TOKEN+"-exit.json")
+        valid = dict(attempt, child_pid=child, exit_code=0)
+        with patch.object(rt,"state",return_value={"tasks":{TASK:self.row}}), \
+             patch.object(recovery,"snapshot",return_value={1:(0,1,"init","S")}), rt.Gate():
+            for bad in ({}, dict(valid,child_pid=child+1), dict(valid,generation="other"),
+                        dict(valid,exit_code=False)):
+                rt.write_lease(final,bad)
+                self.assertEqual(recovery.inspect(TOKEN)["status"],"held")
+                self.assertEqual(recovery.recover_locked(),[])
+            for changed in (dict(valid,child_pid=child+1), dict(valid,exit_code=75)):
+                rt.write_lease(final,valid)
+                with patch.object(recovery.time,"sleep",side_effect=lambda _:rt.write_lease(final,changed)):
+                    self.assertEqual(recovery.recover_locked(),[])
+                self.assertTrue(path.exists())
+            rt.write_lease(final,valid)
+            self.assertEqual(recovery.recover_locked(),[TASK])
+            self.assertEqual(self.observe(),0)
+
+    def test_recovery_requires_original_native_attempt(self):
+        import resource_recovery as recovery
+        attempt = self.attempt()
+        self.done(75)
+        lease = {"task":TASK, "created_at":CREATED, "phase":"running",
+                 "supervisor":os.getpid(), "supervisor_birth":"fixture-birth",
+                 "pgid":os.getpid()+1, "leader_birth":"child-birth", "launch_id":attempt["launch_id"]}
+        path = rt.lease_path(self.slot)
+        rt.write_lease(path,lease)
+        terminal = self.row["status"]["Done"]
+        # Mock an absent supervisor, without touching a live native queue.
+        with patch.object(rt,"state",return_value={"tasks":{TASK:self.row}}), \
+             patch.object(recovery,"snapshot",return_value={1:(0,1,"init","S")}), rt.Gate():
+            for field in ("start","enqueued_at"):
+                with self.subTest(field=field), patch.dict(terminal,{field:"2026-12-25T19:00:01+09:00"}):
+                    self.assertEqual(recovery.recover_locked(),[])
+                    self.assertEqual(recovery.inspect(TOKEN)["status"],"held")
+            for change in ({"launch_id":"b"*32},{"supervisor_birth":"other"},{"supervisor":os.getpid()+2}):
+                rt.write_lease(path,{**lease,**change})
+                self.assertEqual(recovery.recover_locked(),[])
+            rt.write_lease(path,{k:v for k,v in lease.items() if k!="launch_id"})
+            self.assertEqual(recovery.recover_locked(),[])
+            rt.write_lease(path,lease)
+            with patch.object(recovery.time,"sleep",side_effect=lambda _:terminal.update(start="2026-12-26T19:00:00+09:00")):
+                self.assertEqual(recovery.recover_locked(),[])
+            terminal["start"]=CREATED
+            launch = self.state/"resource-outcomes"/(TOKEN+"-launch.json")
+            launch.rename(launch.with_suffix(".saved"))
+            self.assertEqual(recovery.recover_locked(),[])
+            launch.with_suffix(".saved").rename(launch)
+            # An interrupted supervisor may have no exit record.
+            self.assertEqual(recovery.recover_locked(),[TASK])
+            audit=json.loads(next(self.state.glob("*-evidence.json")).read_text())
+            self.assertEqual(audit["checks"][0]["launch_id"],attempt["launch_id"])
+            self.assertEqual(audit["checks"][0],audit["checks"][1])
+
+    def test_slow_identity_probe_does_not_strand_stopping_supervisor(self):
+        import time
+        script = """
+import resource_runtime as rt, sys, time, pathlib
+rt.S=pathlib.Path(sys.argv[1])
+rt.START=rt.S/'start.lock'
+def stop():
+    (rt.S/'ready').touch()
+    deadline=time.monotonic()+12
+    while not (rt.S/'checking').exists() and time.monotonic()<deadline:time.sleep(.02)
+    return 'fixture stop'
+with rt.lock(rt.S/'other.lock') as fd, rt.Gate() as gate:
+    result=rt.supervise([sys.executable,'-B','-c','import time;time.sleep(15)'],'other',fd,gate,monitor=stop)
+sys.exit(result)
+"""
+        with subprocess.Popen([sys.executable,"-B","-c",script,str(self.state)],
+                              cwd=Path(__file__).parent, stdout=subprocess.PIPE, text=True) as other:
+            deadline=time.monotonic()+8
+            while not (self.state/"ready").exists() and time.monotonic()<deadline:
+                time.sleep(.02)
+            self.assertTrue((self.state/"ready").exists())
+            def slow_probe():
+                (self.state/"checking").touch()
+                time.sleep(3)
+            # The first worker has withdrawn health while we observed the queue.
+            # Our final check must refuse spawn even though we still hold Gate.
+            with self.assertRaises(rt.Deferred):
+                self.supervise(0,verify_payload_identity=slow_probe)
+            output=other.communicate(timeout=15)[0]
+            self.assertEqual(other.returncode,75,output)
+            self.assertIn("RESULT INTERRUPTED: fixture stop",output)
+            self.assertFalse((self.root/"payload-marker").exists())
+            self.assertFalse(rt.lease_path("other").exists())
+            rt.check_emergency()
+
+    def test_identity_timeout_never_spawns(self):
+        def timeout():
+            raise subprocess.TimeoutExpired("fixture",3)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.supervise(0,verify_payload_identity=timeout)
+        self.assertFalse((self.root/"payload-marker").exists())
+        self.assertFalse(rt.lease_path(self.slot).exists())
+        with self.assertRaises(rt.Deferred):
+            waiting.previous(self.receipt)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -271,3 +379,72 @@ class PayloadOutcome(unittest.TestCase):
             self.assertLess(child.returncode,0)
         finally:
             if child.poll() is None:child.kill();child.wait(timeout=3)
+
+class ParallelFenceObservation(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.state=Path(temp.name);self.token="bd"*16;self.task="19"
+        original_state=rt.S
+        self.bin=self.state/"bin";self.bin.mkdir(mode=0o700)
+        stack=contextlib.ExitStack();self.addCleanup(stack.close)
+        stack.enter_context(patch.multiple(rt,S=self.state,B=self.bin,SOURCE_DELIVERY=object()))
+        self.assertEqual(rt.S.resolve(),self.state.resolve())
+        self.assertNotEqual(rt.S.resolve(),original_state.resolve())
+        self.created=CREATED
+        self.row={"id":int(self.task),"created_at":self.created,"group":"opportunistic",
+                  "_protected_delivery":self.token,"_protected_route":"parallel",
+                  "_protected_info":("parallel",self.token,128,15.0),
+                  "status":{"Running":{"enqueued_at":CREATED,"start":CREATED}}}
+        self.receipt=waiting.identity(self.task,self.row,"parallel",self.token)
+        waiting.mark(self.receipt,"launch-boundary",None)
+        attempt=waiting.begin_outcome(self.state,self.receipt,"synthetic-owner-birth",slot="extra",
+                    task=self.task,created=CREATED,protected_parallel=True)
+        waiting.record_payload_exit(self.state,attempt,os.getpid()+10,0)
+        waiting.mark(self.receipt,"terminal",None,result=0)
+        self.row["status"]={"Done":{"enqueued_at":CREATED,"start":CREATED,"end":CREATED,"result":"Success"}}
+        self.lease=self.state/"resource-extra-lease.json"
+        self.emergency=self.state/"resource-extra-emergency.json"
+    def status(self,other_native=False):
+        tasks={self.task:self.row}
+        if other_native:
+            tasks["20"]={"id":20,"created_at":CREATED,"group":"opportunistic",
+                         "status":{"Running":{"enqueued_at":CREATED,"start":CREATED}},
+                         "command":shlex.join([str(self.bin/"resource-parallel"),"--token","ef"*16,"--","/usr/bin/true"])}
+        return runpy.run_path(str(Path(__file__).with_name("resource-status")))["payload_observation"](
+            {"tasks":tasks},self.task)
+
+    def other(self):
+        return {"task":"20","created_at":CREATED,"phase":"running","supervisor":101,
+                "supervisor_birth":"other-owner","pgid":102,"leader_birth":"other-child",
+                "health_protocol":1,"time":1.0}
+
+    def test_distinct_valid_extra_lease_not_attributed_to_old_child(self):
+        rt.write_lease(self.lease,self.other())
+        status=self.status(other_native=True)
+        self.assertEqual((status["payload_state"],status["payload_exit_code"],status["cleanup_fence"]),
+                         ("EXIT_OBSERVED",0,"NO_FENCE_OBSERVED"))
+        unknown=self.status()
+        self.assertEqual((unknown["payload_state"],unknown["cleanup_fence"]),("UNKNOWN","UNKNOWN"))
+
+    def test_unknown_extra_identity_does_not_infer_clean_or_exit(self):
+        for malformed in ({},{"task":"garbage","created_at":"garbage"},
+                          {"task":"20","created_at":CREATED},
+                          {**self.other(),"supervisor_birth":""},{**self.other(),"health_protocol":True},
+                          {**self.other(),"time":10**400}):
+            rt.write_lease(self.lease,malformed)
+            status=self.status()
+            self.assertEqual((status["payload_state"],status["cleanup_fence"]),("UNKNOWN","UNKNOWN"))
+
+    def test_malformed_or_disappeared_emergency_cleanup_unknown_independent_exit(self):
+        rt.write_lease(self.emergency,{})
+        status=self.status()
+        self.assertEqual((status["payload_state"],status["cleanup_fence"]),("EXIT_OBSERVED","UNKNOWN"))
+        original=waiting._read
+        def disappear(path,*a,**kw):
+            if path==self.emergency:
+                path.unlink()
+                raise FileNotFoundError
+            return original(path,*a,**kw)
+        with patch.object(waiting,"_read",side_effect=disappear):
+            status=self.status()
+        self.assertEqual((status["payload_state"],status["cleanup_fence"]),("EXIT_OBSERVED","UNKNOWN"))

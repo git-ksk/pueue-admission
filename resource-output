@@ -1,0 +1,29 @@
+#!/opt/homebrew/bin/python3
+"""Explicit opt-in authorized diagnostic export or expiry pruning."""
+import argparse,json,sys
+
+class FixedParser(argparse.ArgumentParser):
+    def error(self,message):
+        print('{"state":"HOLD"}',flush=True);raise SystemExit(75)
+
+def main():
+    p=FixedParser(description=__doc__)
+    p.add_argument("action",choices=("read","prune","reconcile"));p.add_argument("--task",required=True)
+    p.add_argument("--enqueued",required=True);p.add_argument("--started",required=True)
+    p.add_argument("--authorization",required=True);p.add_argument("--stream",default="")
+    p.add_argument("--destination",default="")
+    a=p.parse_args()
+    try:
+        import resource_runtime as rt
+        rt.activate_protected_fixture_observer()
+        if rt.SOURCE_DELIVERY is None:raise ValueError("protected output unavailable")
+        service=rt.SOURCE_DELIVERY.output_service()
+        attempt=(a.enqueued,a.started)
+        outcome=(service.reconcile(a.task,attempt,a.stream,a.destination,a.authorization) if a.action=="reconcile"
+                 else service.execute(a.task,attempt,a.action,a.stream,a.destination,a.authorization))
+        print(json.dumps({"state":outcome},separators=(",",":")),flush=True)
+        return 0
+    except Exception:
+        # No payload, path, command or untrusted exception message.
+        print('{"state":"HOLD"}',flush=True);return 75
+if __name__=="__main__":sys.exit(main())

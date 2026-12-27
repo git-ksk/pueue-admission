@@ -1,11 +1,16 @@
-# v0.1.0 operator guide
+# Operator guide — isolated v0.1.0 and v0.1.1 candidate
 
 Use a dedicated offline test namespace on Apple Silicon macOS 15 with
 Homebrew Python 3.14 at /opt/homebrew/bin/python3 and Pueue 4.0.5.
-The installer ships Python sources only. It never starts a service or
-edits a daemon, queue, PATH, shell profile or existing HOME.
+The installer ships Python sources and the two manifest-verified C/header
+sources needed to build the local direct Keychain helper. It never starts
+a service or edits a daemon, queue, PATH, shell profile or existing HOME.
 
-## Offline installation
+## Protected v0.1.1 installation
+
+For new v0.1.1 managed submissions, use the reviewed artifact and the explicit owner steps in [protected setup](protected-setup.md). The historical flat installation example below is for v0.1.0 compatibility only; a new protected installation without verified custody holds rather than creating a raw task. No automatic update, migration, daemon setup or Keychain activation occurs.
+
+## Historical flat installation (v0.1.0)
 
 Run from the reviewed source tree, in a trusted directory. Choose a new
 absolute canonical path under a private parent. Keep your ordinary HOME
@@ -36,8 +41,8 @@ installed generations reject missing settings, a different HOME, an inactive gen
 
 ## Durable intake
 
-In the private environment only, with producers stopped, enable the
-owner-only intake marker once. Schedule service-tick every 30 seconds
+In the private environment only, after the required owner activation for
+v0.1.1, with producers stopped, enable the owner-only intake marker once. Schedule service-tick every 30 seconds
 under that same private HOME. Run submit from a dedicated work directory.
 
 ```sh
@@ -50,7 +55,11 @@ python3 -B "$bin/resource_park.py" status
 "$bin/resource-status" --json
 ```
 
-The optional Codex review profile is unsupported in installed generations.
+The optional Codex review profile is not usable in the stock installed
+generation: its exact managed Codex executable is not packaged. A separate
+supported and approved configuration is required; do not add an executable
+to the immutable generation or relax its checks. Protected delivery does
+not enable a new profile.
 Do not add executables to the managed directory. Ordinary keyed review
 remains supported. The installer provisions an empty registration index
 and registry exactly once. Missing or mismatched history blocks intake.
@@ -69,7 +78,7 @@ worker receipts and [supervision evidence](supervision-recovery.md).
 | Path | Behavior |
 | --- | --- |
 | Keyed review, unit, build, heavy, emulator, simulator | Maximum 32 parked. Build uses the conservative heavy group. No keyed profile combination. |
-| Direct unkeyed and historical wrappers | Compatibility only. No durable acknowledgement. A worker can wait in a slot. Never retry an uncertain direct add. |
+| Direct unkeyed and historical wrappers | Direct protected submissions have no durable caller acknowledgement; previously registered legacy raw workers may drain under existing exact identity checks only. A worker can wait in a slot. Never retry an uncertain direct add. |
 | Deploy | Explicitly supervised and approved direct submission only. Keyed deploy rejected. Recheck authority and [reference bindings](cloud-run-secret-references.md) for each operation. No scheduled retry. |
 | Manual stash, unmanaged and legacy tasks | Never adopt, enqueue or remove. Pause producers separately for migration. |
 
@@ -148,13 +157,18 @@ PY
 ```
 
 Keep automation off on any error. Check private endpoint identity and
-status again. Run one supervised tick at a time for approved drain work.
+status again. For v0.1.1 after an isolated daemon restart, the stale
+worker-authority record must HOLD until the owner verifies the new
+daemon/PID/socket, same queue identity, config and preserved history and
+explicitly records that exact new authority. Never adopt another daemon. Run one supervised tick at a time for approved drain work.
 After drain, refreeze before switching versions. After a switch, verify
 the same namespace and empty backlog, resume as above, submit one harmless
 keyed canary and verify one terminal execution. Only then restart ticks
 and restore approved producers.
 
 ## Upgrade, rollback and removal
+
+A protected activation marker/root or related protected history fences package upgrade, rollback and uninstall. Do not remove the marker/root, restore old state or deploy an older reader to work around HOLD. Compatible protected transitions remain a separate approval/implementation gate. The commands below describe the existing raw-only drained namespace lifecycle.
 
 Follow [drain and rollback](migration-acceptance.md) first. Stop ticks,
 producers and private daemon after verified drain. Preserve the entire
@@ -176,8 +190,12 @@ inspect the link and generation manifests offline before continuing.
 ## Trust and release checks
 
 Trusted same-user foreground processes only. No hostile same-user,
-detached-process or external side-effect protection. Avoid credentials in
-argv, labels, environments and logs. Serialize namespace mutation and
+detached-process or external side-effect protection. Avoid credentials in shell history and child-owned logs/files. With
+verified protected v0.1.1 transport, supported secret-shaped arguments
+are not rejected for their spelling; the existing environment allowlist
+and authorization/resource checks remain. The manager protects its own
+persistence; it cannot prevent access to live owner processes or child
+outputs stored outside bounded encrypted capture. Serialize namespace mutation and
 restart. Keep native add, enqueue, remove, edit, kill and restart outside
 normal operations. Never infer ownership from an ID alone.
 
@@ -223,6 +241,5 @@ Older receipts and legacy heavy-run/review-run/parallel paths have no new
 payload evidence and keep their existing behavior. Outcome history uses the
 existing isolated state boundary; migration/rollback must retain it
 untouched (retention design is a separate issue). Do not manually copy a
-result between native task identities or generations. The installed package
-file inventory is unchanged. This is an isolated acceptance step for #40,
+result between native task identities or generations. This is an isolated acceptance step for #40,
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
