@@ -47,7 +47,7 @@ def _assessment(path, raw, s, rows):
         d=waiting._strict_json(raw if isinstance(raw,bytes) else raw.encode())
     except (ValueError,RecursionError):
         return _hold('invalid_lease_record')
-    if d.get('phase') not in ('running','stopping','unresolved'):return _hold('launch_identity_uncertain')
+    if not isinstance(d,dict) or d.get('phase') not in ('running','stopping','unresolved'):return _hold('launch_identity_uncertain')
     i=str(d.get('task'))
     if re.fullmatch(r'(?:0|[1-9][0-9]{0,19})',i) is None:
         return _hold('native_identity_unconfirmed')
@@ -71,6 +71,8 @@ def _assessment(path, raw, s, rows):
     if not isinstance(d.get('supervisor_birth'),str) or not d['supervisor_birth'] or not isinstance(d.get('leader_birth'),str) or not d['leader_birth']:
         return _hold('invalid_process_evidence')
     native=(done['enqueued_at'],done['start'])
+    exit_code=None
+    legacy_phase=None
     try:
         if 'launch_id' in d:
             receipt=waiting.read_waiting_for_outcome(path.parent,token)
@@ -79,6 +81,7 @@ def _assessment(path, raw, s, rows):
             if (d['launch_id']!=launch['launch_id'] or supervisor!=launch['owner_pid']
                     or d['supervisor_birth']!=launch['supervisor_birth']):
                 return _hold('launch_identity_uncertain')
+            exit_code=waiting.recovery_exit(path.parent,launch,pgid)
         else:
             # An incomplete modern lease must never use the legacy path.
             root=path.parent/'resource-outcomes'
@@ -87,8 +90,10 @@ def _assessment(path, raw, s, rows):
                 return _hold('launch_identity_uncertain')
             if rt.exists_strict(path.parent/'resource-waiting'/(token+'.json')):
                 receipt=waiting.read_waiting_for_outcome(path.parent,token)
-                if ('native_start' in receipt or 'native_enqueued_at' in receipt):
+                if not waiting.valid_legacy_wait(receipt,task=i,created=d['created_at'],token=token,
+                                                 kind=ad.task_info(t)[0],supervisor=supervisor):
                     return _hold('launch_identity_uncertain')
+                legacy_phase=receipt['phase']
     except (OSError,ValueError,KeyError,TypeError,RecursionError,rt.Deferred):
         return _hold('launch_identity_uncertain')
     births={supervisor:d['supervisor_birth'],pgid:d['leader_birth']}
@@ -120,6 +125,7 @@ def _assessment(path, raw, s, rows):
                      observed_detached_pids=detached,residual_pids=residual)
     evidence={'task':str(i),'token':m[1],'created_at':d['created_at'],'result':done['result'],'end':done['end'],
               'enqueued_at':native[0],'start':native[1],'launch_id':d.get('launch_id'),
+              'exit_code':exit_code,'legacy_phase':legacy_phase,
               'ids_checked':sorted(ids),'pgid':pgid,'groups_checked':sorted(groups)}
     return {'status':'candidate','reason':'needs_two_locked_samples','evidence':evidence}
 

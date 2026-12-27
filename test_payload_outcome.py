@@ -20,6 +20,33 @@ TASK = "88"
 
 
 class PayloadOutcome(unittest.TestCase):
+    def test_recovery_checks_exit_before_archiving_in_both_samples(self):
+        import resource_recovery as recovery
+        attempt = self.attempt()
+        self.done()
+        child = os.getpid()+1
+        path = rt.lease_path(self.slot)
+        rt.write_lease(path, dict(task=TASK, created_at=CREATED, phase="running",
+                       supervisor=os.getpid(), supervisor_birth="fixture-birth",
+                       pgid=child, leader_birth="child-birth", launch_id=attempt["launch_id"]))
+        final = self.state/"resource-outcomes"/(TOKEN+"-exit.json")
+        valid = dict(attempt, child_pid=child, exit_code=0)
+        with patch.object(rt,"state",return_value={"tasks":{TASK:self.row}}), \
+             patch.object(recovery,"snapshot",return_value={1:(0,1,"init","S")}), rt.Gate():
+            for bad in ({}, dict(valid,child_pid=child+1), dict(valid,generation="other"),
+                        dict(valid,exit_code=False)):
+                rt.write_lease(final,bad)
+                self.assertEqual(recovery.inspect(TOKEN)["status"],"held")
+                self.assertEqual(recovery.recover_locked(),[])
+            for changed in (dict(valid,child_pid=child+1), dict(valid,exit_code=75)):
+                rt.write_lease(final,valid)
+                with patch.object(recovery.time,"sleep",side_effect=lambda _:rt.write_lease(final,changed)):
+                    self.assertEqual(recovery.recover_locked(),[])
+                self.assertTrue(path.exists())
+            rt.write_lease(final,valid)
+            self.assertEqual(recovery.recover_locked(),[TASK])
+            self.assertEqual(self.observe(),0)
+
     def test_recovery_requires_original_native_attempt(self):
         import resource_recovery as recovery
         attempt = self.attempt()

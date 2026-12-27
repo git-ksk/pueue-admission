@@ -320,6 +320,32 @@ def verified_launch(state, receipt, *, task, created, token, kind, native):
     return launch
 
 
+def recovery_exit(state, launch, pgid):
+    """An interrupted supervisor can leave no exit, but never a conflicting one."""
+    root = _root(state)
+    path = root / (launch["token"] + "-exit.json")
+    if not _exists(path):
+        return None
+    final = _read(path)
+    if not _valid_exit(final, launch) or final["child_pid"] != pgid:
+        raise ValueError("conflicting recovery outcome")
+    return final["exit_code"]
+
+
+def valid_legacy_wait(receipt, *, task, created, token, kind, supervisor):
+    expected = dict(task=task, created_at=created, token=token, kind=kind,
+                    owner_pid=supervisor, generation=GEN)
+    return (isinstance(receipt, dict)
+            and set(receipt) == set(expected) | {"first_wait", "updated", "phase", "reason", "result", "auto_replay"}
+            and all(type(receipt[k]) is type(v) and receipt[k] == v for k, v in expected.items())
+            and all(type(receipt[k]) in (int, float) and 0 < receipt[k] <= 10**12
+                    for k in ("first_wait", "updated"))
+            and receipt["auto_replay"] is False and receipt["reason"] is None
+            and ((receipt["phase"] == "launch-boundary" and receipt["result"] is None)
+                 or (receipt["phase"] == "terminal" and type(receipt["result"]) is int
+                     and -(2**31) <= receipt["result"] < 2**31)))
+
+
 def observe_payload_exit(state, receipt, *, task, created, token, kind, native, native_tasks=None):
     """Return only an exit code bound to the native task, never raw receipts."""
     launch = verified_launch(state, receipt, task=task, created=created, token=token, kind=kind, native=native)
