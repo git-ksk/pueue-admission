@@ -218,6 +218,28 @@ def finish_package_switch(local,pending,expected):
         raise ValueError("switch marker durability uncertain; inspect offline") from None
 
 
+def custody_status(home):
+    """Metadata-only doctor report. Never open key bytes or a native client."""
+    state=home/".local/state";root=state/"resource-protected-v1"
+    marker=state/"resource-protected-delivery-v1.json"
+    if not os.path.lexists(marker) and not os.path.lexists(root):return "NOT_PREPARED"
+    try:
+        pkg.private_dir(root,0o700)
+        key=root/"custody"/"keys-v1.json"
+        pkg.private_dir(key.parent,0o700)
+        if not os.path.lexists(marker):
+            return "PREPARED_INACTIVE" if (not os.path.lexists(key) and not os.path.lexists(root/"worker-authority.json")) else "PARTIAL_HELD"
+        data=pkg.strict_json(pkg.private_file(marker,4096,0o600))
+        if (type(data) is not dict or type(data.get("schema")) is not int or data["schema"]!=2
+                or data.get("provider")!="file" or set(data)!={"schema","provider","deployment","manager_config","queue_config","key_file_sha256"}):
+            return "OLD_OR_UNKNOWN_PROVIDER_HELD"
+        st=key.lstat()
+        if (key.resolve()!=key or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1
+                or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o600):return "FILE_METADATA_HELD"
+        return "FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED"
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):return "UNAVAILABLE_HELD"
+
+
 def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None):
     if not home.is_absolute() or home.resolve() != home or home == Path.home().resolve():
         raise ValueError("use a separate absolute canonical HOME")
@@ -270,6 +292,7 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
                     print("Version",active["version"],"revision",active["revision"],"artifact SHA256",active["artifact_sha256"])
                     print(pkg.package_selfcheck(local/target,home))
                 print("Private client executable:", os.access(home / "private-client", os.X_OK))
+                print("File custody:",custody_status(home))
                 print("Required: macOS arm64, Python 3.14, Pueue 4.0.5")
                 print("Observed:", platform.system(), platform.machine(), platform.python_version())
                 return

@@ -17,7 +17,7 @@ This is a planned process; no release or production deployment is authorized by 
 This is the **limited prerequisite** of #38 for #41, not a completion of
 the full #38 v0.2.0 publication/migration scope. A reviewed commit is
 packaged from exact Git blobs (not the working tree), including package
-code, exactly the required direct helper C source and wire header,
+code and the explicit file custody provider and setup command,
 pinned source lock, and the independently verified official
 macOS arm64 non-free-threading CPython 3.14 wheels. The deterministic
 ZIP uses fixed member order/time/mode and records exact version, commit,
@@ -54,14 +54,11 @@ The test environment installs the locked local wheels using
 `python -m pip --isolated install --no-index --require-hashes
 --only-binary=:all: --no-deps --find-links ... -r
 requirements-encryption-macos-arm64.txt` in a disposable virtual
-environment. The package contains no alternate native runner, hosted Keychain/DPK
-experiments, source-only test fixtures or test tools. The direct helper
-source/header are exact regular Git blobs in the verified manifest; no
-precompiled or globally installed helper is supplied. The owner compiles
-and verifies the helper with local Command Line Tools per [protected
-setup](protected-setup.md). The package installer itself uses validated offline wheel
+environment. The package includes only the managed file provider and setup
+command; no native Keychain helper, source-only test fixtures or research
+runners are distributed. The package installer itself uses validated offline wheel
 extraction into a generation-private directory; no pip, network, global
-Python modification, shell startup, Keychain, daemon, live credentials
+Python modification, shell startup, key generation, daemon, live credentials
 or service configuration is needed at installation time. Paths,
 permissions, exact members/hashes, duplicate and symlink archive
 entries are validated. Owner read-only generation files and directories
@@ -84,8 +81,7 @@ The doctor reports exact version/revision/artifact digest, verifies
 private dependency origins and versions, linked OpenSSL, and a harmless
 AEAD/HKDF self-check. Source-only opaque fixtures remain unavailable
 in the installed package. New installed delivery is protected or HOLD;
-the artifact alone never activates custody, creates a Keychain item,
-modifies an ACL or authorizes any existing queue.
+the artifact alone never initializes or activates custody or authorizes any existing queue.
 
 An explicit verified artifact is required for a package upgrade; an
 ordinary source upgrade cannot silently downgrade a package generation.
@@ -129,10 +125,9 @@ version, or adoption of historical raw native tasks lacking receipts. Human-conf
 locks/record checks cannot prove external native producers and timers
 are stopped. Unrelated manual native stashes are not adopted or changed.
 
-A locally signed disposable Keychain and actual isolated installed Pueue
-integration passed the documented limited #41 cases. The direct helper
-source/header shipped here are unchanged from that test; package-only
-verification does not substitute for Keychain operation. Broader #38
-packaging/migration, owner reapproval, compatible protected-state
-transitions, external producer inventory, grant/export/prune operation,
-real deployment and approval of publication remain separate gates.
+A disposable owner-only file provider and actual isolated installed Pueue
+integration passed the limited #41 cases: independent noninteractive read,
+exact native direct and keyed park/restart/dispatch, protected diagnostics and
+missing/permission/tamper holds. Broader #38 packaging/migration, compatible
+protected-state transitions, external producer inventory, grant/export/prune
+operation, real deployment and publication approval remain separate gates.

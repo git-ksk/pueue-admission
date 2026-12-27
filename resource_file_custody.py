@@ -93,7 +93,7 @@ def _load(fd,scope,pin):
     obj=_strict_json(raw)
     if (type(obj) is not dict or set(obj)!={"schema","scope","identity","current"}
             or type(obj["schema"]) is not int or obj["schema"]!=1
-            or obj["scope"]!=_scope(scope) or _json(obj)!=raw):
+            or _json(obj["scope"])!=_json(_scope(scope)) or _json(obj)!=raw):
         raise reject()
     def key(row):
         if (type(row) is not dict or set(row)!={"key_id","version","key"}

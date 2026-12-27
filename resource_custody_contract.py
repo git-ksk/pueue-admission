@@ -1,7 +1,7 @@
 """Source-only macOS activation contract and fixture validation.
 
 This can describe and compare an observed installation; it cannot attest,
-activate, enroll, issue a keychain query, or write an install/queue record.
+activate, enroll, read a custody key, or write an install/queue record.
 Fixture outputs are expressly not consumed by the runtime.
 """
 import hashlib

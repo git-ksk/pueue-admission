@@ -2,13 +2,13 @@
 
 Use a dedicated offline test namespace on Apple Silicon macOS 15 with
 Homebrew Python 3.14 at /opt/homebrew/bin/python3 and Pueue 4.0.5.
-The installer ships Python sources and the two manifest-verified C/header
-sources needed to build the local direct Keychain helper. It never starts
+The installer ships manifest-verified Python sources and the explicit
+file-custody initialization command. It never starts
 a service or edits a daemon, queue, PATH, shell profile or existing HOME.
 
 ## Protected v0.1.1 installation
 
-For new v0.1.1 managed submissions, use the reviewed artifact and the explicit owner steps in [protected setup](protected-setup.md). The historical flat installation example below is for v0.1.0 compatibility only; a new protected installation without verified custody holds rather than creating a raw task. No automatic update, migration, daemon setup or Keychain activation occurs.
+For new v0.1.1 managed submissions, use the reviewed artifact and the explicit owner steps in [protected setup](protected-setup.md). The historical flat installation example below is for v0.1.0 compatibility only; a new protected installation without verified custody holds rather than creating a raw task. No automatic update, migration, daemon setup or custody activation occurs implicitly.
 
 ## Historical flat installation (v0.1.0)
 
