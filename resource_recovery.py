@@ -142,7 +142,8 @@ def _recovery_journal(token):
     return rt.emergency_path('v2-'+token+'-recovery')
 
 def _journal_exists(token):
-    return rt.exists_strict(_recovery_journal(token)) or rt.exists_strict(rt.emergency_path('v2-'+token))
+    return (rt.exists_strict(_recovery_journal(token)) or rt.exists_strict(rt.emergency_path('v2-'+token))
+            or rt.exists_strict(rt.cleanup_path('v2-'+token)))
 
 def inspect(token):
     """One bounded read-only observation; never authorization or proof of absence."""

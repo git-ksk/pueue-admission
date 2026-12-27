@@ -75,8 +75,13 @@ uncertain persistence, a later reboot may restore the hold conservatively.
 Native attempt verification and diagnostic preparation run under the
 start gate, outside the launch lock. A stopping supervisor can withdraw
 health and reap its own child while that observation is in progress.
-If the gate is busy, the old lease may still say running until the
-supervisor can publish its transition. The final check under the launch
+Before reaping during shutdown, the supervisor persists a separate
+cleanup journal. While the gate is busy the old lease can still say
+running. The journal blocks recovery even if the supervisor dies after
+discovering a detached helper and before publishing its identity.
+Only the creating supervisor removes the journal, after synchronizing
+the updated lease and directory. An interrupted journal requires manual
+reconciliation. The final check under the launch
 lock verifies configuration, lease membership and health before spawn.
 Lease removal still requires the gate.
 

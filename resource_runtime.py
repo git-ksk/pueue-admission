@@ -391,6 +391,27 @@ def launch_serial(wait=2):
     finally:cm.__exit__(None,None,None)
 
 def emergency_path(slot):return S/('resource-'+slot+'-emergency.json')
+def cleanup_path(slot):return emergency_path(slot+'-cleanup')
+
+@contextlib.contextmanager
+def cleanup_fence(slot,evidence):
+    """Keep the old lease unrecoverable until cleanup observations are durable."""
+    pending=cleanup_path(slot)
+    fd=os.open(pending,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w') as stream:
+        json.dump(evidence,stream)
+        stream.flush()
+        os.fsync(fd)
+        sync_directory(S)
+        original=os.fstat(fd)
+        yield
+        # Never clear on exceptions, replacement, or a failed lease sync.
+        sync_directory(S)
+        if not os.path.samestat(original,pending.lstat()):
+            raise Deferred('cleanup journal changed')
+        pending.unlink()
+        sync_directory(S)
+
 def emergency_fence(slot,base):
     # Independent of the global gate. Keep on uncertainty for manual reconciliation.
     with launch_serial():
@@ -512,23 +533,16 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             phase='stopping'
             # Release the health lock before any potentially failing write.
             with launch_serial():unhealthy()
-            # A slow admission can still own Gate. The running lease and
-            # withdrawn health already block spawn. Reap promptly, then
-            # serialize publication with Gate before any fence is removed.
+            # Cleanup may discover a new group after its parent was last
+            # sampled. Fence recovery before reaping, even if Gate is busy.
             stopping={**base,'phase':phase,'pgid':child.pid,'observed':saved,
                       'known':known,'known_groups':sorted(known_groups)}
-            try:
-                transition_lease(path,stopping,gate,wait=0)
-            except LockBusy:
-                stopping_pending=True
-            else:
-                stopping_pending=False
-            clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+            with cleanup_fence(slot,stopping):
+                clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+                transition_lease(path,{**stopping,'phase':'stopping' if clean and not outcome_failed else 'unresolved',
+                                       'remaining':known,'known_groups':sorted(known_groups)},gate)
             if not clean or outcome_failed:
-                transition_lease(path,{**base,'phase':'unresolved','pgid':child.pid,'remaining':known,'known_groups':sorted(known_groups)},gate)
                 print('RESULT INTERRUPTED: cleanup uncertain; lease retained',flush=True);return 75
-            if stopping_pending:
-                transition_lease(path,{**stopping,'known_groups':sorted(known_groups)},gate)
         live=observe()
         if live or poll_payload() is None:
             transition_lease(path,{**base,'pgid':child.pid,'remaining':live,'known':known,'known_groups':sorted(known_groups),'phase':'unresolved'},gate)

@@ -161,7 +161,7 @@ def payload_observation(s,task):
   if done is not None:result['wrapper_result']=done['result']
   names=rt.state_names()
   slot=task_slot(info)
-  fences={rt.lease_path(slot).name,rt.emergency_path(slot).name,
+  fences={rt.lease_path(slot).name,rt.emergency_path(slot).name,rt.cleanup_path(slot).name,
           rt.emergency_path(slot+'-recovery').name}
   if kind=='parallel':
    # Legacy extra slot is reused by different attempts. Attribute only
