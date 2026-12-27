@@ -1,7 +1,6 @@
 """Synthetic authority records. These tests never query any signing service."""
 import copy
 import hashlib
-import plistlib
 import subprocess
 import sys
 from pathlib import Path
@@ -64,12 +63,10 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(verify(m,r,f,a,b),"fixture-contract-match-only")
         self.assertEqual(contract.installed_activation_status(),75)
 
-    def test_profile_authority_not_claimed_by_app_template(self):
+    def test_retired_profile_app_template_is_not_shipped(self):
         template=Path(__file__).resolve().parents[1]/"native/custody-wrapper.Info.plist.in"
-        plist=plistlib.loads(template.read_bytes())
-        self.assertEqual(plist["CFBundleIdentifier"],"invalid.pueueadmission.custody.unprovisioned")
-        self.assertEqual(plist["CFBundleExecutable"],"pueue-custody-wrapper")
-        self.assertEqual(set(plist),{"CFBundleExecutable","CFBundleIdentifier","CFBundlePackageType","CFBundleVersion"})
+        self.assertFalse(template.exists())
+        self.assertEqual(contract.installed_activation_status(),75)
 
     def test_native_fixture_rejects_invalid_paths_without_echoing_them(self):
         script=Path(__file__).resolve().parent/"native-pueue-custody-contract.py"

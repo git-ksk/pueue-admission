@@ -26,7 +26,7 @@ Run the regression suite in an isolated temporary home. It uses mocks and small 
 ./run-tests.sh
 ```
 
-The script creates a temporary HOME and removes it when tests exit. The separate `./run-custody-tests.sh` uses the exact hash-pinned binary dependencies in an isolated Python environment and tests file custody and protected delivery. GitHub Actions runs the same suite on hosted macOS runners. No live credentials, production state or external AI service is required. The superseded Keychain research is retained in Git history only; it is not an alternate runtime.
+The script creates a temporary HOME and removes it when tests exit. The separate `./run-custody-tests.sh` uses the exact hash-pinned binary dependencies in an isolated Python environment and tests file custody and protected delivery. GitHub Actions runs the same suite on hosted macOS runners. No live credentials, production state or external AI service is required. The superseded Keychain runtime, native helpers and their provider-specific tests are retained in Git history only; generic custody/continuity contract fixtures remain.
 
 The separate [native Pueue restart check](docs/native-pueue-testing.md) uses a disposable daemon and verified Pueue 4.0.5 binaries. It checks the queue transitions that the admission design relies on; it is not full release acceptance.
 

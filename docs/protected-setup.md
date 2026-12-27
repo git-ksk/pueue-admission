@@ -78,13 +78,19 @@ if parked intake is not wanted. No timer or launchd installation is automatic.
 From the same explicitly selected private environment, the existing tick entry is:
 
 ```sh
-HOME="$private_target" python3 -I -B -c 'import sys;sys.path.insert(0,sys.argv.pop(1));import resource_park as p;p.main()' "$private_target/.local/bin" service-tick
+HOME="$private_target" /opt/homebrew/bin/python3 -I -B -c 'import sys;sys.path.insert(0,sys.argv.pop(1));import resource_park as p;p.main()' "$private_target/.local/bin" service-tick
 ```
 
 
 Keep the existing producer `--request-id` contract; e.g. from a dedicated work
-folder with this private HOME use `resource-submit unit --request-id <stable-id>
---label <label> -- <command>`. Normal protected reads are noninteractive and never
+folder, using the **absolute private CLI** rather than your normal PATH:
+
+```sh
+HOME="$private_target" "$private_target/.local/bin/resource-submit" unit \
+  --request-id "$stable_id" --label "$label" -- /absolute/path/to/command
+```
+
+Normal protected reads are noninteractive and never
 create, replace or rotate key material. Missing, changed, malformed, insecure
 or unknown lineage, including the unreleased old provider format, is HOLD.
 Do not delete the activation or key file to bypass a HOLD.
