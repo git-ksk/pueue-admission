@@ -1,7 +1,7 @@
 """Owner-selected installed transport activation, never implicit provisioning.
 
-The owner prepares an isolated queue endpoint and dedicated file Keychain
-helper separately. No file/key/queue creation, ACL repair or install here.
+The owner explicitly prepares an isolated queue endpoint and private file
+custody separately. No file/key/queue creation, repair or install here.
 Absent, changed or invalid activation is a fixed HOLD, not raw fallback.
 """
 import json
@@ -12,7 +12,7 @@ import sys
 import time
 
 from resource_delivery import ConfiguredEndpoint,NativeDelivery
-from resource_keychain import DirectKeychainCustody
+from resource_file_custody import FileCustody
 from resource_payload import CustodyScope,PrivateRecords,_strict_json,reject
 
 MARKER="resource-protected-delivery-v1.json"
@@ -38,21 +38,21 @@ class InstalledEndpoint(ConfiguredEndpoint):
         with PrivateRecords(rt.S)._directory():pass
         self.activation_raw=self.private(self.marker,4096)
         data=_strict_json(self.activation_raw)
-        if (type(data) is not dict or set(data)!={"schema","deployment","manager_config","queue_config","helper_sha256"}
-                or type(data["schema"]) is not int or data["schema"]!=1
+        if (type(data) is not dict or set(data)!={"schema","provider","deployment","manager_config","queue_config","key_file_sha256"}
+                or type(data["schema"]) is not int or data["schema"]!=2 or data["provider"]!="file"
                 or any(type(data[k]) is not str or not regex.fullmatch(data[k])
                        for k,regex in (("deployment",_HEX32),("manager_config",_HEX64),
-                                       ("queue_config",_HEX64),("helper_sha256",_HEX64)))
+                                       ("queue_config",_HEX64),("key_file_sha256",_HEX64)))
                 or data["deployment"]=="0"*32 or data["manager_config"]!=rt.CONFIG.identity_digest):
             raise reject()
         self.activation=data
         super().__init__(rt,ad,rt.S/ENDPOINT,(str(rt.B/"resource-submit"),))
-        self.helper=self.root/"custody"/"keychain-direct"
+        self.custody_root=self.root/"custody"
         for root in (self.root/"envelopes",self.root/"diagnostics"):
             with PrivateRecords(root)._directory():pass
         # Do not access the custody path before the worker's denial-only
-        # invocation fence. The pinned helper verifies its dedicated
-        # Keychain/lock path on the first private read.
+        # invocation fence. The provider verifies the file only on the
+        # first authorized read.
 
     def verify(self):
         self.rt.ensure_current_config()
@@ -133,8 +133,7 @@ class InstalledTransport(NativeDelivery):
     def __init__(self,rt,ad,worker_spec=None):
         endpoint=InstalledEndpoint(rt,ad)
         scope=CustodyScope(os.geteuid(),"pueue-admission",endpoint.queue)
-        provider=DirectKeychainCustody(scope,endpoint.helper,endpoint.activation["helper_sha256"],
-                                       defer_verify=True)
+        provider=FileCustody(scope,endpoint.custody_root,endpoint.activation["key_file_sha256"])
         super().__init__(rt,ad,endpoint,provider,scope,endpoint.root/"envelopes",endpoint.root/"diagnostics",
                          worker_spec=worker_spec)
         rt.activate_installed_delivery(self)

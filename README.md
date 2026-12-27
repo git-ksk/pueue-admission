@@ -37,3 +37,7 @@ Cooperative foreground workloads only. This is not a security sandbox, cgroup, o
 ## License
 
 MIT. Pueue is a separate upstream project; no upstream code is bundled. This project is not affiliated with Pueue.
+
+### Owner-only file custody feasibility (unreleased)
+
+This development candidate replaces the required Keychain runtime with an explicitly initialized owner-only key directory (0700) and key file (0600). The key file contains random identity/encryption keys; encryption protects the queue and diagnostics, not the key file from a process running as the same owner or root. Do not put the key file in Git, backups accessible to others, command arguments, environment variables, or logs. Caller/child process arguments, caller environment, and logs produced independently by the child are outside the protected queue's confidentiality boundary. No automatic key generation, reuse of an old provider activation, plaintext fallback, key rotation or migration is enabled. Key loss means encrypted history cannot be recovered. Full owner-facing initialization and packaging cleanup are pending the isolated native feasibility gate; this is not a release instruction.
