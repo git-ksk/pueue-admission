@@ -23,11 +23,16 @@ import zipfile
 VERSION="0.1.1"
 TARGET="macos-arm64-cpython3.14"
 COMMANDS=("resource-submit","resource-status","resource-guard","resource-telemetry","resource-parallel","resource-output","resource-protected-setup","resource-owned-helper")
+COMMANDS=COMMANDS+("disk-maintenance",)
 LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config.py","resource_dispatch.py",
                 "resource_ledger.py","resource_m1_dispatch.py","resource_markers.py","resource_park.py",
                 "resource_platform.py","resource_recovery.py","resource_runtime.py","resource_waiting.py")
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py","resource_diagnostics.py","resource_delivery.py","resource_output.py","resource_file_custody.py","resource_protected.py","resource_owned_helper.py",
     "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
+# Exact released package inventory remains readable; only the paired fixed
+# maintenance capability may be absent. Flat installers are not affected.
+RELEASED_SOURCE_FILES=tuple(n for n in SOURCE_FILES if n!="disk-maintenance")
+SOURCE_FILES=SOURCE_FILES+("resource_maintenance.py",)
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,
@@ -221,9 +226,12 @@ def parse_artifact(raw,expected_sha,revision):
             or len(raw)>MAX_ARCHIVE or digest(raw)!=expected_sha):
         raise stop()
     entries=zip_entries(raw,outer=True)
-    expected={"package.json",*("source/"+n for n in SOURCE_FILES),*("wheels/"+n for n in WHEELS)}
-    if set(entries)!=expected:raise stop()
-    files={n:entries["source/"+n] for n in SOURCE_FILES}
+    selected=None
+    for inventory in (SOURCE_FILES,RELEASED_SOURCE_FILES):
+        expected={"package.json",*("source/"+n for n in inventory),*("wheels/"+n for n in WHEELS)}
+        if set(entries)==expected:selected=inventory;break
+    if selected is None:raise stop()
+    files={n:entries["source/"+n] for n in selected}
     recorded=strict_json(entries["package.json"])
     meta={"schema":2,"version":VERSION,"target":TARGET,"revision":revision,
           "source":source_record(files),"wheels":WHEELS}

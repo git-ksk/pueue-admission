@@ -248,6 +248,18 @@ class Release(unittest.TestCase):
                             archive({k:v for k,v in entries.items() if k!=member}),
                             archive(entries,link=member)):
                     with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
+            previous={n:sources[n] for n in pkg.RELEASED_SOURCE_FILES}
+            previous_meta={**metadata,"source":pkg.source_record(previous)}
+            previous_entries={"package.json":pkg.canonical(previous_meta),
+                              **{"source/"+n:v for n,v in previous.items()},
+                              **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}}
+            old=archive(previous_entries)
+            _,old_result=pkg.parse_artifact(old,pkg.digest(old),revision)
+            self.assertNotIn("disk-maintenance",old_result)
+            self.assertNotIn("resource_maintenance.py",old_result)
+            for member in ("source/disk-maintenance","source/resource_maintenance.py"):
+                bad=archive({k:v for k,v in entries.items() if k!=member})
+                with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
             for extra in ("source/native/legacy-helper.c","source/native/../outside.c"):
                 bad=archive({**entries,extra:b"unexpected"})
                 with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
