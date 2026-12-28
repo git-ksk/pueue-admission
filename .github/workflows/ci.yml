@@ -92,3 +92,76 @@ jobs:
             native/test-custody-fixture-birth.c -o "$bin_dir/custody-fixture-birth"
           python3 -B tools/native-pueue-custody-contract.py --pueue "$bin_dir/pueue" \
             --pueued "$bin_dir/pueued" --birth-probe "$bin_dir/custody-fixture-birth"
+  compatible-package:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Exact old and candidate protected packages, one isolated daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "$(uname -m)" = arm64
+          test "$(id -u)" -ne 0
+          umask 077
+          lab="$(mktemp -d "$RUNNER_TEMP/pueue-compatible.XXXXXXXX")"
+          lab="$(cd "$lab" && pwd -P)"
+          trap 'if [ -d "$lab/old" ]; then git worktree remove "$lab/old" || true; fi; rm -rf -- "$lab"' EXIT
+          mkdir "$lab/wheels"
+          # The actual runtime pins this Homebrew path. Provision the hosted
+          # runner rather than weakening the installed interpreter validator.
+          py=/opt/homebrew/bin/python3
+          if ! "$py" -I -B -c 'import sys; assert sys.version_info[:2] == (3, 14)' 2>/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 /opt/homebrew/bin/brew install python@3.14
+            candidate="$(/opt/homebrew/bin/brew --prefix python@3.14)/bin/python3.14"
+            "$candidate" -I -B -c 'import sys; assert sys.version_info[:2] == (3, 14)'
+            test -L "$py" || test ! -e "$py"
+            alias_tmp="/opt/homebrew/bin/.pueue-ci-python-$$"
+            ln -s "$candidate" "$alias_tmp"
+            mv -f "$alias_tmp" "$py"
+          fi
+          "$py" -I -B - "$PWD" <<'PYTHON'
+          import sys
+          sys.path.insert(0, sys.argv[1])
+          from resource_package import target_ok
+          from resource_migration_route import fixed_python
+          target_ok()
+          fixed_python()
+          PYTHON
+          "$py" -I -B -m venv "$lab/venv"
+          "$lab/venv/bin/python" -I -B -m pip --isolated download \
+            --disable-pip-version-check --no-cache-dir --index-url https://pypi.org/simple \
+            --timeout 20 --retries 2 --only-binary=:all: --require-hashes --no-deps \
+            --dest "$lab/wheels" -r requirements-encryption-macos-arm64.txt
+          # Exact reviewed old post-release source inventory, not the public
+          # v0.1.1 tag. Its runtime bytes match the prior host-route package;
+          # the hosted test uses its own artifact/revision, no real host state.
+          old=b57e744a7eeb24b9ec036572c9a5d781507fd843
+          new="$(git rev-parse HEAD)"
+          git worktree add --detach "$lab/old" "$old"
+          "$py" -B "$lab/old/resource_package.py" --repo "$lab/old" --revision "$old" \
+            --wheelhouse "$lab/wheels" --output "$lab/old.zip"
+          "$py" -B resource_package.py --repo "$PWD" --revision "$new" \
+            --wheelhouse "$lab/wheels" --output "$lab/new.zip"
+          old_sha="$(shasum -a 256 "$lab/old.zip" | awk '{print $1}')"
+          new_sha="$(shasum -a 256 "$lab/new.zip" | awk '{print $1}')"
+          base=https://github.com/Nukesor/pueue/releases/download/v4.0.5
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
+            "$base/pueue-aarch64-apple-darwin" --output "$lab/pueue"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
+            "$base/pueued-aarch64-apple-darwin" --output "$lab/pueued"
+          (
+            cd "$lab"
+            printf '%s\n' \
+              '7b3bedb2ea9903250a741eb41fba29c6e5a066b34ae34d43eefaeb9713585c45  pueue' \
+              '18c377cdccb7714c5545d90cf18fcc592b17ae15d5900fe8dab2f8ca9288d6f1  pueued' |
+              shasum -a 256 --check -
+          )
+          chmod 700 "$lab/pueue" "$lab/pueued"
+          "$py" -B tools/native-pueue-compatible-upgrade.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
+            --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
+            --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"

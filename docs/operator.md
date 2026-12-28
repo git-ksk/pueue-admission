@@ -282,3 +282,80 @@ existing isolated state boundary; migration/rollback must retain it
 untouched (retention design is a separate issue). Do not manually copy a
 result between native task identities or generations. This is an isolated acceptance step for #40,
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
+
+
+## Compatible protected package update (v0.1.2 candidate)
+
+Ordinary upgrade, rollback and uninstall still refuse protected state. The
+separate `install.py upgrade-protected-compatible` action is deliberately
+limited to a verified post-release v0.1.1 package with the host route and an
+exact v0.1.2 artifact. It is not a general migration, a queue reset, or a
+method for changing custody, configuration, worker wire, or the daemon.
+Unknown/raw native history, even fixed-maintenance history, maintenance
+receipts, unverified stashes, active jobs, ambiguous registrations, leases
+and emergency evidence remain HOLD. Only terminal protected history,
+verified registered parked stashes and optionally one exact **before-record**
+bound never-released keyed registration are supported.
+
+The operator prepares an owner-only mode-0600 JSON plan and supplies its
+independently recorded SHA-256. Schema 1 has exactly the following keys:
+
+- `old_generation`, `old_revision`, `old_artifact_sha256`, `new_revision`,
+  `new_artifact_sha256`, `selector_sha256`, `manager_home`,
+  `manager_config`, `activation_digest`, `legacy_digest`.
+- `shim_dir`, `shims`: exact existing wrapper directory and each expected
+  command/module name, with its whole-file `sha256` and numeric POSIX `mode`.
+  The updater accepts only the fixed existing host route shim templates and
+  does not replace their global symlinks.
+- `timers`: four existing exact roles `disk-poll`, `telemetry`, `dispatch`,
+  `storage-poll`, each with the existing `label` and plist `sha256`.
+  Expected intervals are 300, 30, 30 and 21600 seconds respectively, with
+  `RunAtLoad` true and only the known fixed command arguments.
+- `pending`: null for a verified journal-free state, otherwise the original
+  non-secret `request_id`, `task_id` and exact `journal_sha256`.
+
+The operator's separate reviewed host procedure must first quiesce all
+producers, stop exactly the four pinned service labels, preserve their
+desired enabled state, and confirm no bypass process is active. Never stop
+the selected daemon or interrupt running work. The updater only **observes**
+launchd loaded/absent status; it never executes a launchctl mutation.
+
+Use the fixed package-supported interpreter, the reviewed source for the new
+artifact, and exact private values below (these are operator placeholders,
+not a command to run against a live queue without acceptance):
+
+```sh
+python3 -B install.py upgrade-protected-compatible --target "$manager" \
+  --compatible-plan "$plan" --compatible-plan-sha256 "$plan_sha" \
+  --compatible-phase switch --artifact "$artifact" --artifact-sha256 "$artifact_sha" \
+  --revision "$revision" --confirm-offline
+```
+
+After verification, the source prepares and self-checks the new immutable
+version, acquires the existing exclusive host handoff and manager controller,
+start and known worker locks, and proves the same native/registry/authority
+state against old and new installed versions. It durably selects CLOSED
+before replacing the bin symlink or exact pinned actor references. Only the
+matching generation reference changes; old installed files and the working
+daemon remain. Successful switch returns `READY_CLOSED`, not permission to
+run jobs. A failed partial write stays CLOSED with a durable progress record;
+do not retry blindly, manually clear progress, or roll back.
+
+If and only if the plan named an exact original pending request and the
+operator separately approved its reconciliation, use the same plan with
+`--compatible-phase recover --confirm-recover --confirm-offline` (omit the
+artifact arguments). An attempt marker is durable before the existing new
+registration recovery command runs. It returns `RECOVERED_CLOSED` only after
+the journal is retired by exact same-ID recovery and prior native and
+registry history are unchanged. An uncertain response remains CLOSED; never
+replay or replace the request.
+
+Reconnect only the separately verified four exact service labels under
+CLOSED and check their loaded identities, pinned files and desired state.
+Then the same plan with `--compatible-phase finalize --confirm-offline`
+publishes the new ACTIVE selector last, after rechecking the exact native,
+custody, registry, actor and selector state. RunAtLoad while CLOSED must
+hold. A partial transition is not a release or a usable generation switch;
+preserve old versions, progress and evidence for an explicitly reviewed
+recovery decision. Native package acceptance and host-specific actor readiness
+are separate gates; source fixture results cannot establish them.

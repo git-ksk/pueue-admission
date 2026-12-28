@@ -77,6 +77,7 @@ def select_lock(login):
 
 
 def read_active(root, lock, login):
+    need(not os.path.lexists(root/"compatible-upgrade-pending.json"))
     raw=package.private_file(root/"selector.json",16384,0o600)
     data=package.strict_json(raw)
     need(type(data) is dict and type(data.get("schema")) is int and data["schema"] == 1
