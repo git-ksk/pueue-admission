@@ -96,10 +96,20 @@ class RecoveryTests(unittest.TestCase):
                     self.work,rt.state(),park.read(),request_id=self.ctx.request_alias)
         self.assertEqual(self.calls.count("add"),1)
         self.assertTrue(self.journal.exists());self.assertIn("16",self.queue["tasks"])
-        return json.loads(self.journal.read_text())["token"]
+        token=json.loads(self.journal.read_text())["token"]
+        self.fresh_transport()
+        return token
+
+    def fresh_transport(self):
+        # Each observer/producer is a new process-equivalent transport.
+        # Only the durable custody and native endpoint persist.
+        self.transport=delivery.NativeDelivery(rt,ad,self.endpoint,self.provider,self.scope,self.history,self.diagnostics)
+        rt.SOURCE_DELIVERY=self.transport
+        self.assertIsNone(self.transport.ctx);self.assertIsNone(self.transport.payload)
 
     def recover(self):
         # Actual park CLI parser/action; no source-only proof bypass.
+        self.fresh_transport()
         with patch.object(sys,"argv",["resource_park.py","reconcile-registration",self.request]),redirect_stdout(io.StringIO()) as out:
             park.main()
         self.assertEqual(out.getvalue(),"16\n")
@@ -109,9 +119,17 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(set(self.calls),{"status","add"})
         record=park.read()["16"]
         self.assertEqual(record["phase"],"parked")
-        with rt.Gate(wait=1):
-            self.assertEqual(park.auto_intake("unit","synthetic label",512,15.0,["/bin/true","password=synthetic-only"],
-                self.work,rt.state(),request_id=self.ctx.request_alias),"16")
+        # Original submission API from a separate fresh producer, using the
+        # same caller ID and effective payload; no reused ctx/payload.
+        self.fresh_transport()
+        previous=Path.cwd()
+        try:
+            os.chdir(self.work)
+            with redirect_stdout(io.StringIO()) as receipt:
+                code=self.transport.submit("unit","synthetic label",["/bin/true","password=synthetic-only"],
+                    512,15.0,self.request,env=self.payload.env)
+            self.assertEqual(code,0);self.assertEqual(receipt.getvalue(),"16\n")
+        finally:os.chdir(previous)
         self.assertEqual(self.calls.count("add"),1)
 
     def test_after_bound_before_registry(self):
@@ -138,14 +156,19 @@ class RecoveryTests(unittest.TestCase):
         token=self.interrupt()
         old=self.queue["tasks"]["16"]
         with self.assertRaises(rt.Deferred):park.reconcile_registration("other-fixture-id")
+        del self.queue["tasks"]["16"]
+        with self.assertRaises(rt.Deferred):park.reconcile_registration(self.request)
+        self.queue["tasks"]["16"]=old
         self.queue["tasks"]["17"]={**old,"id":17}
         with self.assertRaises(rt.Deferred):park.reconcile_registration(self.request)
         del self.queue["tasks"]["17"]
         old["status"]={"Stashed":{"enqueue_at":"later"}}
         with self.assertRaises(rt.Deferred):park.reconcile_registration(self.request)
         old["status"]={"Stashed":{"enqueue_at":None}}
-        (self.history/(token+".entered")).touch(mode=0o600)
-        with self.assertRaises(rt.Deferred):park.reconcile_registration(self.request)
+        for p in (rt.lease_path("v2-"+token),self.history/(token+".release"),self.history/(token+".entered")):
+            p.touch(mode=0o600)
+            with self.assertRaises(rt.Deferred):park.reconcile_registration(self.request)
+            p.unlink()
         self.assertTrue(self.journal.exists());self.assertEqual(list(self.registry.iterdir()),[])
         self.assertEqual(set(self.calls),{"status","add"})
 
@@ -153,6 +176,9 @@ class RecoveryTests(unittest.TestCase):
         self.interrupt("before-index")
         p=self.registry/"16.json";record=json.loads(p.read_text())
         self.put(self.index,{"99":["unknown"]})
+        with self.assertRaises(rt.Deferred):park.reconcile_registration(self.request)
+        self.put(self.index,{})
+        self.put(self.index,park.registration_index({"16":record}));p.unlink()
         with self.assertRaises(rt.Deferred):park.reconcile_registration(self.request)
         self.put(self.index,{})
         self.put(p,{**record,"fingerprint":"0"*64})

@@ -132,8 +132,12 @@ the existing payload and native ID and retires only the matching journal
 after both durable records are verified. An index-only candidate (record loss),
 missing native row, missing custody evidence, already released/entered work,
 duplicate identity, other discrepancy or any uncertain observation stays HOLD.
-No timer or automatic retry invokes this operation. Inspect the numeric ID
-returned and the protected status; normal dispatch remains a separate decision.
+No timer or automatic retry invokes this operation. Before applying it,
+quiesce affected producers and the dispatcher using their reviewed controls;
+verify the same generation and preserved journal. The operation itself does
+not dispatch, but once it retires the journal an already-authorized dispatcher
+can see the parked record and begin normal dispatch. Inspect the numeric ID
+returned and the protected status, then resume only on explicit operator approval.
 If the recovery response is lost after the journal has retired, use ordinary
 status and the original same-ID submission contract to recover the receipt;
 never create a new request. This is not a general historical repair or a way
