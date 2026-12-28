@@ -370,12 +370,27 @@ def build_view(registry, projection):
         tokens=[r.token for r in registry.records]; requests=[r.request_id for r in registry.records if r.request_id is not None]
         need(len(tokens)==len(set(tokens)) and len(requests)==len(set(requests)))
         rows = {r.task_id: r for r in projection}; regs = {r.task_id: r for r in registry.records}
-        worker_rows={r.worker_token:r.task_id for r in projection if r.worker_token is not None}
-        need(len(worker_rows)==sum(r.worker_token is not None for r in projection))
+        worker_groups={}
+        for row in projection:
+            if row.worker_token is not None:worker_groups.setdefault(row.worker_token,[]).append(row)
+        duplicate_groups=[(token,group) for token,group in worker_groups.items() if len(group)>1]
+        need(len(duplicate_groups)<=1)
+        worker_rows={token:group[0].task_id for token,group in worker_groups.items() if len(group)==1}
         need(len(rows) == len(projection) and len(regs) == len(registry.records)
              and matches(HEX, registry.digest) and type(registry.frozen) is bool and type(registry.unresolved) is bool)
         drained = reviewable = registry.frozen and not registry.unresolved
         items=[]; historical_exact=set()
+        if duplicate_groups:
+            token,pair=duplicate_groups[0]
+            # One exact historical direct/unkeyed terminal pair can enter
+            # deny-only review. A registered, parked, active or larger/new
+            # duplicate group remains hard HOLD. Never adopt either old row.
+            need(len(pair)==2 and token not in tokens
+                 and all(row.task_id not in regs and row.state=="Done" and row.parked_token is None for row in pair))
+            drained=False
+            items.append(ReviewItem("UNREGISTERED_DIRECT_TERMINAL_PAIR",
+                                    _sha(canonical(["unregistered-worker-token",token])),
+                                    _sha(canonical([_native_fields(row) for row in sorted(pair,key=lambda r:r.task_id)]))))
         def exact(rec, row):
             return row is not None and (row.created_at, row.fingerprint, row.parked_token) == (rec.created_at, rec.fingerprint, rec.token)
         def item(rec,row,classification):

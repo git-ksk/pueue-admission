@@ -175,11 +175,17 @@ worker token must still match) and an authoritative keyed revocation whose
 native row is missing, whose token is absent from every other native identity,
 and whose token has no waiting/launch/exit or recovered-lease archive evidence.
 Exact revoked unscheduled stashes are also included in the reviewed set and
-remain untouched. Every review item contains only its fixed classification
-and the canonical record/native-projection digest (an explicit missing-row
-sentinel when absent); the set and its digest are bound to the entire frozen
-snapshot, including native terminal enqueue/start/end timestamps. Review
-rejects additions, omissions, altered rows, duplicate worker tokens or changed pins.
+remain untouched. At most one exact historical pair of unregistered direct
+terminal rows sharing a worker token is reviewable, only if neither native ID
+nor token is registered and neither row has a parked marker. No old identity
+is adopted or its result inferred. A registered token, nonterminal/parked row,
+third member or second duplicate group remains hard HOLD.
+Every review item contains only its fixed classification and canonical
+record/native-projection digests (an explicit missing-row sentinel when absent,
+or an unregistered-token digest and exact pair projection for the direct pair);
+the set and its digest are bound to the entire frozen snapshot, including native
+terminal enqueue/start/end timestamps. Review rejects additions, omissions,
+altered rows, nonreviewable duplicate worker tokens or changed pins.
 An unverified ordinary registration, unknown old state, active work or a
 revoked token with execution evidence is not a reviewable exception. Even in a
 reviewed quarantine, all known legacy keys and unkeyed attempts remain HOLD;

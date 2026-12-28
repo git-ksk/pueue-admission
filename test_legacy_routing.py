@@ -205,6 +205,36 @@ class LegacyRouting(unittest.TestCase):
         changed=self.view();self.assertFalse(changed.reviewed_drain_possible)
         self.assertEqual(route(approval=routing.QuarantineReview(changed.digest,changed.review_items,changed.review_digest),selected=changed).action,"HOLD")
 
+    def test_one_exact_unregistered_direct_terminal_pair_is_deny_only_review(self):
+        token="aa"*16;direct=COMMAND.replace(TOKEN,token).replace(" --parked v2","")
+        self.rows["8"]=native("8",direct,done("Success"))
+        self.rows["9"]=native("9",direct,done({"Failed":75}))
+        view=self.view();self.assertFalse(view.drained);self.assertTrue(view.reviewed_drain_possible)
+        self.assertEqual([x.classification for x in view.review_items],["UNREGISTERED_DIRECT_TERMINAL_PAIR"])
+        self.assertEqual(self.decide(view,request="new-key").action,"HOLD")
+        approval=routing.QuarantineReview(view.digest,view.review_items,view.review_digest)
+        def route(selected,request="new-key"):
+            return routing.decide(selected,epoch="protected",pinned_digest=selected.digest,request_id=request,
+                                  request_hash=REQUEST_HASH,reviewed_quarantine=approval)
+        self.assertEqual(route(view).action,"PROTECTED_CANDIDATE")
+        self.assertEqual(route(view,KEY).reason,"LEGACY_REQUEST_EXISTS")
+        self.assertEqual(route(view,None).action,"HOLD")
+        # Any changed member needs a different exact reviewed pin, never
+        # inherits the first pair's approval.
+        self.rows["9"]["status"]["Done"]["end"]="2026-12-20T12:03:00+00:00"
+        changed=self.view();self.assertNotEqual(changed.review_digest,view.review_digest)
+        self.assertEqual(route(changed).action,"HOLD")
+        self.rows["10"]=native("10",direct,done("Success"))
+        with self.assertRaises(routing.LegacyUnavailable):self.view()
+        self.rows.pop("10")
+        self.rows["9"]=native("9",direct,{"Running":{}})
+        with self.assertRaises(routing.LegacyUnavailable):self.view()
+        self.rows["9"]=native("9",COMMAND.replace(TOKEN,token),done("Success"))
+        with self.assertRaises(routing.LegacyUnavailable):self.view()
+        self.rows["9"]=native("9",direct,done("Success"))
+        other=direct.replace(token,"bb"*16);self.rows["10"]=native("10",other,done("Success"));self.rows["11"]=native("11",other,done("Success"))
+        with self.assertRaises(routing.LegacyUnavailable):self.view()
+
     def test_stale_forged_or_untrusted_projection_never_routes_new(self):
         view=self.view()
         altered=replace(view.registry.records[0],request_id="newly-forged-request")
