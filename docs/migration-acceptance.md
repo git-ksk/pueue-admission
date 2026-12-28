@@ -136,3 +136,34 @@ authorization, binary/configuration rollback with compatible state
 readers, and the remaining admission/fairness/release gates. A
 compatible-route rehearsal is not proof of safe in-place downgrade or
 a production rollout GO.
+
+## Source-only legacy epoch lookup boundary (#38 prerequisite)
+
+`resource_legacy_routing.py` is a read-only decision helper for a future
+owner-controlled migration bridge. It is not a shipped bridge, daemon switch,
+activation command or permission to start work. It reads the original legacy
+registration index and per-task records with bounded, strict owner-file and
+identity checks, preserves the exact legacy request-hash formula, and compares
+them to a caller-supplied native status snapshot. Only sanitized old native
+identities, fingerprints and state/result enums remain in the view; raw native
+argv, label, path, environment and diagnostic text are not copied or returned.
+The old native result is **not** an observation of the actual payload exit.
+
+A future bridge must hold its migration gate, freeze producers and the old
+dispatcher, prove drain, preserve the original queue/history and stop the old
+daemon before accepting a protected epoch. It may pin the digest of the exact
+sanitized view in its separately authorized epoch record. The decision helper
+can then identify an unknown keyed request as a *protected candidate* only if
+the epoch and view pin agree, the legacy freeze/registration evidence is intact,
+and all old native work is terminal or an unscheduled stash. Missing/conflicting
+records, active work, unverified parked identity and unresolved journals are
+HOLD. A caller-supplied view/pin alone cannot establish owner authority or daemon
+absence; those gates remain outside this source-only helper.
+
+An existing legacy request ID always remains HOLD, even when its exact old
+request hash and native identity match. Its old state, when verified, is
+qualified by the legacy epoch and never returned as a bare ID of the new queue.
+A changed request or unknown native identity never authorizes a replacement.
+No unkeyed legacy request is inferred to be new. Protected request registration
+and admission, legacy numeric-ID observation, global entrypoint/timer/maintenance
+coordination and actual shared-queue cutover are separate acceptance steps.
