@@ -169,4 +169,3 @@ elif sys.argv[1:2]==["deploy"]:
         for args in (["observe","7"],["observe","legacy","wait","7"],["observe","protected","remove","7"],
                      ["observe","protected","status","7;command"]):
             self.assertEqual(self.call(*args)[0],75)
-
