@@ -81,13 +81,17 @@ elif sys.argv[1:2]==["deploy"]:
         body=body.replace("LOCK_ID",repr(tuple(self.selection["lock"])))
         for name in ("resource-submit","resource-status","resource-guard","resource_park.py","resource-telemetry","disk-maintenance"):
             p=self.generation/name;p.write_text(body);p.chmod(0o700)
-        fixed_python=route.fixed_python
-        # Hosted regression uses setup-python; validate its own actual
-        # interpreter with the same checks. Only the native installed
-        # acceptance uses the default production Homebrew pin unmodified.
+        self.production_python_validator=route.fixed_python
+        # The already-running hosted test interpreter is a fixture input,
+        # not an owner-installed manager interpreter. Vendor toolcache
+        # permissions are not an admission contract. Exercise the real
+        # launcher with a fixed explicit test interpreter; independently
+        # test the unchanged production validator below. The native
+        # installed acceptance uses the default Homebrew pin unmodified.
+        test_interpreter=Path(sys.executable).resolve(strict=True)
         for patcher in (patch.object(route.package,"verify_generation",return_value={"artifact_sha256":"5"*64,"revision":"4"*40}),
                         patch.object(route.config,"load_config",return_value=self.cfg),
-                        patch.object(route,"fixed_python",side_effect=lambda:fixed_python(Path(sys.executable)))):
+                        patch.object(route,"fixed_python",return_value=test_interpreter)):
             patcher.start();self.addCleanup(patcher.stop)
 
     def put(self,path,data):
@@ -161,6 +165,24 @@ elif sys.argv[1:2]==["deploy"]:
         for args in (["guard","run","/bin/true"],["status","--task","7"],["telemetry","collect","--root","x"],
                      ["tick","--protected"],["maintenance","clean","0"*32],["maintenance","tick","--","true"],["submit","freeze-build"],["submit","audit","--protected"]):
             self.assertEqual(self.call(*args)[0],75);self.assertFalse(self.log.exists())
+
+    def test_production_python_validator_rejects_unsafe_or_different_executable(self):
+        # No vendor cache permission assumptions: exact owner-controlled
+        # filesystem evidence, actual unchanged validator and target check.
+        candidate=self.root/"manager-python"
+        other=self.root/"other-python"
+        for path in (candidate,other):
+            path.write_bytes(b"synthetic executable identity")
+            path.chmod(0o700)
+        validate=self.production_python_validator
+        with patch.object(route.sys,"executable",str(candidate)):
+            self.assertEqual(validate(candidate),candidate)
+            for mode in (0o720,0o702,0o600):
+                candidate.chmod(mode)
+                with self.assertRaises(route.Held):validate(candidate)
+            candidate.chmod(0o700)
+        with patch.object(route.sys,"executable",str(other)):
+            with self.assertRaises(route.Held):validate(candidate)
 
     def test_caller_path_cannot_select_manager_interpreter(self):
         venv=self.root/"untrusted-venv";venv.mkdir(mode=0o700)
