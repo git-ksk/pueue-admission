@@ -1,4 +1,4 @@
-# Operator guide — isolated v0.1.0 and v0.1.1 candidate
+# Operator guide — isolated v0.1.0 and v0.1.1
 
 Use a dedicated offline test namespace on Apple Silicon macOS 15 with
 Homebrew Python 3.14 at /opt/homebrew/bin/python3 and Pueue 4.0.5.

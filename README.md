@@ -2,7 +2,7 @@
 
 Resource-aware admission control for local development and coding agents, built on [Pueue](https://github.com/Nukesor/pueue).
 
-**v0.1.1 release candidate · isolated installations only.** The published release is v0.1.0. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
+**v0.1.1 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
 ## Architecture
 
@@ -14,9 +14,9 @@ The verified native CI target is macOS on Apple Silicon with Pueue 4.0.5 and Pyt
 
 ## Project status and roadmap
 
-Use positional submission with `--request-id` for durable non-deploy work. A periodic dispatcher releases eligible stashes after conflict and recovery checks. Unkeyed compatibility submissions and separately authorized deploys use direct registration. Post-enqueue resource changes can still cause worker-slot waiting. Uncertain execution requires reconciliation. Protected v2 requests can explicitly opt into a directly owned sidecar using the [owned helper contract](docs/supervision-recovery.md#explicit-owned-helper); arbitrary detached grandchildren remain HOLD.
+Use positional submission with `--request-id` for durable non-deploy work. A periodic dispatcher releases eligible stashes after conflict and recovery checks. Unkeyed compatibility submissions and separately authorized deploys use direct registration. Post-enqueue resource changes can still cause worker-slot waiting. Uncertain execution requires reconciliation. Actual payload exit is observed separately from native wrapper and cleanup results. A protected v2 request can explicitly opt into a directly owned sidecar using the [owned helper contract](docs/supervision-recovery.md#explicit-owned-helper); only its directly owned child is automatically terminated and reaped. Arbitrary detached grandchildren remain HOLD.
 
-See the [release roadmap](docs/roadmap.md), [v0.1.0 release](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.0), and [upcoming milestones](https://github.com/git-ksk/pueue-admission/milestones).
+See the [release roadmap](docs/roadmap.md), [v0.1.1 verification and publication gates](docs/releasing.md#v011-acceptance-and-publication-boundary), [releases](https://github.com/git-ksk/pueue-admission/releases), and [milestones](https://github.com/git-ksk/pueue-admission/milestones).
 
 ## Development and CI
 
@@ -32,7 +32,7 @@ The separate [native Pueue restart check](docs/native-pueue-testing.md) uses a d
 
 ## Safety contract
 
-Cooperative foreground workloads only. This is not a security sandbox, cgroup, or guarantee of exactly-once external side effects. Unknown ownership or ambiguous registration must fail closed; no automatic replay after launch. Native queue operations must not bypass admission. Do not run this candidate against an active production queue. At-rest protection is for data persisted by the manager; it is not a sandbox against same-owner/root process inspection (including a process with both the key file and ciphertext), shell history, caller arguments/env, child-created files/logs or coordinated state rollback. The key file is not itself encrypted; use FileVault and secure owner-only backups, never Git or a shared backup. Key loss means loss of protected history. See [scope and roadmap](docs/scope.md) and the opt-in [Cloud Run reference-only deploy mode](docs/cloud-run-secret-references.md).
+Cooperative foreground workloads only. This is not a security sandbox, cgroup, or guarantee of exactly-once external side effects. Unknown ownership or ambiguous registration must fail closed; no automatic replay after launch. Native queue operations must not bypass admission. Do not use it against an active shared production queue. Existing shared-queue migration remains outside this release. At-rest protection is for data persisted by the manager; it is not a sandbox against same-owner/root process inspection (including a process with both the key file and ciphertext), shell history, caller arguments/env, child-created files/logs or coordinated state rollback. The key file is not itself encrypted; use FileVault and secure owner-only backups, never Git or a shared backup. Key loss means loss of protected history. See [scope and roadmap](docs/scope.md) and the opt-in [Cloud Run reference-only deploy mode](docs/cloud-run-secret-references.md).
 
 ## License
 

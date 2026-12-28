@@ -2,8 +2,10 @@
 
 This procedure creates a new independent private queue. It does not migrate or
 change your existing Pueue daemon, default configuration, history or keys.
-The published release is v0.1.0. Obtain the reviewed v0.1.1 artifact, full Git
-revision and checksum independently before using the release candidate.
+Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for
+publication status and the reviewed v0.1.1 artifact. Obtain the full Git revision
+and checksum independently before using it; a repository checkout or candidate
+archive alone does not establish publication.
 
 ## Install and prepare
 
