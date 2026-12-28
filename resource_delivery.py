@@ -320,7 +320,7 @@ class NativeDelivery:
         if os.path.lexists(self.rt.S/("resource-payload-token-"+token+".json")):raise reject()
         for root,names in (
             (self.rt.S/"resource-waiting",(token+".json",)),
-            (self.rt.S/"resource-outcomes",tuple(token+x for x in ("-launch.json","-pending.json","-exit.json")))):
+            (self.rt.S/"resource-outcomes",tuple(token+x for x in ("-launch.json","-pending.json","-exit.json", "-helper-intent.json", "-helper-start.json", "-helper-done.json")))):
             if os.path.lexists(root):
                 with PrivateRecords(root)._directory() as fd:
                     if any(name in os.listdir(fd) for name in names):raise reject()
@@ -902,7 +902,7 @@ class NativeDelivery:
         self.verify_primary(self.bound,self.prepared,snap)
         return snap["tasks"][fresh.task_id]
 
-    def claim(self):
+    def _claim_checks(self):
         # Worker claim remains uncached, including the fresh identity,
         # current generation and exact ref/commitment in lane.consume.
         if getattr(self,"_dispatch_custody",None) is not None:raise reject()
@@ -915,11 +915,29 @@ class NativeDelivery:
             park.worker_authorized(self.bound.native.task_id,row,list(map(os.fsdecode,self.prepared.argv)),self.ctx.kind,self.bound.token)
             self.park_record(park.read()[self.bound.native.task_id],self.bound,row,("dispatching","dispatched"))
         self.validate_payload(self.prepared,self.ctx)
-        lane=self.lane()
+        return self.lane()
+
+    def claim(self):
+        lane=self._claim_checks()
         with self.authorize("claim",self.bound,self.attempt):
             actual=lane.consume(self.bound,self.prepared,self.attempt)
         if actual!=self.payload or os.fsencode(os.getcwd())!=actual.cwd:raise reject()
         self.after_claim()
+        self._owned_claim=(self.bound,self.attempt,self.prepared)
+
+    def recheck_claim(self):
+        # Verify the same already-consumed attempt without authorizing or
+        # consuming again. Current native/worker/config authority and the
+        # authenticated envelope plus private one-time fence must all agree.
+        if getattr(self,"_owned_claim",None)!=(self.bound,self.attempt,self.prepared):raise reject()
+        lane=self._claim_checks()
+        self.endpoint.verify()
+        if not self.approval_valid(lane,self.ctx):raise reject()
+        lane.verify_entered(self.bound,self.attempt)
+        if (lane.inspect(self.bound)!=self.prepared or self.payload!=self.prepared
+                or os.fsencode(os.getcwd())!=self.prepared.cwd
+                or self.endpoint.private(self.history/(self.bound.token+".claimed"),8)!=b"claimed\n"):
+            raise reject()
 
     def after_claim(self):pass
 

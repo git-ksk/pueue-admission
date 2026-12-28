@@ -194,6 +194,136 @@ sys.exit(result)
         with self.assertRaises(rt.Deferred):
             waiting.previous(self.receipt)
 
+    def _owned_helper_namespace(self):
+        # Real guardian independently loads exactly the same private HOME
+        # configuration; avoid mocking another process's config boundary.
+        home=self.root/"owned-home";home.mkdir(mode=0o700)
+        local=home/".local";local.mkdir(mode=0o700)
+        self.state=local/"state";self.state.mkdir(mode=0o700)
+        self.bin=local/"bin";self.bin.mkdir(mode=0o700)
+        patches=contextlib.ExitStack();self.addCleanup(patches.close)
+        patches.enter_context(patch.dict(os.environ,{"HOME":str(home)}))
+        import resource_config as rc
+        patches.enter_context(patch.multiple(rt,H=home,CONFIG=rc.load_config(home),S=self.state,
+                              START=self.state/"resource-start.lock",B=self.bin))
+        waiting.mark(self.receipt,"launch-boundary",None)
+        marker=self.bin/"resource-owned-helper"
+        marker.write_bytes(Path(__file__).with_name("resource-owned-helper").read_bytes());marker.chmod(0o700)
+        return marker
+
+    def test_owned_helper_normal_payload_success_and_failure_are_independent(self):
+        import resource_owned_helper as helper
+        import time
+        marker=self._owned_helper_namespace()
+        ready=self.root/"helper-ready"
+        payload=self.root/"main-marker"
+        # The helper ignores TERM only after its own fixture rendezvous.
+        helper_cmd=[sys.executable,"-B","-c",
+            "import pathlib,signal,sys,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);pathlib.Path(sys.argv[1]).write_text('ready');time.sleep(20)",str(ready)]
+        main_cmd=[sys.executable,"-B","-c",
+            "import pathlib,sys,time; p=pathlib.Path(sys.argv[1]);d=time.monotonic()+5;\nwhile not p.exists() and time.monotonic()<d:time.sleep(.05)\nassert p.exists();pathlib.Path(sys.argv[2]).write_bytes(b'main');sys.exit(7)",
+            str(ready),str(payload)]
+        cmd=[str(marker),"--helper",*helper_cmd,"--",*main_cmd]
+        env={b"LC_ALL":b"C",b"PYTHONCOERCECLOCALE":b"0",b"ENVELOPE_TEST_VALUE":b"SEALED_SYNTHETIC_owned"}
+        rechecks=[]
+        def recheck():
+            # The slow native probe never holds launch_serial.
+            with rt.launch_serial(wait=.2):rechecks.append("same-attempt")
+        with patch.object(rt,"SOURCE_DELIVERY",object()), rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+            result=rt.supervise(cmd,self.slot,fd,gate,task=TASK,created=CREATED,
+                                payload_identity=self.receipt,exec_env=env,quiet_child=True,
+                                admitted_leases=set(),recheck_payload_identity=recheck)
+        self.assertEqual(rechecks,["same-attempt","same-attempt"])
+        self.assertEqual(result,7)
+        self.assertEqual(payload.read_bytes(),b"main")
+        self.done(7)
+        self.assertEqual(self.observe(),7)
+        root=self.state/"resource-outcomes"
+        attempt=json.loads((root/(TOKEN+"-launch.json")).read_text())
+        proof=helper.terminal(self.state,attempt)
+        self.assertEqual((proof["exit_code"],proof["stop_reason"]),(-9,"eof"))
+        self.assertFalse(rt.lease_path(self.slot).exists())
+        self.assertNotIn(proof["child_pid"],rt.proc_table())
+
+    def test_owned_helper_pre_main_attempt_change_holds_without_replay(self):
+        import resource_owned_helper as helper
+        import time
+        marker=self._owned_helper_namespace();ready=self.root/"sidecar-ready";payload=self.root/"never-run"
+        sidecar=[sys.executable,"-B","-c","import pathlib,signal,sys,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);pathlib.Path(sys.argv[1]).touch();time.sleep(20)",str(ready)]
+        main=[sys.executable,"-B","-c","import pathlib,sys;pathlib.Path(sys.argv[1]).touch()",str(payload)]
+        checks=[]
+        def recheck():
+            with rt.launch_serial(wait=.2):checks.append(True)
+            if len(checks)==2:
+                end=time.monotonic()+3
+                while not ready.exists() and time.monotonic()<end:time.sleep(.05)
+                self.assertTrue(ready.exists())
+                raise rt.Deferred("synthetic native attempt changed after helper ready")
+        cmd=[str(marker),"--helper",*sidecar,"--",*main]
+        env={b"LC_ALL":b"C",b"PYTHONCOERCECLOCALE":b"0"}
+        with patch.object(rt,"SOURCE_DELIVERY",object()),rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+            result=rt.supervise(cmd,self.slot,fd,gate,task=TASK,created=CREATED,
+                                payload_identity=self.receipt,exec_env=env,quiet_child=True,
+                                admitted_leases=set(),recheck_payload_identity=recheck)
+        self.assertEqual((result,len(checks)),(75,2));self.assertFalse(payload.exists())
+        root=self.state/"resource-outcomes";attempt=waiting._read(root/(TOKEN+"-launch.json"))
+        record=helper.terminal(self.state,attempt)
+        self.assertEqual((record["exit_code"],record["stop_reason"]),(-9,"eof"))
+        self.assertFalse((root/(TOKEN+"-exit.json")).exists())
+        self.assertTrue(rt.lease_path(self.slot).exists())
+        self.assertNotIn(record["child_pid"],rt.proc_table())
+        self.assertNotIn(record["guardian_pid"],rt.proc_table())
+
+    def test_owned_helper_early_exit_never_releases_main(self):
+        marker=self._owned_helper_namespace();payload=self.root/"never-run"
+        cmd=[str(marker),"--helper","/usr/bin/true","--",sys.executable,"-B","-c",
+             "import pathlib,sys;pathlib.Path(sys.argv[1]).touch()",str(payload)]
+        # Force the second read-only check to observe the early natural exit
+        # if the helper managed to publish readiness before exiting.
+        import time
+        count=[]
+        def recheck():
+            count.append(True)
+            if len(count)==2:time.sleep(.3)
+        with patch.object(rt,"SOURCE_DELIVERY",object()),rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+            result=rt.supervise(cmd,self.slot,fd,gate,task=TASK,created=CREATED,
+                                payload_identity=self.receipt,exec_env={b"LC_ALL":b"C"},quiet_child=True,
+                                admitted_leases=set(),recheck_payload_identity=recheck)
+        self.assertEqual(result,75);self.assertFalse(payload.exists())
+        self.assertTrue(rt.lease_path(self.slot).exists())
+
+    def test_owned_helper_recovery_requires_exact_terminal_proof_and_absence(self):
+        import resource_owned_helper as helper
+        import resource_recovery as recovery
+        attempt=self.attempt();self.done(75)
+        path=rt.lease_path(self.slot)
+        lease=dict(task=TASK,created_at=CREATED,phase="running",supervisor=os.getpid(),
+            supervisor_birth="fixture-birth",pgid=os.getpid()+1,leader_birth="main-birth",
+            launch_id=attempt["launch_id"],owned_helper_protocol=helper.PROTOCOL)
+        rt.write_lease(path,lease)
+        helper.prepare(self.state,attempt)
+        intent,start,done=helper._files(self.state,attempt)
+        record={**helper._intent(self.state,attempt),"guardian_pid":os.getpid()+2,
+            "guardian_birth":"guardian-fixture","child_pid":os.getpid()+3,
+            "child_birth":"helper-fixture","child_pgid":os.getpid()+3}
+        waiting._publish_new(start,record)
+        rows={1:(0,1,"init","S")}
+        with patch.object(rt,"state",return_value={"tasks":{TASK:self.row}}), \
+             patch.object(recovery,"snapshot",return_value=rows), rt.Gate(), \
+             patch.object(rt.os,"kill",side_effect=AssertionError("recovery must never signal")):
+            self.assertEqual(recovery.inspect(TOKEN)["reason"],"owned_helper_confirmation_pending")
+            self.assertEqual(recovery.recover_locked(),[])
+            waiting._publish_new(done,{**record,"exit_code":-9,"stop_reason":"eof"})
+            bad={**record,"exit_code":-9,"stop_reason":"eof","child_pgid":os.getpid()+4}
+            saved=done.read_bytes();done.write_text(json.dumps(bad));done.chmod(0o600)
+            self.assertEqual(recovery.recover_locked(),[])
+            done.write_bytes(saved)
+            rows[record["child_pid"]]=(1,record["child_pgid"],"reused-birth","S")
+            self.assertEqual(recovery.recover_locked(),[])
+            del rows[record["child_pid"]]
+            self.assertEqual(recovery.recover_locked(),[TASK])
+            self.assertFalse(path.exists())
+
     def test_success_saved_before_uncertain_final_cleanup(self):
         def failure():
             self.assertEqual(self.observe(),0)

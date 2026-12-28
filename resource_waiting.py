@@ -215,7 +215,7 @@ def begin_outcome(state, receipt, supervisor_birth, *, slot, task, created, prot
         raise ValueError("invalid launch identity")
     root = _root(state, create=True)
     token = attempt["token"]
-    if any(_exists(root / (token + suffix)) for suffix in ("-launch.json", "-pending.json", "-exit.json")):
+    if any(_exists(root / (token + suffix)) for suffix in ("-launch.json", "-pending.json", "-exit.json", "-helper-intent.json", "-helper-start.json", "-helper-done.json")):
         raise ValueError("outcome attempt already exists")
     _publish_new(root / (token + "-launch.json"), attempt)
     return attempt

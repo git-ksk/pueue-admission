@@ -377,6 +377,7 @@ def final_admission(own,admitted_leases=None):
         row=rows.get(data.get('supervisor'))
         if data.get('phase')!='running' or not row or row[2]!=data.get('supervisor_birth') or row[3].startswith('Z') or data.get('health_protocol')!=1 or not health_live(slot):
             raise Deferred('unhealthy or unresolved supervisor at spawn boundary')
+    return rows
 
 @contextlib.contextmanager
 def launch_serial(wait=2):
@@ -418,7 +419,7 @@ def emergency_fence(slot,base):
         write_lease(emergency_path(slot),base)
     sync_directory(S)
 
-def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None,diagnostic_capture=None,protected_parallel=False):
+def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=None,admitted_leases=None,review_profile=None,command_digest=None,exec_env=None,quiet_child=False,payload_identity=None,verify_payload_identity=None,recheck_payload_identity=None,diagnostic_capture=None,protected_parallel=False):
     """Foreground-only workload contract. A durable lease fences abnormal exits."""
     if diagnostic_capture is not None:
         checker=getattr(SOURCE_DELIVERY,'diagnostics_authorized',None)
@@ -427,12 +428,22 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
     if protected_parallel and (slot!='extra' or payload_identity is None or payload_identity.get('kind')!='parallel'
             or SOURCE_DELIVERY is None or diagnostic_capture is None or not quiet_child):
         raise Deferred('invalid protected extra-slot supervision')
+    import resource_owned_helper as helper_protocol
+    split_helper=helper_protocol.split(cmd,B/"resource-owned-helper")
+    helper_command=None
+    if split_helper is not None:
+        if (SOURCE_DELIVERY is None or payload_identity is None or exec_env is None
+                or not slot.startswith("v2-") or protected_parallel or review_profile is not None
+                or not callable(recheck_payload_identity) or admitted_leases is None):
+            raise Deferred("owned helper requires protected v2 supervision")
+        helper_command,cmd=split_helper
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
         old[sig]=signal.signal(sig,lambda s,f:interrupted.__setitem__(0,s))
     child=None;known={};known_groups=set();saved={};phase='running';health_fd=None
     attempt=None;recorded_exit=None;outcome_failed=False
+    guardian=None;helper_intent=False
     def unhealthy():
         nonlocal health_fd
         if health_fd is not None:
@@ -455,10 +466,13 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
     def poll_payload():
         code=child.poll()
         record_reap(code)
+        if code is not None and guardian is not None:
+            guardian.close()
         if outcome_failed:raise Deferred('payload outcome persistence uncertain')
         return code
 
     def observe():
+        if guardian is not None:guardian.poll()
         groups_before=len(known_groups)
         rows=proc_table();live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'))
         if live!=saved or len(known_groups)!=groups_before:
@@ -501,10 +515,39 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             # Preparation can block or observe a new signal/fence. Keep
             # the existing identity/config/health check nearest spawn.
             if verify_payload_identity is not None:verify_payload_identity()
+        if helper_command is not None:
+            # Intent and authority are durable before any sidecar may run.
+            # Slow control transport/readiness stays outside launch_serial;
+            # the guardian takes that same serial lock for actual helper spawn.
+            with launch_serial():
+                ensure_current_config()
+                final_admission(path,admitted_leases)
+                if interrupted[0]:path.unlink();return refuse('interrupted before start')
+                base['owned_helper_protocol']=helper_protocol.PROTOCOL
+                helper_intent=True
+                write_lease(path,base);sync_directory(path.parent)
+                helper_protocol.prepare(S,attempt)
+            guardian=helper_protocol.Guardian(S,attempt)
+            def before_helper():
+                if interrupted[0]:raise Deferred('interrupted before helper start')
+                recheck_payload_identity()
+                if interrupted[0]:raise Deferred('interrupted before helper start')
+            start=guardian.launch(helper_command,exec_env,CONFIG.identity_digest,admitted_leases,before_helper)
+            known.update({start['guardian_pid']:start['guardian_birth'],
+                          start['child_pid']:start['child_birth']})
+            known_groups.update((start['guardian_pid'],start['child_pgid']))
+            write_lease(path,{**base,'known':known,'known_groups':sorted(known_groups)})
+            sync_directory(path.parent)
+            # Same managed attempt, never a second claim. This potentially
+            # slow native observation must not stop another health withdrawal.
+            recheck_payload_identity()
         with launch_serial():
             ensure_current_config()
-            final_admission(path,admitted_leases)
-            if interrupted[0]:path.unlink();return refuse('interrupted before start')
+            rows=final_admission(path,admitted_leases)
+            if helper_intent:
+                if interrupted[0] or not guardian.alive(start,rows):
+                    raise Deferred('owned helper no longer live before payload start')
+            elif interrupted[0]:path.unlink();return refuse('interrupted before start')
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
             if diagnostic_capture is not None:diagnostic_capture.launched()
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
@@ -538,13 +581,15 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             stopping={**base,'phase':phase,'pgid':child.pid,'observed':saved,
                       'known':known,'known_groups':sorted(known_groups)}
             with cleanup_fence(slot,stopping):
+                if guardian is not None:guardian.close()
                 clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+                if guardian is not None and guardian.completed() is None:clean=False
                 transition_lease(path,{**stopping,'phase':'stopping' if clean and not outcome_failed else 'unresolved',
                                        'remaining':known,'known_groups':sorted(known_groups)},gate)
             if not clean or outcome_failed:
                 print('RESULT INTERRUPTED: cleanup uncertain; lease retained',flush=True);return 75
         live=observe()
-        if live or poll_payload() is None:
+        if live or poll_payload() is None or (guardian is not None and guardian.completed() is None):
             transition_lease(path,{**base,'pgid':child.pid,'remaining':live,'known':known,'known_groups':sorted(known_groups),'phase':'unresolved'},gate)
             print('RESULT INTERRUPTED: managed descendants remain; lease retained',flush=True);return 75
         with Gate(wait=30):
@@ -558,6 +603,12 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         return rc if rc>=0 else 128-rc
     except BaseException:
         if child is None:
+            if helper_intent:
+                # Guardian may have been spawned; retain the durable starting
+                # fence and intent even if the subsequent payload never began.
+                if guardian is not None:print('OWNED_HELPER_HOLD: '+guardian.failure_stage(),flush=True)
+                print('RESULT INTERRUPTED: owned helper launch uncertain; lease retained',flush=True)
+                return 75
             try:path.unlink()
             except FileNotFoundError:pass
         else:
@@ -574,7 +625,9 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                     with launch_serial():write_lease(path,{**evidence,'phase':'unresolved'})
                 except (OSError,Deferred):pass
             gate.close()
+            if guardian is not None:guardian.close()
             clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+            if guardian is not None and guardian.completed() is None:clean=False
             try:emergency_fence(slot,{**base,'pgid':child.pid,'known':known,'known_groups':sorted(known_groups),'cleanup_observed':clean})
             except (OSError,ValueError,Deferred):pass
             try:
@@ -585,6 +638,9 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             return 75
         raise
     finally:
+        if guardian is not None:
+            guardian.close()
+            guardian.wait_closed()
         unhealthy()
         gate.close()
         if diagnostic_capture is not None:

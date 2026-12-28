@@ -1,0 +1,173 @@
+#!/opt/homebrew/bin/python3
+"""Prepare and explicitly activate a fresh isolated file-custody installation."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import stat
+import subprocess
+import sys
+
+import resource_runtime as rt
+import resource_admission as ad
+import resource_package as pkg
+from resource_payload import CustodyScope, PrivateRecords, reject
+from resource_file_custody import initialize
+from resource_delivery import ConfiguredEndpoint
+from resource_protected import MARKER, ENDPOINT
+
+DENY=b"#!/bin/sh\nexit 75\n"
+CAPS={"default":1,"heavy":1,"opportunistic":1,"unit":4,"cloud-review":4,"build":2}
+FOLDERS=("data","run","tmp","conf","cache","state","envelopes","diagnostics","custody","output-control","output-exports")
+
+
+def need(ok):
+    if not ok:raise reject()
+
+
+def record(root,name,data):
+    store=PrivateRecords(root)
+    with store._directory() as fd:store._publish_record(fd,name,data)
+
+
+def queue_bytes(q):
+    return json.dumps({"shared":{"pueue_directory":str(q/"data"),"runtime_directory":str(q/"run"),
+        "unix_socket_path":str(q/"p.sock"),"unix_socket_permissions":0o700,"pid_path":str(q/"p.pid"),
+        "alias_file":str(q/"aliases.yml"),"use_unix_socket":True}}).encode()
+
+
+def namespace():
+    home=rt.H;generation=Path(__file__).resolve().parent
+    need(os.getuid()==os.geteuid()!=0 and rt.INSTALLED and home.resolve(strict=True)==home
+         and home!=Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+         and rt.S==home/".local/state" and rt.B==home/".local/bin" and rt.B.resolve()==generation
+         and rt.CONFIG.paths.pueue==home/"private-client" and not rt.CONFIG.is_default)
+    pkg.verify_generation(generation)
+    for p in (home,home/".local",rt.S):pkg.private_dir(p,0o700)
+    q=rt.S/ENDPOINT
+    need(len(os.fsencode(q/"p.sock"))<=90)
+    return home,q
+
+
+def fresh_state(*,prepared=False):
+    rt.ensure_current_config();rt.check_emergency()
+    allowed={"resource-parked","resource-registration-index.json","resource-start.lock"}
+    if prepared:allowed.add(ENDPOINT)
+    need(set(os.listdir(rt.S))<=allowed and not rt.lease_names())
+    root=rt.S/"resource-parked"
+    pkg.private_dir(root,0o700);need(not os.listdir(root))
+    need(pkg.strict_json(pkg.private_file(rt.S/"resource-registration-index.json",4096,0o600))=={})
+
+
+def prepared_bytes(q,deployment):
+    return {"schema":1,"provider":"file","deployment":deployment,"manager_config":rt.CONFIG.identity_digest,
+            "queue_config":hashlib.sha256(queue_bytes(q)).hexdigest()}
+
+
+def prepare():
+    home,q=namespace()
+    need(not os.path.lexists(q) and not os.path.lexists(home/"private-client") and not os.path.lexists(rt.S/MARKER))
+    with rt.Gate(wait=10):
+        fresh_state()
+        need(not os.path.lexists(q) and not os.path.lexists(home/"private-client"))
+        # The private root itself is denial evidence. A partial creation is
+        # intentionally not removable/retryable by this command.
+        q.mkdir(mode=0o700);pkg.sync_dir(rt.S)
+        for name in FOLDERS:(q/name).mkdir(mode=0o700)
+        record(q,"queue.yml",queue_bytes(q))
+        pkg.write_file(home/"private-client",DENY,0o700);pkg.sync_dir(home)
+        dep=secrets.token_hex(16);need(dep!="0"*32)
+        record(q,"prepared.json",pkg.canonical(prepared_bytes(q,dep)))
+        pkg.sync_dir(q)
+    print("PREPARED: fresh private endpoint; no key or daemon activated")
+
+
+def executable(path,name):
+    need(path.is_absolute() and path.resolve(strict=True)==path and path.name==name)
+    st=path.lstat();need(stat.S_ISREG(st.st_mode) and st.st_uid in (0,os.geteuid())
+                         and not st.st_mode&0o022 and os.access(path,os.X_OK))
+    return (st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+
+def native_owner(q,client,pid):
+    # Owner explicitly declares the daemon PID; the exact separate socket,
+    # pid file, executable and user identity are checked before selection.
+    need(type(pid) is int and pid>1)
+    client_id=executable(client,"pueue")
+    daemon=client.with_name("pueued");daemon_id=executable(daemon,"pueued")
+    sock=(q/"p.sock").lstat()
+    need(stat.S_ISSOCK(sock.st_mode) and sock.st_uid==os.geteuid() and stat.S_IMODE(sock.st_mode)==0o700)
+    raw=pkg.private_file(q/"p.pid",32)
+    need(raw.strip()==str(pid).encode())
+    env={"PATH":"/usr/bin:/bin","LC_ALL":"C"}
+    probe=subprocess.run(["/bin/ps","-p",str(pid),"-o","uid=","-o","comm="],env=env,
+                         stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
+    fields=probe.stdout.strip().split(maxsplit=1)
+    need(probe.returncode==0 and len(fields)==2 and fields[0]==str(os.geteuid()).encode()
+         and Path(os.fsdecode(fields[1])).resolve(strict=True)==daemon)
+    for path,label,pin in ((client,"pueue",client_id),(daemon,"pueued",daemon_id)):
+        check=subprocess.run([str(path),"--version"],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
+        need(check.returncode==0 and check.stdout.strip()==(label+" 4.0.5").encode() and executable(path,label)==pin)
+    return sock.st_dev,sock.st_ino,client_id,daemon_id
+
+
+def activate(client,pid,enable_dispatch):
+    home,q=namespace()
+    need(not os.path.lexists(rt.S/MARKER) and not os.path.lexists(q/"worker-authority.json"))
+    with rt.Gate(wait=10):
+        fresh_state(prepared=True)
+        pkg.private_dir(q,0o700)
+        for name in FOLDERS:pkg.private_dir(q/name,0o700)
+        need(set(os.listdir(q))==set(FOLDERS)|{"prepared.json","queue.yml","p.sock","p.pid"}
+             or set(os.listdir(q))==set(FOLDERS)|{"prepared.json","queue.yml","p.sock","p.pid","aliases.yml"})
+        data=pkg.strict_json(pkg.private_file(q/"prepared.json",4096,0o600))
+        dep=data.get("deployment") if type(data) is dict else None
+        need(type(dep) is str and re.fullmatch(r"[0-9a-f]{32}",dep) is not None and dep!="0"*32
+             and data==prepared_bytes(q,dep) and pkg.private_file(q/"queue.yml",8192,0o600)==queue_bytes(q)
+             and pkg.private_file(home/"private-client",1024,0o700)==DENY)
+        for name in ("envelopes","diagnostics","custody","output-control","output-exports"):
+            need(not os.listdir(q/name))
+        owner=native_owner(q,client,pid)
+        auth={"queue":dep,"pid":pid,"client":str(client)}
+        record(q,"worker-authority.json",pkg.canonical(auth))
+        endpoint=ConfiguredEndpoint(rt,ad,q,(str(rt.B/"resource-submit"),))
+        def fresh_native():
+            need(native_owner(q,client,pid)==owner and endpoint.verify()==(dep,data["queue_config"]))
+            state=pkg.strict_json(endpoint.call(["status","--json"]))
+            need(type(state) is dict and state.get("tasks")=={} and type(state.get("groups")) is dict
+                 and set(state["groups"])==set(CAPS) and all(state["groups"][g]["parallel_tasks"]==n for g,n in CAPS.items()))
+        fresh_native()
+        scope=CustodyScope(os.geteuid(),"pueue-admission",dep)
+        digest=initialize(q/"custody",scope)
+        fresh_native();fresh_state(prepared=True)
+        # Explicit activation is the only writer. Partial failure leaves
+        # private custody/reservation, with no automatic repair or retry.
+        raw=pkg.canonical({"schema":2,"provider":"file","deployment":dep,"manager_config":data["manager_config"],
+                           "queue_config":data["queue_config"],"key_file_sha256":digest})
+        record(rt.S,MARKER,raw)
+        if enable_dispatch:record(rt.S,"resource-auto-intake-enabled",b"owner enabled protected auto intake\n")
+    print("ACTIVATED: file custody; protected private endpoint only")
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    commands=parser.add_subparsers(dest="action",required=True)
+    p=commands.add_parser("prepare");p.add_argument("--confirm-private",action="store_true",required=True)
+    p=commands.add_parser("activate");p.add_argument("--confirm-private",action="store_true",required=True)
+    p.add_argument("--client",required=True,type=Path);p.add_argument("--daemon-pid",required=True,type=int)
+    p.add_argument("--enable-dispatch",action="store_true")
+    args=parser.parse_args()
+    os.umask(0o077)
+    try:
+        if args.action=="prepare":prepare()
+        else:activate(args.client,args.daemon_pid,args.enable_dispatch)
+        return 0
+    except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,rt.Deferred,subprocess.SubprocessError):
+        print("HOLD: protected setup incomplete or unavailable; preserve state",file=sys.stderr)
+        return 75
+
+if __name__=="__main__":sys.exit(main())

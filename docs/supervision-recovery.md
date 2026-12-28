@@ -24,10 +24,13 @@ change between observations.
   or wait for it to exit. An observed detached PID with matching birth still
   does not authorize a signal to a numeric PID or PGID, even within the
   original group. The current process sampling and POSIX signal APIs cannot
-  atomically tie observed birth to delivery. Only the supervisor's own
-  direct Popen child is automatically signalled; all other observed survivors
-  stay fenced. The owner's workload-specific control channel, if available,
-  can stop its own helper. Never signal a process solely from this report.
+  atomically tie observed birth to delivery. Only an actual unreaped direct
+  Popen child is automatically signalled, either by the supervisor or by the
+  explicit owned-helper guardian below. All other observed survivors stay
+  fenced. Never signal a process solely from this report.
+- `owned_helper_confirmation_pending`: the attempt's immutable helper
+  intent, start or terminal proof is absent, unsafe or conflicting. Do not
+  use process absence alone to clear the fence; inspect the exact attempt.
 - `native_identity_unconfirmed`, `native_task_not_confirmed_terminal`,
   `launch_identity_uncertain`, or `evidence_unavailable`: keep the fence.
   Match the native task ID, exact creation time, launch receipt and lease to
@@ -69,6 +72,67 @@ reconciliation still stop it. A failure after the recovery journal is created le
 for manual reconciliation; it is never implicitly cleared by another scan.
 If archive and audit have been made durable and final journal removal has
 uncertain persistence, a later reboot may restore the hold conservatively.
+
+## Explicit owned helper
+
+For a fresh protected v2 installation, explicitly place the installed absolute
+marker before the helper and payload commands:
+
+    resource-submit build --label example --request-id example-unique -- \
+      "$HOME/.local/bin/resource-owned-helper" --helper \
+      /absolute/path/to/foreground-helper arg -- /absolute/path/to/payload arg
+
+This syntax opts into a separate, directly owned helper alongside the actual
+payload; it is not a shell expression. The first `--` after `--helper`
+delimits the helper (a literal `--` argument inside the helper command is
+not supported). Both commands must be nonempty. The complete submitted
+argument list retains its existing protected envelope and request identity;
+the explicitly selected effective payload and helper each receive their
+unchanged argument list and execution environment. The standalone marker,
+raw/legacy and unsupported parallel/readonly paths cannot activate the
+sidecar. Omission leaves the usual supervision unchanged.
+
+The guardian is a separate supervised session. Before either helper or main
+payload starts, the protected supervisor commits a private intent bound to
+the existing launch ID and exact native attempt. A unique anonymous pipe has
+one writer held by the supervisor; the guardian receives only its read end.
+The helper's arguments and environment travel in that pipe, not in native
+queue history, guardian argv, status, receipts or logs. The actual helper
+does not receive the read end; neither actual command receives the writer.
+Helper stdout/stderr are deliberately discarded (not raw native logs or
+diagnostic exports). The normal payload retains existing encrypted diagnostic
+handling. The guardian directly owns its helper's Popen child, publishes
+start identity durably, and acknowledges completed persistence over a separate
+private one-byte readiness pipe. This confirms direct-child process identity,
+not application-level initialization. The first helper spawn is already a
+launch boundary: failures before main start retain the fence and never replay.
+Before enabling the helper and again after its readiness acknowledgement, the
+supervisor performs a read-only check of the original native attempt and
+already-consumed claim. The guardian takes the existing short launch-serial
+lock only for direct helper spawn with current configuration, lease/health,
+parent identity and control EOF checked. It never owns the start gate or slot.
+The supervisor rechecks admission and that the guardian and helper are still
+live immediately before direct main spawn; early exit is HOLD. Slow native
+observation and readiness never extend the launch-serial lock.
+The guardian then observes natural exit or pipe EOF. For EOF or its own interrupt it requests TERM,
+waits at most two seconds, then KILL and waits at most two seconds for
+that same unreaped direct child. No sampled PID/PGID is used for signalling.
+
+The main payload's direct-child exit observation is written before closing
+the pipe; helper exit cannot overwrite it. Guardian uncertainty,
+missing/conflicting intent/start/terminal receipt, failed publication or
+remaining processes retain the existing safety fences. A supervisor that
+dies before successful reap may leave no payload result and never permits
+automatic replay. Recovery additionally checks the helper proof bound to
+the native attempt and verifies actual absence of its guardian, helper and
+known descendants/groups in both locked samples before archival. A receipt
+or EOF alone does not establish termination.
+
+This is explicitly opt-in, cooperative direct-child ownership. It is not
+an adopter of arbitrary existing orphans, a guarantee for unobserved or
+uncontrolled grandchildren, or authorization to terminate a detached
+third-party logger seen only in a process snapshot. Such cases remain HOLD.
+The historical upload/logger is not replayed or modified.
 
 ## Locking and failure boundaries
 
@@ -118,10 +182,11 @@ A separate subprocess fixture demonstrates a narrow capability pattern:
 a helper in its own session can exit on EOF of a unique pipe whose only
 writer is owned by its supervisor. Normal writer close and supervisor death
 are both tested; a separate helper is left running until its own channel
-closes. The fixture does not grant the runtime authority to stop arbitrary
-grandchildren, prove that a shutdown acknowledgement means the process is
-gone, or change lease recovery rules. In particular, it is not evidence
-that the historical detached logger could be stopped.
+closes. That fixture does not grant authority to stop arbitrary grandchildren or
+prove that a shutdown acknowledgement means the process is gone. The explicit
+guardian's separate native fixture exercises the actual protected entry point
+without adopting existing orphans. Neither establishes that the historical
+detached logger could be stopped.
 
 Tests inject failed audit, rename and file/directory persistence around
 archive publication. Those tests emulate I/O failures; they neither prove

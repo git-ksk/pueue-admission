@@ -38,3 +38,17 @@ other writers, or host reboot. The distinct
 [M1 CI scenarios](native-pueue-testing.md) cover the isolated integration
 acceptance. For detached helpers and recovery faults, see the
 [supervision and orphan evidence guide](supervision-recovery.md).
+
+## Explicit protected owned-helper acceptance
+
+`tools/native-pueue-owned-helper.py` uses the same isolated protected source
+fixture, real Pueue 4.0.5 endpoint and hash-pinned custody Python environment.
+It exercises supervisor loss after durable main-payload reap, an independent
+owned helper, terminal proof and the existing two-locked-sample idle/dispatch
+recovery. Run within the host resource policy:
+
+    python3 -B tools/native-pueue-owned-helper.py --pueue /opt/homebrew/bin/pueue --pueued /opt/homebrew/bin/pueued
+
+It does not signal a PID obtained from the native queue or a process sample,
+change the real installation, replay the actual upload, or establish
+ownership of an arbitrary third-party descendant.

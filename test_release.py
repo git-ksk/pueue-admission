@@ -22,6 +22,13 @@ class Release(unittest.TestCase):
             run("install")
             binary = home / ".local/bin"
             first = binary.resolve()
+            self.assertTrue((first / "resource_owned_helper.py").is_file())
+            self.assertFalse((first / "resource-owned-helper").exists())
+            # New flat runtime imports the observational helper module, but
+            # never exposes the protected-only launch marker.
+            probe = subprocess.run([sys.executable, "-B", "-c", "import resource_recovery"],
+                                   cwd=first, env={"HOME": str(home)}, capture_output=True)
+            self.assertEqual(probe.returncode, 0, probe.stderr.decode())
             cfg = resource_config.load_config(home)
             self.assertEqual(cfg.paths.pueue, home / "private-client")
             state = cfg.paths.state_dir / "existing"
@@ -73,6 +80,27 @@ class Release(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,"protected state"):
                         with install.offline_package_guard(home):self.fail("protected switch admitted")
                     self.assertEqual(before,(names(state),names(home/".local"),names(home/".local/admission-versions")))
+
+    def test_doctor_custody_metadata_only(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            home=Path(directory).resolve()/"private";install.manage("install",home)
+            state=home/".local/state";root=state/"resource-protected-v1"
+            marker=state/"resource-protected-delivery-v1.json"
+            self.assertEqual(install.custody_status(home),"NOT_PREPARED")
+            root.mkdir(mode=0o700);cust=root/"custody";cust.mkdir(mode=0o700)
+            self.assertEqual(install.custody_status(home),"PREPARED_INACTIVE")
+            key=cust/"keys-v1.json";key.write_bytes(b"synthetic never read");key.chmod(0o600)
+            self.assertEqual(install.custody_status(home),"PARTIAL_HELD")
+            marker.write_text('{"schema":1,"helper_sha256":"old"}');marker.chmod(0o600)
+            self.assertEqual(install.custody_status(home),"OLD_OR_UNKNOWN_PROVIDER_HELD")
+            marker.write_text(json.dumps({"schema":2,"provider":"file","deployment":"a"*32,
+                "manager_config":"b"*64,"queue_config":"c"*64,"key_file_sha256":"d"*64}))
+            with patch.object(install.pkg,"private_file",wraps=install.pkg.private_file) as read:
+                self.assertEqual(install.custody_status(home),"FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED")
+                self.assertNotIn(key,[call.args[0] for call in read.call_args_list])
+            key.chmod(0o640)
+            self.assertEqual(install.custody_status(home),"FILE_METADATA_HELD")
 
     def test_installed_runtime_requires_active_private_namespace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -185,11 +213,12 @@ class Release(unittest.TestCase):
             self.assertEqual(package.valid_exit(bad,launch),stock._valid_exit(bad,launch))
             self.assertFalse(package.valid_exit(bad,launch))
 
-    def test_package_only_pins_required_direct_helper_sources(self):
+    def test_package_pins_file_provider_and_setup_without_native_helpers(self):
         import io,json,stat,zipfile
         import resource_package as pkg
-        required={"native/keychain-direct.c","native/keychain-custody-wire.h"}
-        self.assertEqual({n for n in pkg.SOURCE_FILES if n.startswith("native/")},required)
+        required={"resource_file_custody.py","resource-protected-setup","resource_owned_helper.py","resource-owned-helper"}
+        self.assertTrue(required<=set(pkg.SOURCE_FILES))
+        self.assertFalse(any(n.startswith("native/") or n=="resource_keychain.py" for n in pkg.SOURCE_FILES))
         sources={n:("synthetic "+n).encode() for n in pkg.SOURCE_FILES}
         revision="a"*40
         metadata={"schema":2,"version":pkg.VERSION,"target":pkg.TARGET,"revision":revision,
@@ -212,7 +241,7 @@ class Release(unittest.TestCase):
             _,result=pkg.parse_artifact(good,pkg.digest(good),revision)
             for n in required:
                 self.assertEqual(result[n],sources[n])
-                self.assertEqual(metadata["source"][n]["mode"],0o400)
+                self.assertEqual(metadata["source"][n]["mode"],0o500 if n in pkg.COMMANDS else 0o400)
                 self.assertEqual(metadata["source"][n]["sha256"],pkg.digest(sources[n]))
                 member="source/"+n
                 for bad in (archive({**entries,member:b"changed"}),

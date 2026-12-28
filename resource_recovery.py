@@ -3,6 +3,7 @@ import argparse, datetime, json, os, re, stat, time, subprocess
 import resource_runtime as rt
 import resource_admission as ad
 import resource_waiting as waiting
+import resource_owned_helper as helper_protocol
 from resource_platform import MacOSPlatform
 
 HOST = MacOSPlatform(disk_path=rt.CONFIG.paths.disk_volume)
@@ -96,7 +97,22 @@ def _assessment(path, raw, s, rows):
                 legacy_phase=receipt['phase']
     except (OSError,ValueError,KeyError,TypeError,RecursionError,rt.Deferred):
         return _hold('launch_identity_uncertain')
+    helper=None
+    try:
+        has_helper=helper_protocol.has_evidence(path.parent,token)
+        if has_helper or 'owned_helper_protocol' in d:
+            if (not has_helper or type(d.get('owned_helper_protocol')) is not int
+                    or d['owned_helper_protocol']!=helper_protocol.PROTOCOL or 'launch_id' not in d):
+                return _hold('owned_helper_confirmation_pending')
+            helper=helper_protocol.terminal(path.parent,launch)
+    except (OSError,ValueError,TypeError,KeyError,RecursionError,rt.Deferred):
+        return _hold('owned_helper_confirmation_pending')
     births={supervisor:d['supervisor_birth'],pgid:d['leader_birth']}
+    if helper is not None:
+        for pid,birth in ((helper['guardian_pid'],helper['guardian_birth']),
+                          (helper['child_pid'],helper['child_birth'])):
+            if pid in births:return _hold('invalid_process_evidence')
+            births[pid]=birth
     for key in ('observed','remaining','known'):
         observed=d.get(key,{})
         if not isinstance(observed,dict):return _hold('invalid_process_evidence')
@@ -127,6 +143,7 @@ def _assessment(path, raw, s, rows):
               'enqueued_at':native[0],'start':native[1],'launch_id':d.get('launch_id'),
               'exit_code':exit_code,'legacy_phase':legacy_phase,
               'ids_checked':sorted(ids),'pgid':pgid,'groups_checked':sorted(groups)}
+    if helper is not None:evidence['owned_helper']=helper
     return {'status':'candidate','reason':'needs_two_locked_samples','evidence':evidence}
 
 def check(path, raw, s, rows):

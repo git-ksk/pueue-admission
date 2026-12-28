@@ -375,7 +375,7 @@ def main(_opaque=None):
                                     **({os.fsencode(x):os.fsencode(y) for x,y in cloud_run.SDK_ENV.items()} if digest else {})},quiet_child=True,
                                     diagnostic_capture=_opaque.diagnostics())
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
-                            def verify_payload_identity():
+                            def read_payload_identity():
                                 current_id,current=ad.own(rt.state(),kind,token)
                                 if (current_id!=k or type(current.get('id')) is not int or str(current['id'])!=k
                                         or rt.identity(current)!=receipt['created_at']
@@ -384,10 +384,17 @@ def main(_opaque=None):
                                         or pathlib.Path(current['path']).resolve()!=pathlib.Path.cwd().resolve()
                                         or rt.words(current)!=rt.words(t)):
                                     raise rt.Deferred('native launch attempt changed before spawn')
+                            def verify_payload_identity():
+                                read_payload_identity()
                                 if _opaque is not None:
                                     try:_opaque.claim()
                                     except (RuntimeError,ValueError,TypeError,OSError,KeyError,AttributeError):raise rt.Deferred('protected payload claim held') from None
-                            result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,verify_payload_identity=verify_payload_identity,**filters)
+                            def recheck_payload_identity():
+                                read_payload_identity()
+                                if _opaque is None:raise rt.Deferred('protected payload claim held')
+                                try:_opaque.recheck_claim()
+                                except (RuntimeError,ValueError,TypeError,OSError,KeyError,AttributeError):raise rt.Deferred('protected payload claim held') from None
+                            result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,verify_payload_identity=verify_payload_identity,recheck_payload_identity=recheck_payload_identity,**filters)
                             if receipt is not None:
                                 try:waiting.mark(receipt,'terminal',None,result=result)
                                 except (OSError,ValueError,rt.Deferred) as e:print('WAIT RECEIPT RECONCILIATION REQUIRED: '+type(e).__name__,file=sys.stderr,flush=True)
