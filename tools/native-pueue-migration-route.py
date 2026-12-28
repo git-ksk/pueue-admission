@@ -209,4 +209,3 @@ if __name__=="__main__":
     if sys.argv[1:2]==["--fixture-manager"]:manager_entry(*sys.argv[2:])
     elif sys.argv[1:2]==["--fixture-route"]:route_entry(*sys.argv[2:])
     else:main()
-
