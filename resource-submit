@@ -164,6 +164,7 @@ def main(_opaque=None):
     ap.add_argument('--parked',choices=['v2']);ap.add_argument('--request-id');ap.add_argument('--review-profile',choices=[ad.REVIEW_PROFILE])
     ap.add_argument('--cloud-run-secret-refs',action='store_true',
                     help='deploy only: use owner-only Cloud Run Secret Manager reference manifest')
+    ap.add_argument('--payload-home',action='append',help='protected ordinary submission only: explicitly preserve the registered login HOME for the payload')
     ap.add_argument('--cloud-run-ref-digest',help=argparse.SUPPRESS)
     ap.add_argument('--config-digest',help=argparse.SUPPRESS)
     ap.add_argument('--alongside');ap.add_argument('--memory-mib',type=int);ap.add_argument('--disk-mib',type=int);ap.add_argument('--reason')
@@ -172,6 +173,15 @@ def main(_opaque=None):
     if any(x.startswith('--cloud-run-secret-refs=') for x in argv[:split]):
         return block('Cloud Run reference option takes no inline value')
     a=ap.parse_args(argv[:split]); cmd=argv[split+1:]
+    if a.payload_home is not None:
+        if len(a.payload_home)!=1 or argv[:split].count('--payload-home')!=1:
+            return block('invalid protected payload HOME option')
+        a.payload_home=a.payload_home[0]
+    if a.payload_home is not None and (not rt.INSTALLED or _opaque is not None
+            or a.fixture_protected or a.fixture_opaque or a.fixture_opaque_worker or a.fixture_opaque_tick
+            or a.kind not in ad.DURABLE or a.cloud_run_secret_refs or a.review_profile
+            or a.protected_worker or a.protected_route):
+        return block('protected payload HOME option unavailable')
     installed_new=rt.INSTALLED and _opaque is None and a.kind in (*ad.GROUP,"parallel")
     if installed_new or a.protected or a.protected_worker or a.fixture_protected or a.protected_route or a.kind=="protected-run":
         # Production uses an explicit owner-selected endpoint; no fallback
@@ -221,6 +231,10 @@ def main(_opaque=None):
                 return block('invalid protected route')
             disk=a.disk_mib if a.disk_mib is not None else ad.DEFAULT_DISK[a.kind]
             floor=a.min_free_gib if a.min_free_gib is not None else ad.DEFAULT_FLOOR[a.kind]
+            if a.payload_home is not None:
+                return transport.submit(a.kind,a.label,cmd,disk,float(floor),a.request_id,a.review_profile or "",
+                                        a.cloud_run_secret_refs,env=transport.payload_environment(False,payload_home=a.payload_home),
+                                        allow_legacy_lookup=False)
             return transport.submit(a.kind,a.label,cmd,disk,float(floor),a.request_id,a.review_profile or "",
                                     a.cloud_run_secret_refs,env=transport.payload_environment(a.cloud_run_secret_refs))
         except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,IndexError,ImportError,subprocess.SubprocessError,rt.Deferred):

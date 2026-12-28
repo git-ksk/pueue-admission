@@ -764,7 +764,7 @@ class NativeDelivery:
             if (p,c)!=(bound.context.primary_binding,bound.context.child_binding):raise reject()
 
     def submit(self,kind,label,cmd,disk,floor,request_id=None,review_profile="",cloud_refs=False,
-               *,env,parallel_options=()):
+               *,env,parallel_options=(),allow_legacy_lookup=True):
         import resource_park as park
         cwd=Path.cwd().resolve()
         if cwd in (Path("/"),self.rt.H) or not label:raise reject()
@@ -799,6 +799,10 @@ class NativeDelivery:
                 records=park.read()
                 old=park.request_outcome(request_id,kind,label,disk,float(floor),cmd,cwd,snap,records)
             if old is not None:
+                # Legacy raw request receipts have no authenticated payload
+                # HOME. Explicit separation never fabricates equality or
+                # re-registers an existing raw task under another identity.
+                if allow_legacy_lookup is not True:raise reject()
                 ident=old
             else:
                 self.ctx=lane.context(os.fsencode(request_id) if request_id is not None else token.encode(),

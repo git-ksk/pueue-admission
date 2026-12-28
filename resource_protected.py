@@ -7,7 +7,9 @@ Absent, changed or invalid activation is a fixed HOLD, not raw fallback.
 import json
 import os
 from pathlib import Path
+import pwd
 import re
+import stat
 import sys
 import time
 
@@ -62,19 +64,51 @@ class InstalledEndpoint(ConfiguredEndpoint):
             raise reject()
         return queue,digest
 
-    def environment(self,cloud_refs=False):
+    @staticmethod
+    def account_home(value):
+        """Explicit registered login HOME only; no arbitrary environment override."""
+        if (type(value) is not str or os.getuid()!=os.geteuid() or os.geteuid()==0
+                or len(value)>4096 or any(ord(c)<32 or 127<=ord(c)<=159 or 0xd800<=ord(c)<=0xdfff for c in value)):
+            raise reject()
+        account=pwd.getpwuid(os.geteuid()).pw_dir
+        path=Path(value)
+        if (path==Path("/") or not path.is_absolute() or str(path)!=value or value!=account
+                or path.resolve(strict=True)!=path):raise reject()
+        st=path.lstat()
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o022):raise reject()
+        # Return exactly the explicitly validated account path; never read,
+        # copy or discover credentials or configuration under it.
+        return os.fsencode(value)
+
+    def environment(self,cloud_refs=False,*,payload_home=None):
         # Exact effective old allowlist, encoded without changing bytes.
         env={k:v for k,v in os.environb.items() if k in self.ENV_NAMES}
         env.setdefault(b"HOME",os.fsencode(self.rt.H))
         env.setdefault(b"PATH",b"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        if payload_home is not None:
+            if cloud_refs:raise reject()
+            env[b"HOME"]=self.account_home(payload_home)
         return env
+
+    def effective_home_allowed(self,payload,route):
+        if not {b"HOME",b"PATH"}<=set(payload.env):return False
+        raw=payload.env[b"HOME"]
+        value=os.fsdecode(raw)
+        # Preserve the existing private HOME behavior (including lexical
+        # representations already accepted by Path.home/runtime_config).
+        if Path(value)==self.rt.H:return True
+        if route not in ("park","direct"):return False
+        try:
+            return self.account_home(value)==raw and Path(os.fsdecode(payload.cwd))!=Path(value)
+        except (OSError,RuntimeError,ValueError,TypeError,KeyError):
+            return False
 
     def preflight_payload(self,payload,route,profile,cloud_refs):
         super().preflight_payload(payload,route,profile,cloud_refs)
-        if not {b"HOME",b"PATH"}<=set(payload.env):raise reject()
+        if not self.effective_home_allowed(payload,route):raise reject()
 
     def payload_allowed(self,payload,ctx):
-        return super().payload_allowed(payload,ctx) and {b"HOME",b"PATH"}<=set(payload.env)
+        return super().payload_allowed(payload,ctx) and self.effective_home_allowed(payload,ctx.route)
 
     def output_settings(self):
         from resource_output import OutputPolicy,ensure_dir
@@ -138,8 +172,8 @@ class InstalledTransport(NativeDelivery):
                          worker_spec=worker_spec)
         rt.activate_installed_delivery(self)
 
-    def payload_environment(self,cloud_refs=False):
-        return self.endpoint.environment(cloud_refs)
+    def payload_environment(self,cloud_refs=False,*,payload_home=None):
+        return self.endpoint.environment(cloud_refs,payload_home=payload_home)
 
     def bind_worker_environment(self,ctx,row):
         self._worker_metadata=self.endpoint.worker_metadata(ctx,row)

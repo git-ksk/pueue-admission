@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""One isolated installed-package HOME-boundary acceptance; no real credentials.
+
+The test-only worker prefix runs the installed CLI through a synthetic account
+lookup. No fixture bypass or arbitrary HOME lookup is shipped in the package.
+"""
+import argparse
+import base64
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE=Path(__file__).resolve(); REPO=HERE.parents[1]
+PY=sys.executable
+ALLOWED=set(b"HOME USER LOGNAME PATH SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM".split())
+
+
+def need(ok):
+    if not ok:raise RuntimeError("isolated payload HOME acceptance held")
+
+
+def wait_for(fn,seconds=20):
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        result=fn()
+        if result:return result
+        time.sleep(.15)
+    raise RuntimeError("isolated observation timeout")
+
+
+def digest_env(env):
+    selected=sorted((k,v) for k,v in env.items() if k in ALLOWED)
+    return hashlib.sha256(b"\0".join(k+b"="+v for k,v in selected)).hexdigest()
+
+
+def entry(root,*args):
+    # Fixed test-owned tree, installed generation, synthetic account mapping.
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    root=Path(root); manager=root/"h"; normal=root/"synthetic-login-home-canary"
+    need(root.resolve()==root and root.parent==Path("/tmp").resolve() and root.name.startswith("pahome-")
+         and stat.S_IMODE(root.lstat().st_mode)==0o700 and root.lstat().st_uid==os.geteuid()
+         and (root/"fixture").read_bytes()==b"payload-home-fixture\n" and Path.home()==manager)
+    generation=(manager/".local/bin").resolve();sys.path.insert(0,str(generation))
+    import resource_protected as protected
+    import resource_delivery as delivery
+    import resource_runtime as rt
+    need(rt.INSTALLED and rt.H==manager)
+    original=delivery.ConfiguredEndpoint.__init__
+    def fixture_prefix(self,rt,ad,queue,prefix,worker_flags=()):
+        need(isinstance(self,protected.InstalledEndpoint))
+        return original(self,rt,ad,queue,(PY,"-I","-B",str(HERE),"--fixture-entry",str(root)),worker_flags)
+    sys.argv=[str(manager/".local/bin/resource-submit"),*args]
+    with patch.object(protected.pwd,"getpwuid",return_value=SimpleNamespace(pw_dir=str(normal))), \
+         patch.object(delivery.ConfiguredEndpoint,"__init__",fixture_prefix):
+        runpy.run_path(sys.argv[0],run_name="__main__")
+
+
+def payload(mode,expected,dummy_digest):
+    root=Path.cwd().parent; manager=root/"h"; normal=root/"synthetic-login-home-canary"
+    need(root.name.startswith("pahome-") and root.parent==Path("/tmp").resolve()
+         and (root/"fixture").read_bytes()==b"payload-home-fixture\n")
+    need(digest_env(os.environb)==expected and b"UNLISTED_CANARY" not in os.environb
+         and os.environb.get(b"PUEUE_GROUP")==b"unit" and os.environb.get(b"PUEUE_WORKER_ID",b"").isdigit())
+    need(Path.home()==(normal if mode=="normal" else manager))
+    if mode=="normal":
+        need(hashlib.sha256((Path.home()/".config/dummy-credential").read_bytes()).hexdigest()==dummy_digest)
+    else:need(mode=="private" and dummy_digest=="-")
+    with (Path.cwd()/"executions").open("ab") as out:out.write(b"run\n")
+    return 0
+
+
+class Fixture:
+    def __init__(self,root,client,daemon):
+        self.root=root;self.manager=root/"h";self.normal=root/"synthetic-login-home-canary"
+        self.q=self.manager/".local/state/resource-protected-v1";self.state=self.q.parent
+        self.client=client;self.daemon=daemon;self.child=None;self.stage="setup";self.starts=0
+        self.runtime={"HOME":str(self.manager),"PATH":"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C",
+                      "SHELL":"/bin/sh","TMPDIR":str(root/"producer-tmp"),"LANG":"C","TERM":"term-payload-home-canary"}
+        self.native={"HOME":str(self.manager),"PATH":"/opt/homebrew/bin:/usr/bin:/bin","LC_ALL":"C","SHELL":"/bin/sh",
+                     "TMPDIR":str(self.q/"tmp"),**{f"XDG_{n.upper()}_HOME":str(self.q/f) for n,f in (("config","conf"),("data","data"),("state","state"),("cache","cache"))},"XDG_RUNTIME_DIR":str(self.q/"run")}
+        self.secret=b"synthetic-owned-dummy-credential-canary"
+        self.canaries=(os.fsencode(self.normal),self.secret,b"term-payload-home-canary",b"unlisted-home-canary")
+
+    def run(self,argv,*,cwd=None,env=None,expected=0,check_canaries=True):
+        r=subprocess.run(argv,cwd=self.root if cwd is None else cwd,env=self.runtime if env is None else env,
+                         stdin=subprocess.DEVNULL,capture_output=True,timeout=35)
+        need(r.returncode==expected)
+        if check_canaries:self.absent(r.stdout+r.stderr)
+        return r.stdout
+
+    def absent(self,data):
+        need(all(c not in data and base64.b64encode(c) not in data for c in self.canaries))
+
+    def endpoint(self):
+        need(self.child is not None and self.child.poll() is None)
+        socket=(self.q/"p.sock").lstat();pid=(self.q/"p.pid").lstat()
+        need(stat.S_ISSOCK(socket.st_mode) and socket.st_uid==os.geteuid() and stat.S_IMODE(socket.st_mode)==0o700
+             and stat.S_ISREG(pid.st_mode) and pid.st_uid==os.geteuid() and pid.st_nlink==1
+             and (self.q/"p.pid").read_bytes().strip()==str(self.child.pid).encode())
+
+    def start(self):
+        need(self.child is None and not (self.q/"p.sock").exists() and not (self.q/"p.pid").exists())
+        for program,label in ((self.client,b"pueue"),(self.daemon,b"pueued")):
+            need(self.run([program,"--version"],env={"PATH":"/usr/bin:/bin","LC_ALL":"C"}).strip()==label+b" 4.0.5")
+        self.starts+=1
+        with (self.root/f"daemon-{self.starts}.log").open("xb") as log:
+            self.child=subprocess.Popen([self.daemon,"--config",str(self.q/"queue.yml")],cwd=self.q,env=self.native,
+                                        stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+        wait_for(lambda:(self.q/"p.sock").exists() and (self.q/"p.pid").exists(),10);self.endpoint();self.rows()
+
+    def cli(self,*args):
+        self.endpoint();return self.run([self.client,"--config",str(self.q/"queue.yml"),"--color","never",*args],cwd=self.q,env=self.native)
+
+    def rows(self):return json.loads(self.cli("status","--json"))["tasks"]
+
+    def stop(self):
+        need(all(set(r["status"]) in ({"Done"},{"Stashed"}) for r in self.rows().values()))
+        self.cli("shutdown");need(self.child.wait(timeout=8)==0);self.child=None
+        need(not (self.q/"p.sock").exists() and not (self.q/"p.pid").exists())
+
+    def installed(self,*args,cwd=None,expected=0):
+        return self.run([PY,"-I","-B",str(HERE),"--fixture-entry",str(self.root),*args],cwd=cwd,
+                        env={**self.runtime,"UNLISTED_CANARY":"unlisted-home-canary"},expected=expected)
+
+    def submit(self,mode,*,explicit=True,keyed=True,expected=0):
+        cwd=self.root/("work-"+mode)
+        env={os.fsencode(k):os.fsencode(v) for k,v in self.runtime.items()}
+        if mode=="normal":env[b"HOME"]=os.fsencode(self.normal)
+        args=["unit","--label","payload-home-fixture","--min-free-gib","15","--disk-mib","128"]
+        if explicit:args.extend(("--payload-home",str(self.normal)))
+        if keyed:args.extend(("--request-id","payload-home-fixture-stable"))
+        args.extend(("--",PY,"-I","-B",str(HERE),"--fixture-payload",mode,digest_env(env),
+                     hashlib.sha256(self.secret).hexdigest() if mode=="normal" else "-"))
+        out=self.installed(*args,cwd=cwd,expected=expected)
+        if expected:return None
+        ident=out.strip().decode("ascii");need(ident.isdigit());return ident
+
+    def terminal(self,ident,mode):
+        row=wait_for(lambda:(lambda r:r if "Done" in r.get("status",{}) else None)(self.rows().get(ident,{})))
+        need(row["status"]["Done"]["result"]=="Success" and row["path"]==str(self.q)
+             and row["envs"]["HOME"]==str(self.manager) and "--payload-home" not in row["command"]
+             and (self.root/("work-"+mode)/"executions").read_bytes()==b"run\n")
+        import shlex
+        argv=shlex.split(row["command"]);token=argv[argv.index("--token")+1]
+        proof=json.loads((self.state/"resource-outcomes"/(token+"-exit.json")).read_text())
+        need(proof["task"]==ident and proof["exit_code"]==0 and not (self.state/("resource-v2-"+token+"-lease.json")).exists())
+        return row
+
+    def scan(self):
+        for root in (self.state,self.manager/"Library/Logs"):
+            for path in root.rglob("*"):
+                if path.is_symlink() or not path.is_file() or path==self.q/"custody/keys-v1.json":continue
+                raw=path.read_bytes();need(len(raw)<=32*1024*1024);self.absent(raw)
+                if raw.startswith(b"\x1f\x8b"):self.absent(gzip.decompress(raw))
+        for path in self.root.glob("daemon-*.log"):self.absent(path.read_bytes())
+
+    def scenario(self,artifact,sha,revision):
+        (self.root/"fixture").write_bytes(b"payload-home-fixture\n")
+        for path in (self.normal,self.root/"producer-tmp",self.root/"work-normal",self.root/"work-private"):path.mkdir(mode=0o700)
+        self.normal.chmod(0o755);(self.normal/".config").mkdir(mode=0o700)
+        (self.normal/".config/dummy-credential").write_bytes(self.secret)
+        self.run([PY,"-B",str(REPO/"install.py"),"install","--target",str(self.manager),"--artifact",artifact,
+                  "--artifact-sha256",sha,"--revision",revision,"--confirm-offline"],env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
+        setup=str(self.manager/".local/bin/resource-protected-setup")
+        self.run([setup,"prepare","--confirm-private"]);self.start()
+        for group,cap in (("unit",4),("cloud-review",4),("build",2),("heavy",1),("opportunistic",1)):
+            self.cli("group","add",group,"--parallel",str(cap))
+        self.cli("parallel","1")
+        self.run([setup,"activate","--confirm-private","--client",self.client,"--daemon-pid",str(self.child.pid),"--enable-dispatch"])
+        authority=self.q/"worker-authority.json";old=authority.read_bytes()
+        stable={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.state/"resource-protected-delivery-v1.json",self.q/"queue.yml",self.manager/".config/pueue-admission/config.json",self.q/"custody/keys-v1.json")}
+        self.stage="keyed-intake"
+        ident=self.submit("normal");initial=self.rows();need(set(initial)=={ident} and "Stashed" in initial[ident]["status"])
+        need(self.submit("normal")==ident and self.rows()==initial)
+        self.submit("normal",explicit=False,expected=75);need(self.rows()==initial)
+        self.normal.chmod(0o775);self.submit("normal",expected=75);self.normal.chmod(0o755);need(self.rows()==initial)
+        self.stage="restart"
+        self.stop();self.start();need(self.rows()==initial);self.submit("normal",expected=75)
+        need(authority.read_bytes()==old);record=json.loads(old);record["pid"]=self.child.pid
+        tmp=authority.with_name("worker-authority.next");tmp.write_text(json.dumps(record));os.replace(tmp,authority)
+        fd=os.open(self.q,os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+        need(self.submit("normal")==ident and self.rows()==initial)
+        self.stage="dispatch"
+        need(self.installed("audit","--protected").strip()==ident.encode());complete=self.terminal(ident,"normal")
+        need(self.submit("normal")==ident and len(self.rows())==1 and self.rows()[ident]==complete)
+        self.stage="private-default"
+        direct=self.submit("private",explicit=False,keyed=False);self.terminal(direct,"private")
+        need(all(hashlib.sha256(p.read_bytes()).hexdigest()==v for p,v in stable.items()))
+        self.stage="scan";self.stop();self.scan()
+        return {"installed_synthetic_account_fixture":True,"manager_identity_unchanged":True,"normal_home_child_exit":0,
+                "private_default_child_exit":0,"same_id_once_after_restart":True,"changed_home_hold":True,
+                "unsafe_mode_hold":True,"at_rest_canary_absent":True,"daemon_reaped":True}
+
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    for k in ("pueue","pueued","artifact","sha256","revision"):parser.add_argument("--"+k,required=True)
+    args=parser.parse_args();client=str(Path(args.pueue).resolve(strict=True));daemon=str(Path(args.pueued).resolve(strict=True))
+    with tempfile.TemporaryDirectory(prefix="pahome-",dir="/tmp") as name:
+        f=Fixture(Path(name).resolve(),client,daemon)
+        try:print(json.dumps(f.scenario(args.artifact,args.sha256,args.revision),sort_keys=True),flush=True)
+        except BaseException as exc:
+            import traceback
+            print(json.dumps({"stage":f.stage,"failure_type":type(exc).__name__,"frames":[(Path(x.filename).name,x.lineno) for x in traceback.extract_tb(exc.__traceback__)]},sort_keys=True),flush=True)
+            raise SystemExit(1) from None
+        finally:
+            if f.child is not None:
+                # This is the owned disposable Popen daemon only. Never stop
+                # a daemon selected by a PID file or the default endpoint.
+                if f.child.poll() is None:f.child.terminate()
+                f.child.wait(timeout=8)
+
+
+if __name__=="__main__":
+    if len(sys.argv)>2 and sys.argv[1]=="--fixture-entry":entry(*sys.argv[2:])
+    elif len(sys.argv)==5 and sys.argv[1]=="--fixture-payload":sys.exit(payload(*sys.argv[2:]))
+    else:main()
