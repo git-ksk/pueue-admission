@@ -73,6 +73,27 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(args[:3],("parallel",self.label,self.command))
         self.assertEqual(kwargs["parallel_options"][0],os.fsencode(reason))
 
+    def test_explicit_payload_home_is_only_ordinary_protected_producer(self):
+        normal="/synthetic/login-home"
+        factory=Mock(return_value=self.transport)
+        result,_=self.invoke(["unit","--label",self.label,"--payload-home",normal,
+                              "--request-id","home-test","--",*self.command],factory=factory)
+        self.assertEqual(result,0)
+        self.transport.payload_environment.assert_called_once_with(False,payload_home=normal)
+        self.assertIs(self.transport.submit.call_args.kwargs["env"],self.env)
+        self.assertIs(self.transport.submit.call_args.kwargs["allow_legacy_lookup"],False)
+        for kind,extra in (("audit",[]),("deploy",[]),("review",["--review-profile",ad.REVIEW_PROFILE]),
+                           ("parallel",[]),("v2-run",[]),("unit",["--payload-home",normal]),
+                           ("unit",["--fixture-protected"]),("unit",["--fixture-opaque"])):
+            with self.subTest(kind=kind,extra=extra):
+                bad_factory=Mock(side_effect=AssertionError("unsupported option reached activation"))
+                result,_=self.invoke([kind,"--label",self.label,"--payload-home",normal,*extra,
+                                      "--",*self.command],factory=bad_factory)
+                self.assertEqual(result,75);bad_factory.assert_not_called()
+        bad=Mock(side_effect=AssertionError("inline option reached activation"))
+        self.assertEqual(self.invoke(["unit","--label",self.label,"--payload-home="+normal,"--",*self.command],factory=bad)[0],75)
+        bad.assert_not_called()
+
     def test_missing_provider_has_fixed_hold_no_raw_path(self):
         for cmd in (["/usr/bin/true"],self.command):
             factory=Mock(side_effect=reject())
@@ -107,6 +128,41 @@ class ProtectedPayloadTests(unittest.TestCase):
         endpoint.preflight_payload(payload,"direct","",False)
         with self.assertRaises(PayloadUnavailable):
             endpoint.preflight_payload(Payload(payload.argv,payload.cwd,original,payload.label),"direct","",False)
+
+    def test_explicit_payload_home_preserves_allowlist_and_validates_again(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve();manager=root/"manager";manager.mkdir(mode=0o700)
+            normal=root/"login";normal.mkdir(mode=0o700);normal.chmod(0o755)
+            other=root/"unregistered";other.mkdir(mode=0o700)
+            alias=root/"alias";alias.symlink_to(normal,target_is_directory=True)
+            endpoint=object.__new__(protected.InstalledEndpoint);endpoint.rt=Mock(H=manager)
+            env={b"HOME":os.fsencode(manager),b"PATH":b"/usr/bin",b"TMPDIR":b"/temporary",
+                 b"LANG":b"synthetic-\xff",b"USER":b"synthetic",b"UNLISTED_SECRET":b"fixture-only"}
+            account=SimpleNamespace(pw_dir=str(normal))
+            with patch.object(protected.pwd,"getpwuid",return_value=account),patch.object(os,"environb",env):
+                expected={k:v for k,v in env.items() if k!=b"UNLISTED_SECRET"}
+                self.assertEqual(endpoint.environment(),expected)
+                effective=endpoint.environment(payload_home=str(normal))
+                self.assertEqual(effective,{**expected,b"HOME":os.fsencode(normal)})
+                payload=Payload((b"true",),os.fsencode(root),effective,b"label")
+                endpoint.preflight_payload(payload,"park","",False)
+                self.assertTrue(endpoint.payload_allowed(payload,SimpleNamespace(route="direct")))
+                for bad in (str(other),str(alias),str(normal)+"/",str(root/"missing"),"relative","/"):
+                    with self.subTest(bad=bad),self.assertRaises((OSError,PayloadUnavailable)):
+                        endpoint.environment(payload_home=bad)
+                for route in ("parallel","readonly","cloud-run","deploy"):
+                    self.assertFalse(endpoint.payload_allowed(payload,SimpleNamespace(route=route)))
+                self.assertFalse(endpoint.payload_allowed(Payload(payload.argv,os.fsencode(normal),effective,payload.label),SimpleNamespace(route="park")))
+                with patch.object(protected.pwd,"getpwuid",return_value=SimpleNamespace(pw_dir=str(other))):
+                    self.assertFalse(endpoint.payload_allowed(payload,SimpleNamespace(route="park")))
+                normal.chmod(0o775)
+                self.assertFalse(endpoint.payload_allowed(payload,SimpleNamespace(route="park")))
+                with self.assertRaises(PayloadUnavailable):endpoint.environment(payload_home=str(normal))
+                # Old mode continues to work, even after the external home
+                # changes permissions or is unavailable.
+                self.assertEqual(endpoint.environment(),expected)
+                self.assertTrue(endpoint.payload_allowed(Payload(payload.argv,payload.cwd,expected,payload.label),SimpleNamespace(route="park")))
 
     def test_secret_shaped_id_not_filtered_in_actual_protected_submit(self):
         # The actual NativeDelivery producer reaches its typed preflight
