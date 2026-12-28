@@ -190,6 +190,17 @@ class LegacyRouting(unittest.TestCase):
         self.assertEqual(route(selected=changed).action,"HOLD")
         self.assertEqual(route(approval=routing.QuarantineReview(changed.digest,changed.review_items,changed.review_digest),selected=changed).action,"HOLD")
         (waiting/(token10+".json")).unlink()
+        archive=self.state/("resource-v2-lease-recovered-10-"+token10+"-20261220-120001-000001-evidence.json")
+        self.write(archive,b"synthetic archived material must remain unread")
+        changed=self.view();self.assertFalse(changed.reviewed_drain_possible)
+        self.assertEqual(route(approval=routing.QuarantineReview(changed.digest,changed.review_items,changed.review_digest),selected=changed).action,"HOLD")
+        archive.unlink()
+        # Another numeric row with the revoked token is not "missing" even
+        # when its terminal native command lacks the parked option.
+        self.rows["12"]=native("12",COMMAND.replace(TOKEN,token10).replace(" --parked v2",""),done("Success"))
+        changed=self.view();self.assertFalse(changed.reviewed_drain_possible)
+        self.assertEqual(route(approval=routing.QuarantineReview(changed.digest,changed.review_items,changed.review_digest),selected=changed).action,"HOLD")
+        self.rows.pop("12")
         self.rows["8"]=native("8",row8["command"]+" changed",done("Success"))
         changed=self.view();self.assertFalse(changed.reviewed_drain_possible)
         self.assertEqual(route(approval=routing.QuarantineReview(changed.digest,changed.review_items,changed.review_digest),selected=changed).action,"HOLD")
@@ -205,6 +216,15 @@ class LegacyRouting(unittest.TestCase):
         malformed=replace(view.native[0],result="sensitive native diagnostic")
         with self.assertRaises(routing.LegacyUnavailable):routing.build_view(view.registry,(malformed,))
         # Native fingerprints include exact old command bytes and creation.
+        restarted=native();restarted["status"]["Done"]["enqueued_at"]=END
+        restarted["status"]["Done"]["start"]=END
+        restarted["status"]["Done"]["end"]="2026-12-20T12:02:00+00:00"
+        observed=projection({"7":restarted});self.assertEqual(view.native[0].fingerprint,observed[0].fingerprint)
+        restarted_view=routing.build_view(view.registry,observed)
+        self.assertNotEqual(view.digest,restarted_view.digest)
+        self.assertEqual(self.decide(restarted_view,request="new-key",pin=view.digest).action,"HOLD")
+        duplicate=native("8",COMMAND.replace(" --parked v2",""),done("Success"))
+        with self.assertRaises(routing.LegacyUnavailable):routing.build_view(view.registry,projection({"7":self.rows["7"],"8":duplicate}))
         changed=native(command=COMMAND+" altered")
         stale=routing.build_view(view.registry,projection({"7":changed}))
         self.assertFalse(stale.drained);self.assertEqual(self.decide(stale,request=KEY).reason,"LEGACY_NATIVE_UNCONFIRMED")

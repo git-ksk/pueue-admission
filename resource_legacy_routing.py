@@ -121,7 +121,12 @@ def _registration(ident, rec):
 def _revoked_evidence(parent, names, records):
     """Presence-only revoked-token receipt check; never read receipt contents."""
     evidence = set(); pins={}
-    revoked = [r.token for r in records if r.phase == "revoked"]
+    revoked = {r.token for r in records if r.phase == "revoked"}
+    # A recovered lease archive is also prior execution/cleanup evidence.
+    # Inspect token-bound names only, never open archived command material.
+    for name in names:
+        archived=re.fullmatch(r"resource-v2-lease-recovered-(?:0|[1-9][0-9]{0,19})-([0-9a-f]{32})-.+\.json",name)
+        if archived and archived[1] in revoked:evidence.add(archived[1])
     for directory, suffixes in (("resource-waiting", (".json",)),
                                 ("resource-outcomes", ("-launch.json", "-pending.json", "-exit.json",
                                                         "-helper-intent.json", "-helper-start.json", "-helper-done.json"))):
@@ -229,6 +234,9 @@ class NativeRow:
     result: str | None
     native_code: int | None
     unscheduled: bool
+    native_enqueued_at: str | None
+    native_start: str | None
+    native_end: str | None
 
 
 def _native_status(status):
@@ -237,24 +245,24 @@ def _native_status(status):
     if state == "Stashed":
         need(type(body) is dict and set(body) == {"enqueue_at"}
              and (body["enqueue_at"] is None or valid_stamp(body["enqueue_at"])))
-        return state, None, None, body["enqueue_at"] is None
+        return state, None, None, body["enqueue_at"] is None, body["enqueue_at"], None, None
     if state == "Done":
         need(type(body) is dict and set(body) == {"enqueued_at", "start", "end", "result"}
              and all(valid_stamp(body[k]) for k in ("enqueued_at", "start", "end")))
         result = body["result"]
         if type(result) is str and result in ("Success", "Killed", "Errored", "DependencyFailed"):
-            return state, result, None, False
+            return state, result, None, False, body["enqueued_at"], body["start"], body["end"]
         if type(result) is dict and set(result) == {"Failed"}:
             code = result["Failed"]
             need(type(code) is int and -(2**31) <= code < 2**31 and code != 0)
-            return state, "Failed", code, False
+            return state, "Failed", code, False, body["enqueued_at"], body["start"], body["end"]
         if type(result) is dict and set(result) == {"FailedToSpawn"}:
             need(type(result["FailedToSpawn"]) is str and len(result["FailedToSpawn"]) <= 65536)
             # Suppress native diagnostic text; do not mistake it for payload exit.
-            return state, "FailedToSpawn", None, False
+            return state, "FailedToSpawn", None, False, body["enqueued_at"], body["start"], body["end"]
         raise unavailable()
     need(state in ("Queued", "Running", "Paused") and type(body) is dict)
-    return state, None, None, False
+    return state, None, None, False, None, None, None
 
 
 def project_native(raw):
@@ -317,7 +325,7 @@ class LegacyView:
 
 def _native_fields(row):
     return [row.task_id, row.created_at, row.fingerprint, row.worker_token, row.parked_token, row.state,
-            row.result, row.native_code, row.unscheduled]
+            row.result, row.native_code, row.unscheduled, row.native_enqueued_at, row.native_start, row.native_end]
 
 
 def _registration_fields(rec):
@@ -340,11 +348,16 @@ def _validate_projection(row):
          and (row.parked_token is None or matches(TOKEN, row.parked_token) and row.parked_token==row.worker_token)
          and row.state in ("Stashed", "Done", "Queued", "Running", "Paused") and type(row.unscheduled) is bool)
     if row.state == "Done":
-        need(not row.unscheduled and row.result in ("Success", "Killed", "Errored", "DependencyFailed", "FailedToSpawn", "Failed")
+        need(not row.unscheduled and all(valid_stamp(x) for x in (row.native_enqueued_at,row.native_start,row.native_end))
+             and row.result in ("Success", "Killed", "Errored", "DependencyFailed", "FailedToSpawn", "Failed")
              and (row.result == "Failed" and type(row.native_code) is int and -(2**31)<=row.native_code<2**31 and row.native_code!=0
                   or row.result != "Failed" and row.native_code is None))
     else:
-        need(row.result is None and row.native_code is None and (row.state=="Stashed" or not row.unscheduled))
+        need(row.result is None and row.native_code is None and row.native_start is None and row.native_end is None)
+        if row.state=="Stashed":
+            need(row.unscheduled==(row.native_enqueued_at is None)
+                 and (row.native_enqueued_at is None or valid_stamp(row.native_enqueued_at)))
+        else:need(not row.unscheduled and row.native_enqueued_at is None)
 
 
 def build_view(registry, projection):
@@ -357,6 +370,8 @@ def build_view(registry, projection):
         tokens=[r.token for r in registry.records]; requests=[r.request_id for r in registry.records if r.request_id is not None]
         need(len(tokens)==len(set(tokens)) and len(requests)==len(set(requests)))
         rows = {r.task_id: r for r in projection}; regs = {r.task_id: r for r in registry.records}
+        worker_rows={r.worker_token:r.task_id for r in projection if r.worker_token is not None}
+        need(len(worker_rows)==sum(r.worker_token is not None for r in projection))
         need(len(rows) == len(projection) and len(regs) == len(registry.records)
              and matches(HEX, registry.digest) and type(registry.frozen) is bool and type(registry.unresolved) is bool)
         drained = reviewable = registry.frozen and not registry.unresolved
@@ -368,6 +383,10 @@ def build_view(registry, projection):
             return ReviewItem(classification,rec.record_digest,native_digest)
         for rec in registry.records:
             row=rows.get(rec.task_id)
+            # An old token seen under another numeric identity cannot be
+            # explained away as a missing revoked row or reviewed history.
+            if rec.token in worker_rows and worker_rows[rec.token]!=rec.task_id:
+                drained=reviewable=False;continue
             if exact(rec,row) and rec.phase=="dispatched" and row.state=="Done":continue
             if (exact(rec,row) and rec.phase=="revoked" and row.state=="Stashed" and row.unscheduled
                     and not rec.revocation_history):
