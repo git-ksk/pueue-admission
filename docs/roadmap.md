@@ -6,18 +6,18 @@ This is a development plan, not a release schedule. GitHub milestones track the 
 
 [v0.1.0](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.0) was published on 2026-12-19 UTC (2026-12-20 JST). Its supported installation boundary remains isolated installations only.
 
-## v0.1.1 — correctness and recovery
+[v0.1.1](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.1) — correctness and recovery — was published on 2026-12-28 UTC (2026-12-28 JST). The [v0.1.1 milestone](https://github.com/git-ksk/pueue-admission/milestone/5) is closed with #40, #41 and #42 completed (3/3). The [release verification notes](releasing.md#v011-acceptance-and-publication-boundary) record the isolated acceptance boundary: independent actual payload outcomes, explicitly activated protected delivery and recovery of an explicitly owned direct helper. Arbitrary third-party detached processes remain outside that ownership boundary and must remain held when ownership is uncertain; further work is tracked in #61.
 
-The [v0.1.1 milestone](https://github.com/git-ksk/pueue-admission/milestone/5) targets #40, #41 and #42. The isolated implementation and acceptance boundary is recorded in the [release verification notes](releasing.md#v011-acceptance-and-publication-boundary): independent actual payload outcomes, explicitly activated protected delivery and recovery of an explicitly owned direct helper. The limited verified-package prerequisite of #38 does not close the full packaging/migration scope. Arbitrary detached processes and migration of the existing shared Mac queue remain outside v0.1.1. Publication and milestone state are tracked in [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) and GitHub milestones, not inferred from documentation.
+The public v0.1.1 tag and assets do not contain or claim a general migration of a pre-existing shared Mac queue. After release, #58–#60 added explicit login HOME separation, protected host routing and fixed maintenance, supporting a completed controlled transition of one existing Mac installation. This post-release local transition did not replace the v0.1.1 tag or assets and does not establish a general installation, migration or upgrade guarantee. The broader verifiable package and migration scope remains in #38.
 
 ## Upcoming milestones
 
 | Milestone | Issues | Exit criteria |
 | --- | --- | --- |
-| [Admission and operational improvements](https://github.com/git-ksk/pueue-admission/milestone/6) | #37, #38, #39, #43, #44 | Durable pre-launch deferral across workload classes, verifiable installation and upgrades, structured outcomes, measured fairness, and dispatcher health diagnostics. |
+| [v0.2.0 — Admission and operational improvements](https://github.com/git-ksk/pueue-admission/milestone/6) | #37, #38, #39, #43, #44, #61 | Durable pre-launch deferral across workload classes, verifiable installation and upgrades, structured outcomes, measured fairness, dispatcher health diagnostics, and verified lifecycle integration for third-party detached helpers or explicit conservative HOLD. |
 | [Registry scalability](https://github.com/git-ksk/pueue-admission/milestone/7) | #45 | Measure and bound registry growth while preserving request identity and recovery evidence. |
 
-Coordinate #40/#42 with #37/#39 and #41 with #38/#39. Keep deploy authorization and resource exclusivity intact; credential patterns must not determine execution eligibility. Each milestone requires its issue acceptance criteria, regression evidence, review and controlled rollout where applicable. Never automatically replay a started or ambiguous payload.
+Build on the completed #40/#42 and #41 acceptance boundaries while continuing #37/#39 and #38. Keep #61 separate from the explicitly owned direct helper already accepted in #42; never terminate an arbitrary detached process without positive ownership evidence. Keep deploy authorization and resource exclusivity intact; credential patterns must not determine execution eligibility. Each milestone requires its issue acceptance criteria, regression evidence, review and controlled rollout where applicable. Never automatically replay a started or ambiguous payload.
 
 ## Historical v0.1.0 plan
 
