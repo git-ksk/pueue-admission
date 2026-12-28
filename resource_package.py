@@ -28,6 +28,13 @@ LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config
                 "resource_platform.py","resource_recovery.py","resource_runtime.py","resource_waiting.py")
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py","resource_diagnostics.py","resource_delivery.py","resource_output.py","resource_file_custody.py","resource_protected.py","resource_owned_helper.py",
     "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
+# Only two exact package inventories are recognized: the shipped v0.1.1
+# and the complete host route + maintenance candidate. No partial migration
+# capability and no unreleased intermediate inventory is accepted.
+RELEASED_SOURCE_FILES=SOURCE_FILES
+COMMANDS=COMMANDS+("disk-maintenance","resource-migration-route")
+SOURCE_FILES=RELEASED_SOURCE_FILES+("disk-maintenance","resource_maintenance.py",
+                                  "resource-migration-route","resource_migration_route.py","resource_legacy_routing.py")
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,
@@ -221,9 +228,12 @@ def parse_artifact(raw,expected_sha,revision):
             or len(raw)>MAX_ARCHIVE or digest(raw)!=expected_sha):
         raise stop()
     entries=zip_entries(raw,outer=True)
-    expected={"package.json",*("source/"+n for n in SOURCE_FILES),*("wheels/"+n for n in WHEELS)}
-    if set(entries)!=expected:raise stop()
-    files={n:entries["source/"+n] for n in SOURCE_FILES}
+    selected=None
+    for inventory in (SOURCE_FILES,RELEASED_SOURCE_FILES):
+        expected={"package.json",*("source/"+n for n in inventory),*("wheels/"+n for n in WHEELS)}
+        if set(entries)==expected:selected=inventory;break
+    if selected is None:raise stop()
+    files={n:entries["source/"+n] for n in selected}
     recorded=strict_json(entries["package.json"])
     meta={"schema":2,"version":VERSION,"target":TARGET,"revision":revision,
           "source":source_record(files),"wheels":WHEELS}

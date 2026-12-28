@@ -1,0 +1,275 @@
+"""Bounded source-only host routing facade; never creates or changes a selector."""
+import contextlib
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+
+import resource_config as config
+import resource_legacy_routing as legacy
+import resource_package as package
+
+ROOT_NAME = "pueue-admission-route"
+ENV_NAMES = frozenset(b"HOME USER LOGNAME PATH SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM".split())
+FIXED = {"schema", "state", "lock", "manager_home", "generation", "revision", "artifact_sha256",
+         "manager_config", "activation_digest", "legacy_digest", "quarantine_digest", "legacy_fenced"}
+GEN = re.compile(r"[0-9a-f]{32}", re.ASCII)
+REV = re.compile(r"[0-9a-f]{40}", re.ASCII)
+FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+class Held(ValueError):
+    pass
+
+
+def need(condition):
+    if not condition:
+        raise Held("migration route held")
+
+
+def identity(st):
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe_home(path, *, private):
+    need(path.is_absolute() and path != Path("/") and path.resolve(strict=True) == path)
+    st = path.lstat()
+    need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+         and (not private or stat.S_IMODE(st.st_mode) == 0o700))
+    return path
+
+
+def login_home():
+    need(os.getuid() == os.geteuid() != 0)
+    return safe_home(Path(pwd.getpwuid(os.geteuid()).pw_dir), private=False)
+
+
+@contextlib.contextmanager
+def select_lock(login):
+    # Existing owner-only lock, never created by a route call. All later
+    # coordinated selector changes MUST hold LOCK_EX on this same inode.
+    root=login/".local"/ROOT_NAME
+    safe_home(root, private=True)
+    root_pin=identity(root.lstat())
+    fd=os.open(root/"handoff.lock", os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        lock=os.fstat(fd)
+        need(stat.S_ISREG(lock.st_mode) and lock.st_uid == os.getuid() and lock.st_nlink == 1
+             and stat.S_IMODE(lock.st_mode) == 0o600 and lock.st_size == 0)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        def stable():
+            need(identity(root.lstat())==root_pin and identity(os.fstat(fd))==identity(lock)
+                 and identity((root/"handoff.lock").lstat())==identity(lock))
+        stable()
+        yield root, lock, stable, fd
+    finally:
+        os.close(fd)
+
+
+def read_active(root, lock, login):
+    raw=package.private_file(root/"selector.json",16384,0o600)
+    data=package.strict_json(raw)
+    need(type(data) is dict and type(data.get("schema")) is int and data["schema"] == 1
+         and data.get("state") == "PROTECTED_ACTIVE" and set(data)==FIXED
+         and data["lock"]==[lock.st_dev,lock.st_ino] and all(type(v) is int for v in data["lock"])
+         and data["legacy_fenced"] is True
+         and all(legacy.matches(regex,data[key]) for key,regex in
+                 (("generation",GEN),("revision",REV),("artifact_sha256",legacy.HEX),("manager_config",legacy.HEX),
+                  ("activation_digest",legacy.HEX),("legacy_digest",legacy.HEX)))
+         and (data["quarantine_digest"] is None or legacy.matches(legacy.HEX,data["quarantine_digest"]))
+         and type(data["manager_home"]) is str)
+    manager=safe_home(Path(data["manager_home"]), private=True)
+    need(str(manager)==data["manager_home"] and manager!=login and manager not in login.parents
+         and not manager.is_relative_to(login/".local/state") and not manager.is_relative_to(root))
+    local=safe_home(manager/".local", private=True)
+    packages=safe_home(local/"admission-versions", private=True)
+    generation=packages/data["generation"]
+    need((local/"bin").is_symlink() and (local/"bin").resolve(strict=True)==generation)
+    manifest=package.verify_generation(generation)
+    need(manifest["artifact_sha256"]==data["artifact_sha256"] and manifest["revision"]==data["revision"])
+    verify_manager(manager,generation,data)
+    return raw,data,manager,generation
+
+
+def verify_manager(manager,generation,data):
+    local=safe_home(manager/".local",private=True)
+    need((local/"bin").is_symlink() and (local/"bin").resolve(strict=True)==generation)
+    cfg=config.load_config(manager)
+    need(not cfg.is_default and cfg.identity_digest==data["manager_config"]
+         and cfg.paths.bin_dir==local/"bin" and cfg.paths.state_dir==local/"state"
+         and cfg.paths.pueue==manager/"private-client")
+    safe_home(cfg.paths.state_dir, private=True)
+    activation=package.private_file(cfg.paths.state_dir/"resource-protected-delivery-v1.json",4096,0o600)
+    need(digest(activation)==data["activation_digest"])
+    # All actionable operations still pass the installed CLI's own checks.
+    # This is an epoch pin, not an installer, activation verifier or new gate.
+
+
+def frozen_view(root, login, data):
+    # Original native status is not copied. The owner supplies only the
+    # normalized NativeRow projection already reviewed while the old queue
+    # was frozen, with the old queue stopped externally.
+    raw=package.private_file(root/"legacy-native.json",legacy.MAX_BYTES,0o600)
+    rows=package.strict_json(raw)
+    need(type(rows) is list and len(rows)<=legacy.MAX_NATIVE
+         and all(type(row) is list and len(row)==12 for row in rows))
+    native=tuple(legacy.NativeRow(*row) for row in rows)
+    view=legacy.build_view(legacy.read_registry(login/".local/state"),native)
+    need(view.digest==data["legacy_digest"])
+    review=None
+    if data["quarantine_digest"] is not None:
+        need(view.review_digest==data["quarantine_digest"] and view.reviewed_drain_possible)
+        review=legacy.QuarantineReview(view.digest,view.review_items,view.review_digest)
+    need(view.drained or review is not None)
+    return view,review
+
+
+def submit_args(args, login, view, review):
+    # Only exact ordinary grammar; reject duplicates, abbreviations, internal
+    # worker switches, special profiles, CloudRef and parallel. Never scan or
+    # rewrite argv after the first delimiter.
+    need(args and args[0] in config.CLASSES and "--" in args)
+    end=args.index("--")
+    prefix=args[1:end]; command=args[end+1:]
+    kind=args[0]
+    need(command and len(prefix)%2==0)
+    opts=dict(zip(prefix[::2],prefix[1::2]))
+    need(len(opts)==len(prefix)//2 and set(opts)<={"--label","--disk-mib","--min-free-gib","--request-id"}
+         and bool(opts.get("--label")))
+    request=opts.get("--request-id")
+    if kind=="deploy":
+        # Current ordinary deploy has no durable request-id contract.
+        need(request is None)
+    else:
+        need(legacy.matches(legacy.REQUEST,request))
+        defaults=config.default_config(login).policy
+        disk=int(opts.get("--disk-mib",defaults.disk_mib[kind]))
+        floor=float(opts.get("--min-free-gib",defaults.free_floor_gib[kind]))
+        need(0<=disk<=1024*100 and math.isfinite(floor) and 0<floor<10000)
+        hash_=legacy.legacy_request_hash(kind,opts["--label"],disk,floor,command,str(Path.cwd().resolve()))
+        decision=legacy.decide(view,epoch="protected",pinned_digest=view.digest,request_id=request,
+                               request_hash=hash_,reviewed_quarantine=review)
+        need(decision.action=="PROTECTED_CANDIDATE")
+    need(Path.cwd().resolve() not in (Path("/"),login))
+    return [*args[:end],"--payload-home",str(login),*args[end:]]
+
+
+def command_for(args, login, view, review):
+    need(args)
+    verb,rest=args[0],args[1:]
+    if verb=="submit":
+        if rest==["audit"]:return "resource-submit",rest
+        return "resource-submit",submit_args(rest,login,view,review)
+    if verb=="guard":
+        need(rest==["check"] or len(rest)==3 and rest[0]=="--min-free-gib" and rest[2]=="check"
+             and math.isfinite(float(rest[1])) and 0<float(rest[1])<10000)
+        return "resource-guard",rest
+    if verb=="status":
+        need(rest in ([],["--json"]))
+        return "resource-status",rest
+    if verb=="tick":
+        need(not rest);return "resource_park.py",["service-tick"]
+    if verb=="park-status":
+        need(not rest);return "resource_park.py",["status"]
+    if verb=="telemetry":
+        need(rest in (["collect"],["report"]));return "resource-telemetry",rest
+    if verb=="maintenance":
+        need(rest in (["poll"],["tick"],["plan"]));return "disk-maintenance",rest
+    raise Held("migration route held")
+
+
+def fixed_python(path=Path("/opt/homebrew/bin/python3")):
+    # Never resolve the manager interpreter through the caller's PATH/venv.
+    # The source launcher is itself pinned to the package-supported CPython.
+    package.target_ok()
+    path=path.resolve(strict=True)
+    st=path.lstat()
+    need(path==Path(sys.executable).resolve(strict=True) and stat.S_ISREG(st.st_mode)
+         and st.st_uid in (0,os.getuid()) and not st.st_mode&0o022 and os.access(path,os.X_OK))
+    return path
+
+
+def run(manager,generation,program,args,lock_fd, *, capture=False):
+    env={k:v for k,v in os.environb.items() if k in ENV_NAMES}
+    env[b"HOME"]=os.fsencode(manager)
+    env.setdefault(b"PATH",b"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    # No shell, no caller Python/import overrides, no stdin prompt.
+    return subprocess.run([str(fixed_python()),str(generation/program),*args],env=env,stdin=subprocess.DEVNULL,
+                          capture_output=capture,check=False,timeout=10 if capture else None,pass_fds=(lock_fd,))
+
+
+def protected_receipt(result, ident):
+    need(result.returncode==0 and type(result.stdout) is bytes and len(result.stdout)<=legacy.MAX_BYTES)
+    obj=package.strict_json(result.stdout)["payload_observation"]
+    need(type(obj) is dict and obj.get("task_id")==ident
+         and obj.get("pueue_state") in ("Running","Queued","Paused","Stashed","Done")
+         and obj.get("payload_state") in ("UNKNOWN","EXIT_OBSERVED")
+         and obj.get("cleanup_fence") in ("UNKNOWN","FENCE_OBSERVED","NO_FENCE_OBSERVED"))
+    wrapper=obj.get("wrapper_result");wrapper_code=None
+    if type(wrapper) is dict:
+        need(set(wrapper)=={"Failed"} and type(wrapper["Failed"]) is int and -(2**31)<=wrapper["Failed"]<2**31 and wrapper["Failed"]!=0)
+        wrapper_code=wrapper["Failed"];wrapper="Failed"
+    need(wrapper in (None,"Success","Killed","Errored","DependencyFailed","Failed","FailedToSpawn"))
+    code=obj.get("payload_exit_code");need(code is None or type(code) is int and -(2**31)<=code<2**31)
+    need((obj["payload_state"]=="EXIT_OBSERVED")==(code is not None))
+    return {"epoch":"protected","task_id":ident,"native_state":obj["pueue_state"],
+            "wrapper_result":wrapper,"wrapper_code":wrapper_code,"payload_state":obj["payload_state"],
+            "payload_exit_code":code,"cleanup_fence":obj["cleanup_fence"]}
+
+
+def observe(args, view, manager, generation, verify,lock_fd):
+    need(len(args)==3 and args[0] in ("legacy","protected") and legacy.matches(legacy.ID,args[2]))
+    epoch,verb,ident=args
+    if epoch=="legacy":
+        need(verb=="status")
+        row=next((r for r in view.native if r.task_id==ident),None);need(row is not None)
+        receipt={"epoch":"legacy","task_id":ident,"native_state":row.state,"wrapper_result":row.result,
+                 "wrapper_code":row.native_code,"payload_state":"UNKNOWN","cleanup_fence":"UNKNOWN"}
+    else:
+        need(verb in ("status","log","wait"))
+        deadline=time.monotonic()+25
+        while True:
+            verify()
+            receipt=protected_receipt(run(manager,generation,"resource-status",["--json","--task",ident],lock_fd,capture=True),ident)
+            if verb!="wait" or receipt["native_state"]=="Done":break
+            need(time.monotonic()<deadline)
+            time.sleep(min(1,max(0,deadline-time.monotonic())))
+    print(json.dumps(receipt,separators=(",",":")))
+    return 0
+
+
+def main(argv=None, *, account=login_home):
+    try:
+        args=sys.argv[1:] if argv is None else argv
+        login=account()
+        with select_lock(login) as (root,lock,stable,lock_fd):
+            raw,data,manager,generation=read_active(root,lock,login)
+            view,review=frozen_view(root,login,data)
+            def verify():
+                stable()
+                # No mutable selector change or pin reuse before execution.
+                need(package.private_file(root/"selector.json",16384,0o600)==raw)
+                verify_manager(manager,generation,data)
+                stable()
+            verify()
+            if args and args[0]=="observe":
+                return observe(args[1:],view,manager,generation,verify,lock_fd)
+            program,forward=command_for(args,login,view,review)
+            verify()
+            result=run(manager,generation,program,forward,lock_fd)
+            # Keep exact child status; never retry or silence intake 75.
+            return result.returncode if result.returncode>=0 else 75
+    except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError,RuntimeError,RecursionError,
+            OverflowError,subprocess.SubprocessError):
+        print("HOLD: migration route unavailable",file=sys.stderr)
+        return 75

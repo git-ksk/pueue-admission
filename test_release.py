@@ -216,7 +216,8 @@ class Release(unittest.TestCase):
     def test_package_pins_file_provider_and_setup_without_native_helpers(self):
         import io,json,stat,zipfile
         import resource_package as pkg
-        required={"resource_file_custody.py","resource-protected-setup","resource_owned_helper.py","resource-owned-helper"}
+        required={"resource_file_custody.py","resource-protected-setup","resource_owned_helper.py","resource-owned-helper",
+                  "disk-maintenance","resource_maintenance.py","resource-migration-route","resource_migration_route.py","resource_legacy_routing.py"}
         self.assertTrue(required<=set(pkg.SOURCE_FILES))
         self.assertFalse(any(n.startswith("native/") or n=="resource_keychain.py" for n in pkg.SOURCE_FILES))
         sources={n:("synthetic "+n).encode() for n in pkg.SOURCE_FILES}
@@ -248,6 +249,28 @@ class Release(unittest.TestCase):
                             archive({k:v for k,v in entries.items() if k!=member}),
                             archive(entries,link=member)):
                     with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
+            previous={n:sources[n] for n in pkg.RELEASED_SOURCE_FILES}
+            previous_meta={**metadata,"source":pkg.source_record(previous)}
+            previous_entries={"package.json":pkg.canonical(previous_meta),
+                              **{"source/"+n:v for n,v in previous.items()},
+                              **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}}
+            old=archive(previous_entries)
+            _,old_result=pkg.parse_artifact(old,pkg.digest(old),revision)
+            additions=set(pkg.SOURCE_FILES)-set(pkg.RELEASED_SOURCE_FILES)
+            self.assertEqual(additions,{"disk-maintenance","resource_maintenance.py","resource-migration-route",
+                                        "resource_migration_route.py","resource_legacy_routing.py"})
+            self.assertFalse(additions.intersection(old_result))
+            # Even a self-consistent manifest may not authorize a partially
+            # shipped migration capability, including a maintenance-only or
+            # a route-only intermediate inventory.
+            for partial in (set(sources)-{"resource_migration_route.py"},
+                            set(previous)|{"disk-maintenance","resource_maintenance.py"},
+                            set(previous)|{"resource-migration-route","resource_migration_route.py","resource_legacy_routing.py"}):
+                subset={n:sources[n] for n in partial}
+                bad_meta={**metadata,"source":pkg.source_record(subset)}
+                bad=archive({"package.json":pkg.canonical(bad_meta),**{"source/"+n:v for n,v in subset.items()},
+                             **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}})
+                with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
             for extra in ("source/native/legacy-helper.c","source/native/../outside.c"):
                 bad=archive({**entries,extra:b"unexpected"})
                 with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
