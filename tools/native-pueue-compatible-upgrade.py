@@ -35,6 +35,20 @@ class UpgradeFixture(Fixture):
     def tick(self):
         return self.run([PY,"-B",str(self.manager/".local/bin/resource_park.py"),"service-tick"])
 
+    def routed(self,*args):
+        # Fresh process imports the exact installed generation, with only
+        # synthetic account lookup for status/tick/receipt. A new direct
+        # keyed intake below keeps the historically exact native worker
+        # prefix; separate installed host-route acceptance covers the
+        # explicit login HOME submission contract.
+        generation=(self.manager/".local/bin").resolve()
+        code=("import sys; from pathlib import Path; g=Path(sys.argv.pop(1)); h=Path(sys.argv.pop(1)); "
+              "sys.path.insert(0,str(g)); import resource_migration_route as route; "
+              "assert Path(route.__file__).resolve().parent==g; "
+              "raise SystemExit(route.main(sys.argv[1:],account=lambda:h))")
+        return self.run([PY,"-I","-B","-c",code,str(generation),str(self.normal),*args],
+                        env={**self.runtime,"HOME":str(self.normal)})
+
     @staticmethod
     def put(path,data,mode=0o600):
         path.write_bytes(data if type(data) is bytes else json.dumps(data).encode());path.chmod(mode)
@@ -46,7 +60,7 @@ class UpgradeFixture(Fixture):
         import resource_legacy_routing as legacy
         import resource_config as cfg
         import install
-        for p in (self.normal,self.root/"producer-tmp",*(self.root/("work-"+mode) for mode in ("terminal","parked","partial"))):
+        for p in (self.normal,self.root/"producer-tmp",*(self.root/("work-"+mode) for mode in ("terminal","parked","partial","fresh"))):
             p.mkdir(mode=0o700)
         self.normal.chmod(0o755)
         self.stage="old-package"
@@ -130,15 +144,33 @@ class UpgradeFixture(Fixture):
             and json.loads(selector.read_bytes())["generation"]==new.name and self.child.pid==daemon_pid)
         need({i:r["created_at"] for i,r in self.rows().items()}==birth and all(update.sha(path.read_bytes())==value for path,value in stable.items()))
         self.stage="same-native-id-dispatch"
-        self.tick();self.terminal(parked,"parked")
-        self.tick();self.terminal(partial,"partial")
+        self.routed("status","--json")
+        self.routed("tick");self.terminal(parked,"parked")
+        self.routed("tick");self.terminal(partial,"partial")
         need(self.direct(key("partial"),"partial")==partial and self.direct(key("parked"),"parked")==parked
              and {i:r["created_at"] for i,r in self.rows().items()}==birth and self.child.pid==daemon_pid)
+        self.stage="fresh-new-package-intake"
+        fresh=self.direct(key("fresh"),"fresh")
+        fresh_rows=self.rows()
+        need(fresh not in birth and set(fresh_rows)=={*birth,fresh} and "Stashed" in fresh_rows[fresh]["status"]
+             and {i:r["created_at"] for i,r in fresh_rows.items() if i!=fresh}==birth)
+        self.routed("tick");self.terminal(fresh,"fresh")
+        receipt=json.loads(self.routed("observe","protected","wait",fresh))
+        need(receipt["native_state"]=="Done" and receipt["payload_exit_code"]==0
+             and receipt["cleanup_fence"]=="NO_FENCE_OBSERVED" and self.direct(key("fresh"),"fresh")==fresh)
+        records={path.stem:json.loads(path.read_bytes()) for path in (self.state/"resource-parked").glob("*.json")}
+        index=json.loads((self.state/"resource-registration-index.json").read_bytes())
+        need(set(records)==set(index)=={*birth,fresh} and update.matches(update.HEX,records[fresh]["request_id"]) and len({r["request_id"] for r in records.values()})==len(records)
+             and all(index[i]==[r.get(k) for k in ("token","fingerprint","request_id","request_hash","created")]
+                     for i,r in records.items()) and not journal.exists() and self.child.pid==daemon_pid
+             and set(self.rows())=={*birth,fresh} and all(update.sha(path.read_bytes())==value for path,value in stable.items()))
         self.stop();self.scan()
         return {"actual_old_new_installed_packages":True,"same_daemon_no_restart":True,"same_native_ids":True,
                 "terminal_history_retained":True,"parked_payload_exit":0,"interrupted_payload_exit":0,
                 "actor_load_status_synthetic":True,"closed_denials":True,"only_same_id_reconciliation":True,
-                "custody_config_queue_identity_unchanged":True,"daemon_reaped":True}
+                "custody_config_queue_identity_unchanged":True,"daemon_reaped":True,
+                "new_active_facade_status_tick_receipt":True,"new_installed_keyed_direct_child_exit":0,
+                "new_native_count_delta":1,"new_registry_index_exact":True}
 
 
 def main():

@@ -334,12 +334,15 @@ python3 -B install.py upgrade-protected-compatible --target "$manager" \
 After verification, the source prepares and self-checks the new immutable
 version, acquires the existing exclusive host handoff and manager controller,
 start and known worker locks, and proves the same native/registry/authority
-state against old and new installed versions. It durably selects CLOSED
+state, including the exact running group topology/capacities, against old and
+new installed versions. It durably selects CLOSED
 before replacing the bin symlink or exact pinned actor references. Only the
 matching generation reference changes; old installed files and the working
 daemon remain. Successful switch returns `READY_CLOSED`, not permission to
-run jobs. A failed partial write stays CLOSED with a durable progress record;
-do not retry blindly, manually clear progress, or roll back.
+run jobs. A failed partial write after durable CLOSED also leaves the route held. A
+crash before publishing the progress record can leave CLOSED with no
+progress; preserve the staged generation and original operator plan. Do not
+retry blindly, manually clear progress, or roll back.
 
 If and only if the plan named an exact original pending request and the
 operator separately approved its reconciliation, use the same plan with
@@ -354,8 +357,15 @@ Reconnect only the separately verified four exact service labels under
 CLOSED and check their loaded identities, pinned files and desired state.
 Then the same plan with `--compatible-phase finalize --confirm-offline`
 publishes the new ACTIVE selector last, after rechecking the exact native,
-custody, registry, actor and selector state. RunAtLoad while CLOSED must
-hold. A partial transition is not a release or a usable generation switch;
+custody, registry, actor and selector state. The durable FINALIZING blocker
+remains until ACTIVE is fsynced and read back; a crash before blocker
+retirement remains held. If finalization encounters a reported error, it
+restores and verifies CLOSED under the existing exclusive lock and retains
+FINALIZATION_HELD progress. If that restoration cannot be verified, the
+result explicitly reports UNKNOWN; keep all producers fenced, preserve the
+complete proof and require an operator-reviewed recovery. Do not retry.
+RunAtLoad while CLOSED or while the progress blocker exists must hold. A
+partial transition is not a release or a usable generation switch;
 preserve old versions, progress and evidence for an explicitly reviewed
 recovery decision. Native package acceptance and host-specific actor readiness
 are separate gates; source fixture results cannot establish them.

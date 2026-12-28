@@ -21,6 +21,14 @@ def need(ok):
     if not ok:raise ValueError("compatible protected update held")
 
 
+class FinalizationHeld(ValueError):
+    """Activation attempt stopped; CLOSED and durable progress verified."""
+
+
+class FinalizationUncertain(ValueError):
+    """Activation state cannot be verified; operator fence must remain."""
+
+
 def matches(pattern,x):return type(x) is str and re.fullmatch(pattern,x,re.ASCII) is not None
 
 
@@ -170,6 +178,20 @@ def manager_fence(home):
     finally:
         for _,fd in reversed(held):os.close(fd)
 
+def group_digest(ad,raw):
+    # Exact accepted topology, including cap alternatives and group pause
+    # state. Do not silently accept a different alternate allowed cap.
+    need(ad.group_ok(raw))
+    groups=raw.get("groups")
+    need(type(groups) is dict and set(groups)=={*ad.CAP,"default"})
+    for name,group in groups.items():
+        need(type(group) is dict and set(group)=={"parallel_tasks","status"}
+             and type(group["parallel_tasks"]) is int and group["parallel_tasks"]>0
+             and group["status"]=="Running")
+    need(groups["default"]["parallel_tasks"]==1)
+    return sha(canonical(groups))
+
+
 def probe(args):
     """Read-only child under outer EX/controller/start/worker fences."""
     generation=Path(args[0]);helper=Path(args[1]);pending=json.loads(args[2]);ignore=args[3] or None
@@ -185,7 +207,7 @@ def probe(args):
     rt.ensure_current_config();rt.check_emergency()
     need(not rt.lease_names() and not park.journal_exists() and os.path.lexists(park.REGISTRATION)==(pending is not None))
     records=park.read() # exact index; only a before-record pending journal may carry across
-    raw=t.raw();s=t.snapshot(raw);t.unfinished_direct();lane=t.lane();target=None
+    raw=t.raw();topology=group_digest(t.ad,raw);s=t.snapshot(raw);t.unfinished_direct();lane=t.lane();target=None
     witness=runpy.run_path(str(helper))
     if pending is not None:
         journal=t.endpoint.private(park.REGISTRATION,4096);need(sha(journal)==pending["journal_sha256"])
@@ -238,7 +260,7 @@ def probe(args):
             witnesses.append((path.name,sha(private_file(path,4096))))
     histories["manager_witnesses"]=sha(canonical(witnesses))
     # Authenticated metadata and ciphertext digests only; no raw/secrets.
-    print(json.dumps({"native":sha(canonical(native)),"native_count":len(native),"manager":sha(canonical(authority)),
+    print(json.dumps({"native":sha(canonical(native)),"native_count":len(native),"manager":sha(canonical(authority)),"groups":topology,
         "histories":histories,"registry":sha(canonical({i:r for i,r in records.items() if i!=ignore})),
         "record_count":len(records),"pending":pending is not None,"target_registered":ignore in records},separators=(",",":")))
 
@@ -254,8 +276,8 @@ def observe(route,home,generation,helper,pending,ignore,fd):
         env=env_for(route,home),stdin=subprocess.DEVNULL,capture_output=True,cwd=generation,pass_fds=(fd,),timeout=90)
     need(result.returncode==0 and not result.stderr)
     value=json.loads(result.stdout)
-    need(type(value) is dict and set(value)=={"native","native_count","manager","histories","registry","record_count","pending","target_registered"}
-         and all(matches(HEX,value[k]) for k in ("native","manager","registry"))
+    need(type(value) is dict and set(value)=={"native","native_count","manager","groups","histories","registry","record_count","pending","target_registered"}
+         and all(matches(HEX,value[k]) for k in ("native","manager","registry","groups"))
          and set(value["histories"])=={"envelopes","diagnostics","resource-outcomes","resource-waiting","manager_witnesses","maintenance_policy"} and all(matches(HEX,x) for x in value["histories"].values())
          and all(type(value[k]) is int and value[k]>=0 for k in ("native_count","record_count"))
          and all(type(value[k]) is bool for k in ("pending","target_registered")))
@@ -373,7 +395,7 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                 need(result.returncode==0 and result.stdout==pending["task_id"].encode()+b"\n" and not result.stderr)
                 with manager_fence(home):
                     after=observe(route,home,new,helper,None,pending["task_id"],fd);before=progress["before"]
-                    need(all(after[k]==before[k] for k in ("native","native_count","manager","histories","registry"))
+                    need(all(after[k]==before[k] for k in ("native","native_count","manager","groups","histories","registry"))
                          and after["record_count"]==before["record_count"]+1 and not after["pending"] and after["target_registered"])
                     progress["phase"]="RECOVERED_CLOSED";progress["recovered"]=after;record(progress)
                 print("RECOVERED_CLOSED; dispatcher remains held");return
@@ -385,12 +407,35 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                 need(observe(route,home,new,helper,None,pending["task_id"] if pending else None,fd)==expected)
                 actor_state(login,p,new,True);check()
                 _,_,verified=closed_state(route,root,lock,stable,login,home,p,progress);need(verified==active)
-                # Preserve proof, clear pending while CLOSED, publish ACTIVE
-                # last; any unresolved interruption has no implicit retry.
+                # Preserve the proof and keep the intake blocker until ACTIVE
+                # itself has been durably published and independently read back.
+                # A process death before retirement leaves FINALIZING blocked;
+                # after retirement the ACTIVE selector was already verified.
                 pkg.write_file(root/("compatible-upgrade-complete-"+new.name+".json"),canonical(progress),0o600);pkg.sync_dir(root)
-                progress_path.unlink();pkg.sync_dir(root)
-                replace_file(root/"selector.json",canonical(active),0o600)
-                need(private_file(root/"selector.json")==canonical(active))
+                progress={**progress,"phase":"FINALIZING"}
+                record(progress);need(private_file(progress_path)==canonical(progress))
+                closed=canonical({**pkg.strict_json(bytes.fromhex(progress["old_selector_hex"])),"state":"CLOSED"})
+                active_bytes=canonical(active)
+                try:
+                    replace_file(root/"selector.json",active_bytes,0o600)
+                    need(private_file(root/"selector.json")==active_bytes);stable();check()
+                    progress_path.unlink();pkg.sync_dir(root)
+                    need(not os.path.lexists(progress_path) and private_file(root/"selector.json")==active_bytes)
+                    stable();check()
+                except (Exception,KeyboardInterrupt):
+                    # The rename or unlink may have succeeded before failure.
+                    # Under the still-held EX fence restore and verify CLOSED;
+                    # preserve a non-resumable progress marker even if the
+                    # original blocker was already unlinked. No blind retry.
+                    try:
+                        replace_file(root/"selector.json",closed,0o600)
+                        need(private_file(root/"selector.json")==closed)
+                        progress={**progress,"phase":"FINALIZATION_HELD"}
+                        record(progress)
+                        need(private_file(progress_path)==canonical(progress));stable();check()
+                    except (Exception,KeyboardInterrupt):
+                        raise FinalizationUncertain("activation state UNKNOWN; retain operator fence and complete proof") from None
+                    raise FinalizationHeld("activation interrupted; CLOSED verified, retain progress") from None
                 print("PROTECTED_ACTIVE")
         finally:os.close(package_fd)
 
