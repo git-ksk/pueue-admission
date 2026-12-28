@@ -23,16 +23,18 @@ import zipfile
 VERSION="0.1.1"
 TARGET="macos-arm64-cpython3.14"
 COMMANDS=("resource-submit","resource-status","resource-guard","resource-telemetry","resource-parallel","resource-output","resource-protected-setup","resource-owned-helper")
-COMMANDS=COMMANDS+("disk-maintenance",)
 LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config.py","resource_dispatch.py",
                 "resource_ledger.py","resource_m1_dispatch.py","resource_markers.py","resource_park.py",
                 "resource_platform.py","resource_recovery.py","resource_runtime.py","resource_waiting.py")
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py","resource_diagnostics.py","resource_delivery.py","resource_output.py","resource_file_custody.py","resource_protected.py","resource_owned_helper.py",
     "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
-# Exact released package inventory remains readable; only the paired fixed
-# maintenance capability may be absent. Flat installers are not affected.
-RELEASED_SOURCE_FILES=tuple(n for n in SOURCE_FILES if n!="disk-maintenance")
-SOURCE_FILES=SOURCE_FILES+("resource_maintenance.py",)
+# Only two exact package inventories are recognized: the shipped v0.1.1
+# and the complete host route + maintenance candidate. No partial migration
+# capability and no unreleased intermediate inventory is accepted.
+RELEASED_SOURCE_FILES=SOURCE_FILES
+COMMANDS=COMMANDS+("disk-maintenance","resource-migration-route")
+SOURCE_FILES=RELEASED_SOURCE_FILES+("disk-maintenance","resource_maintenance.py",
+                                  "resource-migration-route","resource_migration_route.py","resource_legacy_routing.py")
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,

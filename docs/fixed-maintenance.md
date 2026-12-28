@@ -61,5 +61,7 @@ or replay a raw add to get past a hold.
 The legacy maintenance timer and script remain untouched by installation.
 A future coordinated migration must review the exact local policy copy,
 confirm a single active manager, explicitly disable old producers and
-schedule the selected fixed maintenance entry point. No real cache
+schedule the selected fixed maintenance entry point through the shared host
+route (`resource-migration-route maintenance poll`), never a raw Pueue add.
+The native worker entry is not a public route. No real cache
 deletion is authorized by the isolated test or these instructions.

@@ -195,7 +195,8 @@ review and hard-stop the old producers/daemon. This module cannot do so.
 
 ### Source-only host route prototype
 
-`resource-migration-route` is a deliberately uninstalled prototype. It does
+`resource-migration-route` is shipped in the protected package candidate,
+but is not installed as a global host selector or automatically activated. It does
 not write a selector, stop/start a producer or daemon, make a new queue, modify
 a legacy record, or change installed command names. An operator must separately
 prove freeze/drain, stop the old generation and all bypass producers, retain
@@ -235,7 +236,8 @@ allowlist is passed, and payload PATH, arguments and work directory are unchange
 
 Other fixed routes: `guard [--min-free-gib N] check`,
 `submit audit` (ordinary audit), `tick` (park service-tick),
-`park-status`, `status [--json]`, and `telemetry collect|report`. No
+`park-status`, `status [--json]`, `telemetry collect|report`, and
+`maintenance poll|tick|plan` (fixed separately authorized policy only). No
 arbitrary native/guard-run command is accepted. Each route uses the same
 private generation. Native task observation is epoch-qualified:
 `observe legacy status ID` exposes only historical wrapper metadata;

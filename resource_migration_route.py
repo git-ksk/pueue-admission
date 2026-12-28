@@ -183,6 +183,8 @@ def command_for(args, login, view, review):
         need(not rest);return "resource_park.py",["status"]
     if verb=="telemetry":
         need(rest in (["collect"],["report"]));return "resource-telemetry",rest
+    if verb=="maintenance":
+        need(rest in (["poll"],["tick"],["plan"]));return "disk-maintenance",rest
     raise Held("migration route held")
 
 

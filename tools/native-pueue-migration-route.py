@@ -41,7 +41,7 @@ def fixture_root(value):
 def manager_entry(value,program,*args):
     root=fixture_root(value); manager=root/"h";normal=root/"synthetic-login-home-canary"
     generation=(manager/".local/bin").resolve()
-    need(Path.home()==manager and program in ("resource-submit","resource-status","resource-guard","resource_park.py","resource-telemetry"))
+    need(Path.home()==manager and program in ("resource-submit","resource-status","resource-guard","resource_park.py","resource-telemetry","disk-maintenance"))
     sys.path.insert(0,str(generation))
     import resource_protected as protected
     import resource_delivery as delivery
@@ -168,6 +168,19 @@ class RouteFixture(Fixture):
         need(deployed!=ident and deployed.isdecimal());self.terminal(deployed,"deploy-success")
         receipt=json.loads(self.routed("observe","protected","log",deployed))
         need(receipt["native_state"]=="Done" and receipt["payload_exit_code"]==0)
+        self.stage="maintenance-route"
+        before=self.rows()
+        self.routed("maintenance","poll",expected=75)
+        need(self.rows()==before)
+        # A separately pinned, synthetic plan policy exercises the selected
+        # maintenance route without any capacity recovery or deletion.
+        policy_root=self.state/"resource-maintenance-v1";policy_root.mkdir(mode=0o700)
+        policy=b"MAINTENANCE_API=1\ndef plan(view): view(); return 0\ndef poll(force,view,submit): return 0\ndef clean(ident,view): raise RuntimeError()\ndef reconciled(ident,view): return False\n"
+        put(policy_root/"policy.py",policy)
+        marker=json.loads(activation.read_bytes())
+        put(policy_root/"policy.json",{"schema":1,"deployment":marker["deployment"],"queue_config":marker["queue_config"],
+                                      "manager_config":marker["manager_config"],"policy_sha256":hashlib.sha256(policy).hexdigest()})
+        need(self.routed("maintenance","plan").strip()==b"FIXED MAINTENANCE NO ADD" and self.rows()==before)
         self.stage="closed-fence"
         before=self.rows();put(selector_path,{"schema":1,"state":"CLOSED"})
         self.routed("submit",*self.submission("normal","new-while-closed"),cwd=self.root/"work-normal",expected=75)
@@ -176,7 +189,7 @@ class RouteFixture(Fixture):
         self.stage="cleanup";self.stop();self.scan()
         return {"installed_synthetic_account_fixture":True,"legacy_key_denied_no_add":True,"one_key_same_id":True,
                 "explicit_numeric_collision":True,"unit_child_exit":0,"ordinary_deploy_child_exit":0,
-                "selector_closed_hold":True,"original_legacy_unchanged":True,"manager_identity_unchanged":True,
+                "maintenance_selected_plan_no_add":True,"selector_closed_hold":True,"original_legacy_unchanged":True,"manager_identity_unchanged":True,
                 "at_rest_canary_absent":True,"daemon_reaped":True}
 
 
