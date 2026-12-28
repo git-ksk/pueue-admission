@@ -6,11 +6,14 @@ This is a development plan, not a release schedule. GitHub milestones track the 
 
 [v0.1.0](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.0) was published on 2026-12-19 UTC (2026-12-20 JST). Its supported installation boundary remains isolated installations only.
 
+## v0.1.1 — correctness and recovery
+
+The [v0.1.1 milestone](https://github.com/git-ksk/pueue-admission/milestone/5) targets #40, #41 and #42. The isolated implementation and acceptance boundary is recorded in the [release verification notes](releasing.md#v011-acceptance-and-publication-boundary): independent actual payload outcomes, explicitly activated protected delivery and recovery of an explicitly owned direct helper. The limited verified-package prerequisite of #38 does not close the full packaging/migration scope. Arbitrary detached processes and migration of the existing shared Mac queue remain outside v0.1.1. Publication and milestone state are tracked in [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) and GitHub milestones, not inferred from documentation.
+
 ## Upcoming milestones
 
 | Milestone | Issues | Exit criteria |
 | --- | --- | --- |
-| [Correctness and recovery](https://github.com/git-ksk/pueue-admission/milestone/5) | #40, #41, #42 | Preserve payload outcomes independently of cleanup, remove credential-based admission blocking while retaining history redaction, and safely recover owned orphan processes and leases. |
 | [Admission and operational improvements](https://github.com/git-ksk/pueue-admission/milestone/6) | #37, #38, #39, #43, #44 | Durable pre-launch deferral across workload classes, verifiable installation and upgrades, structured outcomes, measured fairness, and dispatcher health diagnostics. |
 | [Registry scalability](https://github.com/git-ksk/pueue-admission/milestone/7) | #45 | Measure and bound registry growth while preserving request identity and recovery evidence. |
 

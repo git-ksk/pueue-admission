@@ -54,9 +54,9 @@ The test environment installs the locked local wheels using
 `python -m pip --isolated install --no-index --require-hashes
 --only-binary=:all: --no-deps --find-links ... -r
 requirements-encryption-macos-arm64.txt` in a disposable virtual
-environment. The package includes only the managed file provider and setup
-command; no native Keychain helper, source-only test fixtures or research
-runners are distributed. The package installer itself uses validated offline wheel
+environment. The package includes the managed file provider, explicit setup command and
+protected-only owned-helper marker/guardian; no native Keychain helper,
+source-only test fixtures or research runners are distributed. The package installer itself uses validated offline wheel
 extraction into a generation-private directory; no pip, network, global
 Python modification, shell startup, key generation, daemon, live credentials
 or service configuration is needed at installation time. Paths,
@@ -131,3 +131,40 @@ exact native direct and keyed park/restart/dispatch, protected diagnostics and
 missing/permission/tamper holds. Broader #38 packaging/migration, compatible
 protected-state transitions, external producer inventory, grant/export/prune
 operation, real deployment and publication approval remain separate gates.
+
+
+## v0.1.1 acceptance and publication boundary
+
+The code accepted in [PR #56](https://github.com/git-ksk/pueue-admission/pull/56)
+was merged at revision `09cc93ac296fd5e2c24f524fc0d487427c1d6635` with tested
+source tree `c531434be8256d5f27965397cb4093694b770d13`. The exact reviewed tree
+passed the following isolated checks before merge:
+
+- 327 regression and 82 custody tests (409 total), including actual payload
+  outcome preservation, early helper exit and changed native identity before
+  main launch. Seven existing native Pueue 4.0.5 checks also passed.
+- Verified dependency package and native installer lifecycle checks, including
+  historical flat-source compatibility and blocked protected downgrade; 26
+  protected delivery and nine protected output native cases passed.
+- A real disposable protected Pueue scenario executed the main child once
+  with exit 0, then lost its supervisor (native result 75). The directly
+  owned helper received pipe EOF, required bounded termination and was reaped.
+  Recovery held the next parked task while proof was incomplete; two matching
+  locked samples archived the exact lease after the guardian and helper were
+  absent. The same waiting native task ID ran once and succeeded; the unrelated
+  helper and manual stash were preserved, with no replay or observed plaintext
+  fixture canary in persisted surfaces.
+- The required PR regression check passed, and the branch push native check
+  passed. The optional duplicate PR-native check was cancelled before test
+  execution; it is not counted as passing evidence.
+
+This is isolated acceptance for #40, #41 and the explicitly owned direct-helper
+scope of #42, not proof of automatic cleanup for arbitrary detached processes,
+protected adoption of historical raw payloads, full #38 completion or migration
+of a live shared Mac queue. Protected state remains explicitly activated,
+fail-closed and non-downgradable; historical plaintext is not rewritten.
+
+The tested source-tree evidence does not itself publish a release. For the
+release commit, verify main CI, rebuild from its full Git revision and verify the
+artifact/checksum and published tag through the release process above. Public
+release status and exact released assets are recorded in GitHub Releases.
