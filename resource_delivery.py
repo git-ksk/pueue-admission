@@ -158,6 +158,33 @@ class NativeDelivery:
             self._dispatch_custody=None
             view.close()
 
+    @contextlib.contextmanager
+    def intake_observation_scope(self,gate):
+        if getattr(self,"_intake_observation",None) is not None or gate.fd is None:raise reject()
+        pin=(gate,os.getpid(),threading.get_ident())
+        self._intake_observation=pin
+        try:yield
+        finally:self._intake_observation=None
+
+    def intake_stage(self,stage):
+        # Constant, privacy-safe failure diagnostics. No request ID/argv/tokens.
+        if stage not in ("initial-snapshot","context","registration-journal","pre-add-snapshot",
+                         "reservation","native-add","native-bind","post-bind-snapshot",
+                         "registry-commit","index-commit","commit-confirmation","journal-retire"):raise reject()
+        if getattr(self,"_intake_active",False):
+            self._intake_stage=stage
+
+    @contextlib.contextmanager
+    def intake_diagnostics(self):
+        if getattr(self,"_intake_active",False):raise reject()
+        self._intake_active=True;self._intake_stage="intake-start"
+        try:yield
+        except (Exception,KeyboardInterrupt):
+            print("INTAKE HOLD stage="+self._intake_stage,file=sys.stderr,flush=True)
+            raise
+        finally:
+            self._intake_active=False;self._intake_stage=None
+
     def _reconfirm_dispatch(self):
         view=getattr(self,"_dispatch_custody",None)
         if view is not None:
@@ -489,8 +516,10 @@ class NativeDelivery:
                 *self.rt.config_worker_args(),"--",*map(os.fsdecode,payload.argv)]
 
     def inspect_row(self,ident,row):
+        return self._inspect_row(ident,row,self.lane())
+
+    def _inspect_row(self,ident,row,lane):
         native,words=self.binding(ident,row)
-        lane=self.lane()
         bound=lane.bound_attempt(native)
         self.validate_context(bound.context,row,lane)
         if words!=self.wire(native.token,bound.context):raise reject()
@@ -499,18 +528,18 @@ class NativeDelivery:
             self.validate_payload(payload,bound.context)
         return bound,payload
 
-    def snapshot(self,raw=None):
-        raw=self.raw() if raw is None else raw;rows={}
+    def _snapshot(self,raw,lane=None):
+        rows={}
         self.token_inventory(raw)
         known={}
         if (os.path.lexists(self.rt.S/_MANAGER_IDENTITY) or list(self.history.iterdir()) or list(self.diagnostic_root.iterdir())
                 or any(name.startswith("resource-payload-token-") for name in os.listdir(self.rt.S))):
-            lane=self.lane()
-            with lane.store._directory() as fd:entries=os.listdir(fd)
+            observation=lane or self.lane()
+            with observation.store._directory() as fd:entries=os.listdir(fd)
             for name in entries:
                 if re.fullmatch(r"[0-9a-f]{32}\.bound",name):
-                    data=lane._read_record(name);native=ManagedBinding(**data["native"])
-                    bound=lane.bound_attempt(native)
+                    data=observation._read_record(name);native=ManagedBinding(**data["native"])
+                    bound=observation.bound_attempt(native)
                     identity=(native.task_id,native.created_at)
                     if identity in known:raise reject()
                     known[identity]=bound.token
@@ -521,13 +550,75 @@ class NativeDelivery:
             if not self.candidate(row):
                 if (ident,row.get("created_at")) in known:raise reject()
                 rows[ident]=row;continue
-            bound,payload=self.inspect_row(ident,row)
+            bound,payload=(self._inspect_row(ident,row,lane) if lane is not None else self.inspect_row(ident,row))
             projected=shlex.join(self.virtual(bound.token,bound.context,payload))
             rows[ident]={**row,"command":projected,"original_command":projected,"path":os.fsdecode(payload.cwd),
                          "_protected_delivery":bound.token,"_protected_route":bound.context.route,
                          "_protected_info":(bound.context.kind,bound.token,bound.context.disk_mib,bound.context.floor_gib),
                          "_source_opaque":bound.token}
         return {**raw,"tasks":rows}
+
+    def _snapshot_metadata_pin(self):
+        """Bound metadata integrity, not plaintext diagnostics or payload data."""
+        def identity(st,content):
+            common=(st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink)
+            return common+(st.st_size,st.st_mtime_ns,st.st_ctime_ns) if content else common
+        captured=[]
+        for path,scope in ((self.history,"history"),(self.rt.S,"manager"),(self.diagnostic_root,"diagnostic")):
+            with PrivateRecords(path)._directory() as fd:
+                before=os.fstat(fd)
+                names=os.listdir(fd)
+                if scope=="manager":
+                    names=[n for n in names if n==_MANAGER_IDENTITY or n.startswith("resource-payload-token-")]
+                values=[]
+                for name in sorted(names):
+                    st=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o600 or st.st_nlink!=1:raise reject()
+                    # Diagnostic ciphertext can legitimately grow while a
+                    # worker runs. Only its names and identity (not data) are
+                    # part of lane()'s existing authority inspection.
+                    values.append((name,identity(st,scope!="diagnostic")))
+                if identity(before,False)!=identity(os.fstat(fd),False):raise reject()
+                captured.append((identity(before,False),tuple(values)))
+        return tuple(captured)
+
+    def _scoped_snapshot(self,raw):
+        # Observational only: create a new lane and verified history scope for
+        # EACH snapshot. Never cache this across add/bind/registry writes.
+        self._reconfirm_dispatch()
+        pin=self._snapshot_metadata_pin()
+        has_history=bool(pin[0][1] or pin[1][1] or pin[2][1])
+        if not has_history:
+            result=self._snapshot(raw)
+        else:
+            lane=self.lane()
+            with lane.snapshot_generation():
+                result=self._snapshot(raw,lane)
+        # Reauthenticate global manager proof after the pass, and compare exact
+        # relevant directory/file identities. Custody/key drift must not escape.
+        if has_history:self.lane()._current()
+        if self._snapshot_metadata_pin()!=pin:raise reject()
+        self._reconfirm_dispatch()
+        return result
+
+    def snapshot(self,raw=None):
+        raw=self.raw() if raw is None else raw
+        # Already-scoped dispatcher reads retain their per-gate key view, but
+        # still create a new immutable-history view at every snapshot.
+        view=getattr(self,"_dispatch_custody",None)
+        if view is not None:
+            view._check(self.scope)
+            return self._scoped_snapshot(raw)
+        intake=getattr(self,"_intake_observation",None)
+        if intake is not None:
+            gate,pid,thread=intake
+            if gate.fd is None or pid!=os.getpid() or thread!=threading.get_ident():raise reject()
+            # The producer's cache is created/dropped INSIDE this read, so
+            # native add, seal, reservation, and registry writes never use it.
+            with self.dispatch_read_scope(gate):
+                return self._scoped_snapshot(raw)
+        # Worker/status without a proven Gate do not acquire any new cache.
+        return self._snapshot(raw)
 
     def native(self,raw,token,ctx,phase):
         matches=[]
@@ -660,6 +751,7 @@ class NativeDelivery:
         self.validate_payload(payload,ctx)
         lane=self.lane();self.validate_context(ctx,{"group":ctx.native_group},lane)
         if not hmac.compare_digest(ctx.payload_proof,lane._proof(payload)):raise reject()
+        self.intake_stage("pre-add-snapshot")
         snap=self.snapshot()
         if ctx.route=="parallel":
             if ctx.native_group!="opportunistic" or not self.rt.valid(snap):raise reject()
@@ -669,10 +761,13 @@ class NativeDelivery:
             if not self.ad.group_ok(snap):raise reject()
             group=self.ad.GROUP[ctx.kind] if ctx.route=="park" else self.ad.submit_group(ctx.kind,snap)
             if ctx.native_group!=group:raise reject()
+        self.intake_stage("reservation")
         self.before_register(token,ctx)
+        self.intake_stage("native-add")
         before=datetime.now().astimezone()
         ident=self.endpoint.call(["add","--stashed","--group",ctx.native_group,"--label",NATIVE_LABEL,
                                  "--print-task-id","--escape","--",*self.wire(token,ctx)]).strip().decode("ascii")
+        self.intake_stage("native-bind")
         native,row=self.native(self.raw(),token,ctx,"Stashed")
         if native.task_id!=ident or not before<=datetime.fromisoformat(native.created_at)<=datetime.now().astimezone():raise reject()
         self.lane().bind_stashed(ManagedAttempt(native,ctx),payload)
@@ -683,6 +778,20 @@ class NativeDelivery:
     def after_enqueue(self):pass
     def invocation_fault(self,handle):pass
     def after_invocation(self):pass
+
+    def confirm_parked_commit(self,ident,record,projected):
+        # Fresh native/custody confirmation after the durable registry/index
+        # write and before dropping the registration fence. No new add or
+        # full snapshot; the exact target binding and payload must still agree.
+        if getattr(self,"_dispatch_custody",None) is not None:raise reject()
+        self.rt.ensure_current_config()
+        native,row=self.native(self.raw(),record["token"],self.ctx,"Stashed")
+        if native.task_id!=ident or native.created_at!=record["task_created_at"]:raise reject()
+        bound,payload=self.inspect_row(ident,row)
+        if bound.native!=native or bound.context!=self.ctx or payload!=self.payload:raise reject()
+        self.park_record(record,bound,projected,("parked",))
+        import resource_park as park
+        if park.read().get(ident)!=record:raise reject()
 
     def add_parked(self,token,kind,label,disk,floor,cmd,cwd,argv):
         if self.ctx is None or self.ctx.route!="park":
@@ -840,10 +949,12 @@ class NativeDelivery:
         self.spec(token,route,kind,disk,floor)
         self.endpoint.preflight_payload(payload,route,review_profile,cloud_refs)
         ref=self.reference_digest(payload) if cloud_refs else ""
-        with self.rt.Gate(wait=30),park.tick_budget(seconds=15):
+        with self.intake_diagnostics(),self.rt.Gate(wait=30) as gate,park.tick_budget(seconds=15),self.intake_observation_scope(gate):
+            self.intake_stage("initial-snapshot")
             self.rt.ensure_current_config()
             lane=self.lane(initialize=True)
             snap=self.snapshot();self.unfinished_direct()
+            self.intake_stage("context")
             if route=="parallel":
                 if not self.rt.valid(snap):raise reject()
                 group="opportunistic"

@@ -71,6 +71,12 @@ calling. A numeric response identifies the accepted native task. Retry
 only an identical keyed call after timeout or lost acknowledgement.
 No new ID, unkeyed fallback, native restart of a task or automatic replay.
 A changed fingerprint, missing history or journal requires investigation.
+The v0.1.2 candidate adds a fixed `INTAKE HOLD stage=...` diagnostic to
+protected submission failures. It identifies the last phase only, never
+proves whether an external action occurred. For example a failed
+`post-bind-snapshot` or `commit-confirmation` may leave an existing native
+stash and registration journal; do not submit another request or clear
+the journal. Full observation and explicit same-ID recovery still apply.
 An unaccepted capacity rejection creates no task. A submission exit 75
 is inconclusive. A child exit 75 is terminal. Inspect native Done results,
 worker receipts and [supervision evidence](supervision-recovery.md).
@@ -114,7 +120,8 @@ backlog. Never manually clear registration or recovery journals.
 
 ### Interrupted protected keyed registration
 
-The selected protected manager supports a narrow, explicit recovery operation:
+The v0.1.2 candidate adds a narrow, explicit recovery operation to the
+selected protected manager (not available in the published v0.1.1 package):
 
 ```sh
 resource-migration-route reconcile-registration SAME_REQUEST_ID

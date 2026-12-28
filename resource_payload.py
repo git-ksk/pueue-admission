@@ -762,6 +762,7 @@ class ManagedLane(EnvelopeLane):
         """Submitter only, under manager gate; empty namespace required.
         No attempt to repair missing history or adopt a replacement key.
         """
+        self._no_snapshot_mutation()
         try:
             with self.store._directory() as fd:
                 if not os.listdir(fd):
@@ -908,6 +909,24 @@ class ManagedLane(EnvelopeLane):
         except (OSError,TypeError,ValueError,KeyError,RecursionError,AttributeError):
             raise reject() from None
 
+    @contextmanager
+    def snapshot_generation(self):
+        """One verified lineage view for one read-only, gate-held snapshot.
+
+        No mutation or launch authority: the caller pins directory entries
+        and revalidates fresh custody before returning its snapshot.
+        """
+        if getattr(self,"_snapshot_generation",None) is not None:raise reject()
+        key=self._current()
+        self._snapshot_generation=key
+        try:
+            yield
+        finally:
+            self._snapshot_generation=None
+
+    def _no_snapshot_mutation(self):
+        if getattr(self,"_snapshot_generation",None) is not None:raise reject()
+
     def _current(self):
         self._continuity()
         try:
@@ -918,7 +937,10 @@ class ManagedLane(EnvelopeLane):
             if not hmac.compare_digest(self._commitment(ref,key.key),
                                       self._commitment(ref,self.custody.decrypt_key(self.scope,ref))):
                 raise reject()
-            self._generation_history(key)
+            pin=getattr(self,"_snapshot_generation",None)
+            if pin is None:self._generation_history(key)
+            elif (KeyRef(pin.key_id,pin.version)!=ref or not hmac.compare_digest(pin.key,key.key)):
+                raise reject()
             return key
         except (OSError,ValueError,TypeError,AttributeError,KeyError):
             raise reject() from None
@@ -935,6 +957,7 @@ class ManagedLane(EnvelopeLane):
         return super()._verify_payload(bound,payload)
 
     def bind_stashed(self,bound,payload):
+        self._no_snapshot_mutation()
         self._verify_payload(bound,payload)
         return super().bind_stashed(bound,payload)
 
@@ -996,6 +1019,7 @@ class ManagedLane(EnvelopeLane):
         return {"schema":4,"token":token,"request_alias":ctx.request_alias,"contract":self.request_digest(ctx)}
 
     def reserve(self,ctx,token):
+        self._no_snapshot_mutation()
         if type(token) is not str or not _TOKEN.fullmatch(token): raise reject()
         self._decrypt(ctx)
         # A new reservation uses only the current generation. Existing
@@ -1040,11 +1064,17 @@ class ManagedLane(EnvelopeLane):
         return super().bound_attempt(native)
 
     def authorize_release(self,bound):
+        self._no_snapshot_mutation()
         self.check_intent(bound)
         if self.authority.release(bound) is not True: raise reject()
         return super().authorize_release(bound)
 
+    def enter(self,bound,attempt):
+        self._no_snapshot_mutation()
+        return super().enter(bound,attempt)
+
     def consume(self,bound,prepared,attempt=None):
+        self._no_snapshot_mutation()
         self.check_intent(bound)
         if attempt is None or self.authority.claim(bound,attempt) is not True:
             raise reject()

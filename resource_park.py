@@ -99,6 +99,8 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  if protected:transport.preflight_token(token)
  elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
  argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2',*rt.config_worker_args(),'--',*cmd]
+ stage=getattr(transport,'intake_stage',None) if protected else None
+ if stage is not None:stage('registration-journal')
  # Persist intent before the non-idempotent external action. A crash, lost
  # response or failed registry sync leaves the journal to block dispatch.
  intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':(rt.SOURCE_DELIVERY.request_hash(kind,label,disk,floor,cmd,cwd) if rt.SOURCE_DELIVERY is not None else hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest()),'request_id':request_id}
@@ -115,16 +117,23 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
   else:
    i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
   if not i.isdigit() or i in records:raise rt.Deferred('ambiguous parked registration')
+  if stage is not None:stage('post-bind-snapshot')
   t=rt.state()['tasks'][i];rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':dispatch.fingerprint(t),'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
   if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t):raise rt.Deferred('parked identity mismatch')
   if request_id is not None:rec.update(request_id=request_id,request_hash=request_hash(kind,label,disk,floor,cmd,cwd))
+  if stage is not None:stage('registry-commit')
   save(i,rec)
   if rt.INSTALLED:
+   if stage is not None:stage('index-commit')
    rt.write_lease(INDEX,registration_index({**records,i:rec}))
    sync_state()
+  if protected:
+   if stage is not None:stage('commit-confirmation')
+   transport.confirm_parked_commit(i,rec,t)
   # Once the record is durable and journal removal succeeds, return the ID.
   # Failure of the final directory sync can only resurrect the hold on reboot;
   # it must not tell a caller to resubmit a committed registration.
+  if stage is not None:stage('journal-retire')
   REGISTRATION.unlink()
  except (Exception,KeyboardInterrupt) as e:
   raise rt.Deferred('registration uncertain; do not retry; reconcile journal') from e
