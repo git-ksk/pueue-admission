@@ -142,6 +142,58 @@ class LegacyRouting(unittest.TestCase):
         new_view=self.view();self.assertNotEqual(new_view.digest,old_view.digest)
         self.assertEqual(self.decide(new_view,request="never-registered",pin=old_view.digest).action,"HOLD")
 
+    def test_reviewed_quarantine_exact_historical_and_revoked_set_only(self):
+        def add(ident,token,phase,row,key):
+            rec=registration(ident,phase,row,token,key)
+            self.records[ident]=rec
+            if row is not None:self.rows[ident]=row
+            return rec
+        # Historical v1 unkeyed direct registration: no creation field or
+        # parked marker, but its exact native fingerprint/worker token agrees.
+        token8="cd"*16;row8=native("8",COMMAND.replace(TOKEN,token8).replace(" --parked v2",""),done("Success"))
+        rec8=add("8",token8,"dispatched",row8,"unused8")
+        for k in ("task_created_at","version","request_id","request_hash"):rec8.pop(k)
+        rec8["legacy_fingerprint"]="1"*64
+        # Historical v2 unkeyed registration with its parked marker intact.
+        token9="ef"*16;row9=native("9",COMMAND.replace(TOKEN,token9),done("Killed"))
+        rec9=add("9",token9,"dispatched",row9,"unused9")
+        for k in ("task_created_at","request_id","request_hash"):rec9.pop(k)
+        # Revoked keyed history may be missing only as explicitly reviewed
+        # deny-only evidence, not a new task or proof of what executed.
+        token10="23"*16;rec10=registration("10","revoked",native("10",COMMAND.replace(TOKEN,token10)),token10,"revoked-missing")
+        self.records["10"]=rec10
+        token11="45"*16;row11=native("11",COMMAND.replace(TOKEN,token11),{"Stashed":{"enqueue_at":None}})
+        add("11",token11,"revoked",row11,"revoked-stash")
+        self.publish();view=self.view()
+        self.assertFalse(view.drained);self.assertTrue(view.reviewed_drain_possible)
+        self.assertEqual({x.classification for x in view.review_items},{"UNKEYED_V1_NO_CREATION_TERMINAL","UNKEYED_V2_NO_CREATION_TERMINAL",
+                          "REVOKED_NATIVE_MISSING","REVOKED_STASH_PRESERVED"})
+        self.assertEqual(len(view.review_items),4)
+        self.assertEqual(self.decide(view,request="new-key").action,"HOLD")
+        review=routing.QuarantineReview(view.digest,view.review_items,view.review_digest)
+        def route(request="new-key",approval=review,selected=view):
+            return routing.decide(selected,epoch="protected",pinned_digest=selected.digest,request_id=request,
+                                  request_hash=REQUEST_HASH,reviewed_quarantine=approval)
+        self.assertEqual(route().action,"PROTECTED_CANDIDATE")
+        self.assertEqual(route(KEY).reason,"LEGACY_REQUEST_EXISTS")
+        self.assertEqual(route("revoked-missing").reason,"LEGACY_NATIVE_UNCONFIRMED")
+        self.assertEqual(route("revoked-stash").legacy_task.epoch,"legacy")
+        self.assertEqual(route(None).action,"HOLD")
+        for altered in (replace(review,items=review.items[:-1]),replace(review,items=review.items+(review.items[-1],)),
+                        replace(review,review_digest="0"*64),replace(review,snapshot_digest="0"*64),
+                        replace(review,items=tuple(replace(x,record_digest="0"*64) for x in review.items))):
+            self.assertEqual(route(approval=altered).action,"HOLD")
+        # An actual revocation receipt is no longer a never-dispatched
+        # exception. Even a newly assembled review cannot bypass this hold.
+        waiting=self.state/"resource-waiting";waiting.mkdir(mode=0o700);self.write(waiting/(token10+".json"),b"{}")
+        changed=self.view();self.assertFalse(changed.reviewed_drain_possible)
+        self.assertEqual(route(selected=changed).action,"HOLD")
+        self.assertEqual(route(approval=routing.QuarantineReview(changed.digest,changed.review_items,changed.review_digest),selected=changed).action,"HOLD")
+        (waiting/(token10+".json")).unlink()
+        self.rows["8"]=native("8",row8["command"]+" changed",done("Success"))
+        changed=self.view();self.assertFalse(changed.reviewed_drain_possible)
+        self.assertEqual(route(approval=routing.QuarantineReview(changed.digest,changed.review_items,changed.review_digest),selected=changed).action,"HOLD")
+
     def test_stale_forged_or_untrusted_projection_never_routes_new(self):
         view=self.view()
         altered=replace(view.registry.records[0],request_id="newly-forged-request")

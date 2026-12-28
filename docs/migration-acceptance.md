@@ -167,3 +167,20 @@ A changed request or unknown native identity never authorizes a replacement.
 No unkeyed legacy request is inferred to be new. Protected request registration
 and admission, legacy numeric-ID observation, global entrypoint/timer/maintenance
 coordination and actual shared-queue cutover are separate acceptance steps.
+
+Strict drain is the default. An exact, separately reviewed quarantine may
+only account for two recognized historical unkeyed terminal record shapes
+without a native creation field (their stored native command fingerprint and
+worker token must still match) and an authoritative keyed revocation whose
+native row is missing and whose token has no waiting/launch/exit evidence.
+Exact revoked unscheduled stashes are also included in the reviewed set and
+remain untouched. Every review item contains only its fixed classification
+and the canonical record/native-projection digest (an explicit missing-row
+sentinel when absent); the set and its digest are bound to the entire frozen
+snapshot. Review rejects additions, omissions, altered rows or changed pins.
+An unverified ordinary registration, unknown old state, active work or a
+revoked token with execution evidence is not a reviewable exception. Even in a
+reviewed quarantine, all known legacy keys and unkeyed attempts remain HOLD;
+there is no old payload result inference, record repair or replacement ID.
+Only the external, separately authorized migration bridge may attest to the
+review and hard-stop the old producers/daemon. This module cannot do so.
