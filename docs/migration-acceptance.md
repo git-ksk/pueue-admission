@@ -253,3 +253,60 @@ with this observer. Do not silently direct a legacy numeric ID to a new queue.
 A protected-generation canary, maintenance routing, exclusive transition,
 stopped-daemon evidence, rollback and timer/swap telemetry readiness remain
 separate operational requirements.
+
+### Operational cutover order (not performed by the source prototype)
+
+Before considering a real host switch, use one explicitly approved
+maintenance window and operator. Record the exact candidate package digest,
+revision, legacy deployment identity, and preflight/rollback evidence. Treat
+the steps below as gates, not permission to execute unreviewed commands.
+
+1. Install the exact package into a fresh, owner-only **private manager
+   HOME**, offline, without replacing the legacy global entrypoints. Prepare
+   but do not activate the new endpoint. Review the ordinary workload
+   estimates, class capacities, overlap policy, disk threshold and registered
+   login HOME. Do not copy credentials or replace the login HOME.
+2. Inventory and pause all old producers, callbacks, dispatcher, telemetry
+   and maintenance writers. The legacy park freeze alone does not stop
+   all direct producers. Read back the freeze, drain all active/queued
+   work, resolve or hold unknown leases/journals; preserve manual/revoked
+   stashes rather than activating them. No forced task or process cleanup.
+3. Capture the **complete** old registry and native terminal/stashed view
+   under that fence; inspect the exact historical exclusions and explicitly
+   pin any reviewed deny-only quarantine. Stop the old owned daemon and
+   prove the stopped endpoint/disabled producers before introducing the new
+   endpoint. Keep its original native records, registry, logs and history
+   unchanged. Store only the normalized projection in the private route
+   directory. Do not generate a replacement old history.
+4. Under the one host handoff lock, maintain the route **CLOSED** while
+   preparing the new private endpoint and configuring its explicit
+   activation. Validate the private package, config, socket/authority and
+   deployment. Keep the legacy daemon stopped and legacy producers fenced.
+   Do not make an old/new dual-active queue. Verify the frozen old registry
+   and normalized snapshot pin again; reject any new drift.
+5. Switch the single global producer entrypoint and each read-only observer
+   to the same verified generation. Only after that fencing is complete,
+   use a controlled `PROTECTED_ACTIVE` selector and a narrowly scoped
+   synthetic canary to verify the actual keyed submit, dispatch, same-ID
+   lookup, protected payload exit and cleanup fence, legacy deny, explicit
+   generation observation and ordinary deploy simulation. A failed or
+   ambiguous canary requires a closed selection, not a blind retry.
+6. Establish the new dispatcher and telemetry services on the same
+   generation, including the configured host/swap sampling readiness.
+   Adapt the fixed disk-maintenance producer separately with an owner-only
+   policy, authorized fixed targets, resource arbitration and no arbitrary
+   cleanup/output path; verify its own synthetic acceptance before enabling.
+   Resume ordinary producers only after all required gates pass. Keep
+   direct native mutation and raw old/native log consumers fenced; verify
+   each actual task using the epoch-qualified receipt and any independently
+   authorized output evidence.
+
+If any condition cannot be demonstrated, remain closed; do not signal
+unverified processes, modify old history, change request IDs or fall back to
+the legacy daemon. Before **any** rollback, stop new intake and producers,
+drain the selected protected queue, reconcile its complete request identities,
+leases and unresolved outcomes, preserve its history and custody, and prove
+the new daemon stopped. Re-selecting old intake would require an explicit
+reverse migration plan covering new request identities; simply switching a
+symlink would permit replay. No automatic downgrade or reactivation of old
+jobs is provided by this prototype.
