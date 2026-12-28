@@ -152,11 +152,12 @@ def replace_file(path,raw,mode):
 def exclusive(route,login):
     with route.select_lock(login) as (root,lock,stable,fd):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);stable()
-        # Our authorized selector/progress writes change directory mtime;
-        # pin directory inode/authority and the full existing lock identity.
-        rpin=pin(root.lstat())[:5];lpin=pin(lock)
+        # Our authorized progress/completion entries change directory mtime
+        # and, on APFS, nlink. Pin directory dev/inode/owner/mode and the
+        # full existing lock-file identity, not mutable directory metadata.
+        rpin=pin(root.lstat())[:4];lpin=pin(lock)
         def check():
-            need(pin(root.lstat())[:5]==rpin and pin(os.fstat(fd))==lpin and pin((root/"handoff.lock").lstat())==lpin)
+            need(pin(root.lstat())[:4]==rpin and pin(os.fstat(fd))==lpin and pin((root/"handoff.lock").lstat())==lpin)
         check();yield root,lock,check,fd
 
 

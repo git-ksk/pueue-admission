@@ -226,6 +226,30 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.phase("finalize")
         self.assertEqual(json.loads(self.selector.read_bytes())["state"],"CLOSED")
 
+    def test_apfs_directory_entry_nlink_change_is_compatible(self):
+        self.configure(pending=False)
+        root=self.routes.lstat();normal_pin=update.pin
+        def apfs_pin(st):
+            result=normal_pin(st)
+            if (st.st_dev,st.st_ino)==(root.st_dev,root.st_ino):
+                # APFS directories count regular entries as well as
+                # subdirectories. Linux does not, so model this exact stat
+                # change while keeping all fixture filesystem checks real.
+                return (*result[:4],2+len(list(self.routes.iterdir())),*result[5:])
+            return result
+        with patch.object(update,"pin",side_effect=apfs_pin):
+            self.assertIn("READY_CLOSED",self.phase("switch"))
+            self.loaded=True;self.assertIn("PROTECTED_ACTIVE",self.phase("finalize"))
+        self.assertFalse(self.progress.exists())
+
+    def test_directory_authority_drift_still_holds(self):
+        with update.exclusive(route,self.login) as (root,_,stable,_):
+            stable()
+            try:
+                root.chmod(0o750)
+                with self.assertRaises(ValueError):stable()
+            finally:root.chmod(0o700)
+
     def test_idle_switch_requires_actor_rebootstrap(self):
         self.configure(pending=False)
         self.phase("switch")
