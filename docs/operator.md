@@ -110,7 +110,35 @@ Stop every producer first. Leave ticks running under the original version
 until accepted work drains, then stop the timer, freeze, verify the marker
 and repeat the inventory. If already frozen with outstanding stashes, keep
 all producers and timers stopped. Resolve holds before authorizing any
-backlog. Never clear registration or recovery journals.
+backlog. Never manually clear registration or recovery journals.
+
+### Interrupted protected keyed registration
+
+The selected protected manager supports a narrow, explicit recovery operation:
+
+```sh
+resource-migration-route reconcile-registration SAME_REQUEST_ID
+```
+
+Use the original non-secret stable request ID, never a replacement ID. This
+operation holds the same start gate, examines the original registration
+journal and verifies exactly one already-bound native Stashed task with no
+scheduled enqueue or execution evidence. The authenticated envelope,
+reservation, manager witness, request alias, approval, current configuration
+and native identity must all agree. It can finish only that registration's
+missing record/index update, including an interrupted write of either durable
+step. It never adds, enqueues, runs, signals or replays a task. It preserves
+the existing payload and native ID and retires only the matching journal
+after both durable records are verified. An index-only candidate (record loss),
+missing native row, missing custody evidence, already released/entered work,
+duplicate identity, other discrepancy or any uncertain observation stays HOLD.
+No timer or automatic retry invokes this operation. Inspect the numeric ID
+returned and the protected status; normal dispatch remains a separate decision.
+If the recovery response is lost after the journal has retired, use ordinary
+status and the original same-ID submission contract to recover the receipt;
+never create a new request. This is not a general historical repair or a way
+to clear a launch/recovery fence. It requires the currently selected package
+that implements this command; no fallback to an old generation.
 To resume only after explicit operator authorization for all eligible work,
 use the following with no concurrent actors in the private HOME. It archives
 only a validated freeze marker under the start gate. Use a fresh shell
