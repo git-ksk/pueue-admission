@@ -56,7 +56,7 @@ class MigrationRoute(unittest.TestCase):
         previous=Path.cwd();os.chdir(self.work);self.addCleanup(os.chdir,previous)
         # Actual child exec through route.main; only package/config authority
         # is synthetic. Never create a test-only bypass in the public CLI.
-        body='''#!/opt/homebrew/bin/python3
+        body='''#!/usr/bin/env python3
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ["HOME"])
 path=root/"fixture-record.json"
@@ -153,6 +153,33 @@ elif sys.argv[1:2]==["deploy"]:
         for args in (["guard","run","/bin/true"],["status","--task","7"],["telemetry","collect","--root","x"],
                      ["tick","--protected"],["submit","freeze-build"],["submit","audit","--protected"]):
             self.assertEqual(self.call(*args)[0],75);self.assertFalse(self.log.exists())
+
+    def test_caller_path_cannot_select_manager_interpreter(self):
+        venv=self.root/"untrusted-venv";venv.mkdir(mode=0o700)
+        fake=venv/"python3";fake.write_text("#!/bin/sh\nexit 61\n");fake.chmod(0o700)
+        caller_path=str(venv)+":"+os.environ.get("PATH","")
+        with patch.dict(os.environ,{"PATH":caller_path}):
+            self.assertEqual(self.call("guard","check")[0],0)
+            self.assertEqual(self.read()["path"],caller_path)
+            self.assertEqual(self.call("submit","unit","--label","test","--request-id","new-key","--","/bin/true")[0],0)
+            self.assertEqual(self.read()["path"],caller_path)
+        self.assertEqual(self.read()["program"],"resource-submit")
+
+    def test_manager_config_or_activation_drift_before_spawn_holds(self):
+        original=route.command_for
+        for change in ("config","activation"):
+            self.put(self.activation,b"synthetic marker\n")
+            def plan(*args):
+                selected=original(*args)
+                if change=="config":
+                    route.config.load_config.return_value=replace(self.cfg,identity_digest="0"*64)
+                else:
+                    self.put(self.activation,b"changed marker\n")
+                return selected
+            route.config.load_config.return_value=self.cfg
+            with patch.object(route,"command_for",side_effect=plan):
+                self.assertEqual(self.call("guard","check")[0],75)
+            self.assertFalse(self.log.exists())
 
     def test_numeric_collision_requires_explicit_epoch_and_fixed_summary(self):
         code,out,_=self.call("observe","legacy","status","7");self.assertEqual(code,0)

@@ -97,6 +97,13 @@ def read_active(root, lock, login):
     need((local/"bin").is_symlink() and (local/"bin").resolve(strict=True)==generation)
     manifest=package.verify_generation(generation)
     need(manifest["artifact_sha256"]==data["artifact_sha256"] and manifest["revision"]==data["revision"])
+    verify_manager(manager,generation,data)
+    return raw,data,manager,generation
+
+
+def verify_manager(manager,generation,data):
+    local=safe_home(manager/".local",private=True)
+    need((local/"bin").is_symlink() and (local/"bin").resolve(strict=True)==generation)
     cfg=config.load_config(manager)
     need(not cfg.is_default and cfg.identity_digest==data["manager_config"]
          and cfg.paths.bin_dir==local/"bin" and cfg.paths.state_dir==local/"state"
@@ -106,7 +113,6 @@ def read_active(root, lock, login):
     need(digest(activation)==data["activation_digest"])
     # All actionable operations still pass the installed CLI's own checks.
     # This is an epoch pin, not an installer, activation verifier or new gate.
-    return raw,data,manager,generation
 
 
 def frozen_view(root, login, data):
@@ -180,13 +186,23 @@ def command_for(args, login, view, review):
     raise Held("migration route held")
 
 
+def fixed_python():
+    # Never resolve the manager interpreter through the caller's PATH/venv.
+    # The source launcher is itself pinned to the package-supported CPython.
+    package.target_ok()
+    path=Path("/opt/homebrew/bin/python3").resolve(strict=True)
+    st=path.lstat()
+    need(path==Path(sys.executable).resolve(strict=True) and stat.S_ISREG(st.st_mode)
+         and st.st_uid in (0,os.getuid()) and not st.st_mode&0o022 and os.access(path,os.X_OK))
+    return path
+
+
 def run(manager,generation,program,args,lock_fd, *, capture=False):
     env={k:v for k,v in os.environb.items() if k in ENV_NAMES}
     env[b"HOME"]=os.fsencode(manager)
     env.setdefault(b"PATH",b"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
     # No shell, no caller Python/import overrides, no stdin prompt.
-    prefix=["/opt/homebrew/bin/python3"] if program=="resource_park.py" else []
-    return subprocess.run([*prefix,str(generation/program),*args],env=env,stdin=subprocess.DEVNULL,
+    return subprocess.run([str(fixed_python()),str(generation/program),*args],env=env,stdin=subprocess.DEVNULL,
                           capture_output=capture,check=False,timeout=10 if capture else None,pass_fds=(lock_fd,))
 
 
@@ -240,8 +256,8 @@ def main(argv=None, *, account=login_home):
             def verify():
                 stable()
                 # No mutable selector change or pin reuse before execution.
-                need(package.private_file(root/"selector.json",16384,0o600)==raw
-                     and (manager/".local/bin").resolve(strict=True)==generation)
+                need(package.private_file(root/"selector.json",16384,0o600)==raw)
+                verify_manager(manager,generation,data)
                 stable()
             verify()
             if args and args[0]=="observe":

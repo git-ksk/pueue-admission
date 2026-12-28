@@ -207,7 +207,12 @@ The private selector directory is under the registered login HOME at
 `.local/pueue-admission-route` (0700). Its existing owner-only empty
 `handoff.lock` (0600) identifies one lock inode; readers hold a shared lock
 through the direct private manager child, and a future coordinated transition
-must hold an exclusive lock on the same inode. Missing, closed, invalid or
+must hold an exclusive lock on the same inode. Every selected configuration,
+activation marker, package/link, legacy snapshot and selector writer must
+participate in that exclusive lock protocol; uncoordinated writers invalidate
+the cutover contract. The facade additionally revalidates the selected config
+and activation before the direct manager child. This is cooperative protection,
+not a defense against malicious actors with the same UID. Missing, closed, invalid or
 changed selection holds without fallback. The 0600 selector pins the selected
 immutable installed package, config, activation marker, frozen legacy view
 and optional reviewed quarantine digest. `legacy-native.json` contains just
@@ -223,8 +228,10 @@ never replayed; unkeyed deploy retains its existing one-attempt semantics
 (no automatic retry, especially after an ambiguous return). Special profile,
 CloudRef, parallel and explicit internal worker options remain unavailable.
 The facade uses the private manager HOME while explicitly preserving the
-registered login HOME for the protected payload. Only the existing environment
-allowlist is passed, and the payload arguments/work directory are unchanged.
+registered login HOME for the protected payload. A fixed package-supported
+Homebrew CPython invokes all manager scripts, including Guard; a caller
+virtualenv or PATH cannot choose that interpreter. Only the existing environment
+allowlist is passed, and payload PATH, arguments and work directory are unchanged.
 
 Other fixed routes: `guard [--min-free-gib N] check`,
 `submit audit` (ordinary audit), `tick` (park service-tick),
