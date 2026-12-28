@@ -1,0 +1,6 @@
+#!/opt/homebrew/bin/python3
+"""Source-only prototype: route an explicit host migration operation."""
+from resource_migration_route import main
+import sys
+if __name__=="__main__":
+    sys.exit(main())

@@ -192,3 +192,57 @@ reviewed quarantine, all known legacy keys and unkeyed attempts remain HOLD;
 there is no old payload result inference, record repair or replacement ID.
 Only the external, separately authorized migration bridge may attest to the
 review and hard-stop the old producers/daemon. This module cannot do so.
+
+### Source-only host route prototype
+
+`resource-migration-route` is a deliberately uninstalled prototype. It does
+not write a selector, stop/start a producer or daemon, make a new queue, modify
+a legacy record, or change installed command names. An operator must separately
+prove freeze/drain, stop the old generation and all bypass producers, retain
+the original history, and review the exact legacy snapshot before selecting
+the protected generation. A selector is an attestation, not proof that these
+external steps actually occurred.
+
+The private selector directory is under the registered login HOME at
+`.local/pueue-admission-route` (0700). Its existing owner-only empty
+`handoff.lock` (0600) identifies one lock inode; readers hold a shared lock
+through the direct private manager child, and a future coordinated transition
+must hold an exclusive lock on the same inode. Missing, closed, invalid or
+changed selection holds without fallback. The 0600 selector pins the selected
+immutable installed package, config, activation marker, frozen legacy view
+and optional reviewed quarantine digest. `legacy-native.json` contains just
+the normalized projection reviewed during freeze, not a copy of raw history.
+The original legacy registry/index is read and revalidated under the lock.
+Any changed or ambiguous legacy evidence holds. Do not alter the old native
+history or reopen its daemon.
+
+The allowed producer interface is `submit KIND --label LABEL --request-id ID
+[--disk-mib N] [--min-free-gib N] -- COMMAND ...` for ordinary keyed classes,
+and ordinary deploy without a request ID. Existing keyed identities are
+never replayed; unkeyed deploy retains its existing one-attempt semantics
+(no automatic retry, especially after an ambiguous return). Special profile,
+CloudRef, parallel and explicit internal worker options remain unavailable.
+The facade uses the private manager HOME while explicitly preserving the
+registered login HOME for the protected payload. Only the existing environment
+allowlist is passed, and the payload arguments/work directory are unchanged.
+
+Other fixed routes: `guard [--min-free-gib N] check`,
+`submit audit` (ordinary audit), `tick` (park service-tick),
+`park-status`, `status [--json]`, and `telemetry collect|report`. No
+arbitrary native/guard-run command is accepted. Each route uses the same
+private generation. Native task observation is epoch-qualified:
+`observe legacy status ID` exposes only historical wrapper metadata;
+`observe protected status|log|wait ID` emits only the fixed native/payload
+receipt summary. Here log is not native stdout/stderr, and wait is bounded
+observation of native Done, not proof of payload success or permission to
+replay. Keep explicitly authorized output exports separate; use the receipt
+payload-exit and cleanup fields, rather than a bare numeric ID or wait code,
+for result verification.
+
+Before deployment, update/fence direct Homebrew Pueue, old scripts and all
+other producer/observer entrypoints; the source facade cannot intercept them.
+The existing direct native status/log/wait stream is not format-compatible
+with this observer. Do not silently direct a legacy numeric ID to a new queue.
+A protected-generation canary, maintenance routing, exclusive transition,
+stopped-daemon evidence, rollback and timer/swap telemetry readiness remain
+separate operational requirements.
