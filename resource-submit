@@ -179,7 +179,8 @@ def main(_opaque=None):
         a.payload_home=a.payload_home[0]
     if a.payload_home is not None and (not rt.INSTALLED or _opaque is not None
             or a.fixture_protected or a.fixture_opaque or a.fixture_opaque_worker or a.fixture_opaque_tick
-            or a.kind not in ad.DURABLE or a.cloud_run_secret_refs or a.review_profile
+            or a.kind not in ad.GROUP or (a.kind=="deploy" and a.request_id is not None)
+            or a.cloud_run_secret_refs or a.review_profile
             or a.protected_worker or a.protected_route):
         return block('protected payload HOME option unavailable')
     installed_new=rt.INSTALLED and _opaque is None and a.kind in (*ad.GROUP,"parallel")

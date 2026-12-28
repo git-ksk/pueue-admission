@@ -92,7 +92,7 @@ HOME="$private_target" "$private_target/.local/bin/resource-submit" unit \
   --request-id "$stable_id" --label "$label" -- /absolute/path/to/command
 ```
 
-For ordinary non-deploy protected submissions, the owner can explicitly select
+For ordinary protected submissions, the owner can explicitly select
 the registered login HOME for the payload while keeping the manager in its
 separate private HOME. For example, after storing the original login home in
 `login_home`, and using the same private command as above:
@@ -111,9 +111,12 @@ private HOME, queue, custody, policy and locks remain unchanged. The selected
 HOME is part of the encrypted payload and request identity, not native task
 arguments or metadata. Do not reuse a request ID with a different effective
 HOME. Raw legacy receipt lookup cannot prove explicit HOME equality and holds.
-Omission preserves the existing private-HOME contract. The option is not
-supported for deploy, Cloud Run reference, special read-only or parallel
-routes. This option alone is not shared-queue migration or authorization to
+Omission preserves the existing private-HOME contract. For an ordinary
+protected deploy, use `deploy --payload-home "$login_home" --label "$label"`
+without a request ID. Existing deploy exclusivity, pre-launch deferral,
+authorization and no-replay rules still apply; a missing/uncertain receipt
+must not be resubmitted automatically. The option is not supported for Cloud
+Run reference, special read-only or parallel routes. This option alone is not shared-queue migration or authorization to
 copy or expose credentials; payloads may use their regular runtime credentials
 under the existing operator policy. Shell history and child-managed files/logs
 remain outside the manager protection boundary.
