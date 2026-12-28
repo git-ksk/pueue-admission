@@ -1,0 +1,5 @@
+#!/opt/homebrew/bin/python3
+"""Explicit resource-submit marker; never execute a helper outside the supervisor."""
+import sys
+print("BLOCK: resource-owned-helper requires an explicit protected v2 resource-submit request",file=sys.stderr)
+sys.exit(75)

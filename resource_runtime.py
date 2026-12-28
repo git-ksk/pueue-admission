@@ -427,12 +427,21 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
     if protected_parallel and (slot!='extra' or payload_identity is None or payload_identity.get('kind')!='parallel'
             or SOURCE_DELIVERY is None or diagnostic_capture is None or not quiet_child):
         raise Deferred('invalid protected extra-slot supervision')
+    import resource_owned_helper as helper_protocol
+    split_helper=helper_protocol.split(cmd,B/"resource-owned-helper")
+    helper_command=None
+    if split_helper is not None:
+        if (SOURCE_DELIVERY is None or payload_identity is None or exec_env is None
+                or not slot.startswith("v2-") or protected_parallel or review_profile is not None):
+            raise Deferred("owned helper requires protected v2 supervision")
+        helper_command,cmd=split_helper
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
         old[sig]=signal.signal(sig,lambda s,f:interrupted.__setitem__(0,s))
     child=None;known={};known_groups=set();saved={};phase='running';health_fd=None
     attempt=None;recorded_exit=None;outcome_failed=False
+    guardian=None;helper_intent=False
     def unhealthy():
         nonlocal health_fd
         if health_fd is not None:
@@ -455,10 +464,13 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
     def poll_payload():
         code=child.poll()
         record_reap(code)
+        if code is not None and guardian is not None:
+            guardian.close()
         if outcome_failed:raise Deferred('payload outcome persistence uncertain')
         return code
 
     def observe():
+        if guardian is not None:guardian.poll()
         groups_before=len(known_groups)
         rows=proc_table();live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'))
         if live!=saved or len(known_groups)!=groups_before:
@@ -505,6 +517,22 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             ensure_current_config()
             final_admission(path,admitted_leases)
             if interrupted[0]:path.unlink();return refuse('interrupted before start')
+            if helper_command is not None:
+                base['owned_helper_protocol']=helper_protocol.PROTOCOL
+                helper_intent=True
+                write_lease(path,base);sync_directory(path.parent)
+                helper_protocol.prepare(S,attempt)
+                guardian=helper_protocol.Guardian(S,attempt)
+                start=guardian.launch(helper_command,exec_env)
+                known.update({start['guardian_pid']:start['guardian_birth'],
+                              start['child_pid']:start['child_birth']})
+                known_groups.update((start['guardian_pid'],start['child_pgid']))
+                write_lease(path,{**base,'known':known,'known_groups':sorted(known_groups)})
+                sync_directory(path.parent)
+                # The earlier check did not cover the helper readiness wait.
+                ensure_current_config()
+                final_admission(path,admitted_leases)
+                if interrupted[0]:raise Deferred('interrupted before payload start')
             child=subprocess.Popen(cmd,start_new_session=True,pass_fds=(fd,),**child_options)
             if diagnostic_capture is not None:diagnostic_capture.launched()
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
@@ -538,13 +566,15 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             stopping={**base,'phase':phase,'pgid':child.pid,'observed':saved,
                       'known':known,'known_groups':sorted(known_groups)}
             with cleanup_fence(slot,stopping):
+                if guardian is not None:guardian.close()
                 clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+                if guardian is not None and guardian.completed() is None:clean=False
                 transition_lease(path,{**stopping,'phase':'stopping' if clean and not outcome_failed else 'unresolved',
                                        'remaining':known,'known_groups':sorted(known_groups)},gate)
             if not clean or outcome_failed:
                 print('RESULT INTERRUPTED: cleanup uncertain; lease retained',flush=True);return 75
         live=observe()
-        if live or poll_payload() is None:
+        if live or poll_payload() is None or (guardian is not None and guardian.completed() is None):
             transition_lease(path,{**base,'pgid':child.pid,'remaining':live,'known':known,'known_groups':sorted(known_groups),'phase':'unresolved'},gate)
             print('RESULT INTERRUPTED: managed descendants remain; lease retained',flush=True);return 75
         with Gate(wait=30):
@@ -558,6 +588,11 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         return rc if rc>=0 else 128-rc
     except BaseException:
         if child is None:
+            if helper_intent:
+                # Guardian may have been spawned; retain the durable starting
+                # fence and intent even if the subsequent payload never began.
+                print('RESULT INTERRUPTED: owned helper launch uncertain; lease retained',flush=True)
+                return 75
             try:path.unlink()
             except FileNotFoundError:pass
         else:
@@ -574,7 +609,9 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                     with launch_serial():write_lease(path,{**evidence,'phase':'unresolved'})
                 except (OSError,Deferred):pass
             gate.close()
+            if guardian is not None:guardian.close()
             clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+            if guardian is not None and guardian.completed() is None:clean=False
             try:emergency_fence(slot,{**base,'pgid':child.pid,'known':known,'known_groups':sorted(known_groups),'cleanup_observed':clean})
             except (OSError,ValueError,Deferred):pass
             try:
@@ -585,6 +622,9 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             return 75
         raise
     finally:
+        if guardian is not None:
+            guardian.close()
+            guardian.poll()
         unhealthy()
         gate.close()
         if diagnostic_capture is not None:

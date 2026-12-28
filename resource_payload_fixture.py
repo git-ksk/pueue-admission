@@ -922,6 +922,13 @@ class SourceFixture:
             if cmd!=self._deploy_command() or p.env!=expected_env:
                 raise reject()
             self._fake_executable(self.root/"fake-sdk"/"gcloud","--fixture-gcloud")
+        elif cmd[0]==str(self.rt.B/"resource-owned-helper"):
+            script=str(self.source/"tools/native-pueue-owned-helper.py")
+            allowed=[str(self.rt.B/"resource-owned-helper"),"--helper",self.python,"-B",script,
+                     "--helper-run","SEALED_SYNTHETIC_HELPER_ARG","--",
+                     self.python,"-B",script,"--main-run","SEALED_SYNTHETIC_MAIN_ARG"]
+            if cmd!=allowed or p.env!=FIXTURE_ENV or cwd!=self.root/(FIXTURE_CWD+"-generic"):
+                raise reject()
         else:
             prefix=tuple(map(os.fsencode,(self.python,"-B",
                         str(self.source/"tools/native-pueue-payload-envelope-poc.py"))))
@@ -1392,6 +1399,17 @@ class ProtectedSourceTransport(NativeDelivery):
         import resource_park
         rt.P=resource_park.P=str(endpoint.root/"intentionally-unavailable-native-client")
         rt.activate_source_delivery(self)
+        # Exact isolated native fixture only: die after the real durable
+        # direct-payload reap, without the supervisor's normal pipe close.
+        marker=endpoint.root/"fixture-owned-helper-crash"
+        if marker.is_file() and endpoint.private(marker,32)==b"crash-after-reap\n":
+            import resource_waiting as waiting
+            original=waiting.record_payload_exit
+            def crash_after_reap(state,attempt,child_pid,code):
+                original(state,attempt,child_pid,code)
+                if code==0 and (state/"resource-outcomes"/(attempt["token"]+"-helper-intent.json")).is_file():
+                    os._exit(75)
+            waiting.record_payload_exit=crash_after_reap
 
     def new_token(self):
         marker=self.endpoint.root/"fixture-force-token"
