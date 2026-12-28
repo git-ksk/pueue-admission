@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 from pathlib import Path
 import select
 import signal
@@ -16,6 +17,7 @@ LIMIT = 512 * 1024
 START_WAIT = 5
 TERM_WAIT = 2
 KILL_WAIT = 2
+FAIL_STAGES = {80:"packet",81:"configuration",82:"intent",83:"parent",84:"spawn",85:"start-proof",86:"early-exit",87:"control",88:"terminal-proof"}
 
 
 def split(cmd, marker):
@@ -128,8 +130,9 @@ def _decode(data):
     return value
 
 
-def _packet(state, attempt, helper, env):
+def _packet(state, attempt, helper, env, config_digest, admitted_leases):
     raw = json.dumps({"state": str(state), "attempt": attempt,
+                      "config": config_digest, "admitted": sorted(admitted_leases),
                       "argv": [_encode(a) for a in helper],
                       "env": [[_encode(k), _encode(v)] for k,v in env.items()]},
                      ensure_ascii=True, separators=(",", ":")).encode("ascii")
@@ -170,7 +173,7 @@ def _read_packet(fd):
     count=struct.unpack(">I",_read_exact(fd,4))[0]
     if not 0<count<=LIMIT:raise ValueError("owned helper control invalid")
     data=waiting._strict_json(_read_exact(fd,count))
-    if type(data) is not dict or set(data)!={"state","attempt","argv","env"}:
+    if type(data) is not dict or set(data)!={"state","attempt","argv","env","config","admitted"}:
         raise ValueError("owned helper control invalid")
     state=Path(data["state"])
     argv=list(map(_decode,data["argv"]))
@@ -182,7 +185,13 @@ def _read_packet(fd):
         env[key]=value
     if not argv or not argv[0] or not state.is_absolute():
         raise ValueError("owned helper control invalid")
-    return state,data["attempt"],argv,env
+    names=data["admitted"];config=data["config"]
+    if (type(config) is not str or not re.fullmatch(r"[0-9a-f]{64}",config)
+            or type(names) is not list or any(type(n) is not str or not re.fullmatch(
+                r"resource-(?:heavy|extra|v2-[0-9a-f]{32})-lease\.json",n) for n in names)
+            or names!=sorted(set(names))):
+        raise ValueError("owned helper control invalid")
+    return state,data["attempt"],argv,env,config,set(names)
 
 
 class Guardian:
@@ -192,34 +201,47 @@ class Guardian:
         self.writer=None
         self.process=None
 
-    def launch(self,helper,env):
-        # Only the guardian gets the read end; the supervisor is the sole
-        # writer. The exact child env is sent in-memory, never via argv or log.
-        packet=_packet(self.state,self.attempt,helper,env)
-        reader,writer=os.pipe()
+    def launch(self,helper,env,config_digest,admitted_leases,before_enable):
+        # Only the guardian gets the control reader and ready writer. The
+        # readiness acknowledgement follows the durable, single-link proof;
+        # observing a link created before fsync is not sufficient.
+        packet=_packet(self.state,self.attempt,helper,env,config_digest,admitted_leases)
+        reader,writer=os.pipe();ready_reader,ready_writer=os.pipe()
         self.writer=writer
         try:
-            self.process=subprocess.Popen([sys.executable,"-I","-B",str(Path(__file__).resolve()),str(reader)],
-                pass_fds=(reader,),start_new_session=True,stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                env={k:v for k,v in os.environ.items() if k in ("HOME","USER","LOGNAME","PATH","TMPDIR","LANG","LC_ALL","LC_CTYPE")})
-        finally:
-            os.close(reader)
-        try:
+            try:
+                self.process=subprocess.Popen([sys.executable,"-I","-B",str(Path(__file__).resolve()),str(reader),str(ready_writer)],
+                    pass_fds=(reader,ready_writer),start_new_session=True,stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                    env={k:v for k,v in os.environ.items() if k in ("HOME","USER","LOGNAME","PATH","TMPDIR","LANG","LC_ALL","LC_CTYPE")})
+            finally:
+                os.close(reader);os.close(ready_writer)
+            # No packet authorizing helper spawn until the exact already
+            # claimed native attempt has passed a fresh read-only check.
+            before_enable()
             _send(writer,packet)
-            end=time.monotonic()+START_WAIT
-            while time.monotonic()<end:
-                try:record=started(self.state,self.attempt)
-                except FileNotFoundError:
-                    if self.process.poll() is not None:break
-                    time.sleep(.05);continue
-                if record["guardian_pid"]!=self.process.pid:
-                    raise ValueError("owned helper guardian identity mismatch")
-                return record
-            raise ValueError("owned helper ready proof unavailable")
+            if _read_exact(ready_reader,1)!=b"R":raise ValueError("owned helper ready proof unavailable")
+            record=started(self.state,self.attempt)
+            if record["guardian_pid"]!=self.process.pid:
+                raise ValueError("owned helper guardian identity mismatch")
+            return record
         except BaseException:
             self.close()
             raise
+        finally:
+            os.close(ready_reader)
+
+    def alive(self,record,rows):
+        if self.process is None or self.process.poll() is not None:return False
+        guardian=rows.get(record["guardian_pid"]);child=rows.get(record["child_pid"])
+        return bool(guardian and child and guardian[2]==record["guardian_birth"]
+                    and guardian[1]==record["guardian_pid"] and not guardian[3].startswith("Z")
+                    and child[0]==record["guardian_pid"] and child[1]==record["child_pgid"]
+                    and child[2]==record["child_birth"] and not child[3].startswith("Z"))
+
+    def failure_stage(self):
+        code=None if self.process is None else self.process.poll()
+        return FAIL_STAGES.get(code,"main-release-or-unconfirmed")
 
     def close(self):
         if self.writer is not None:
@@ -229,6 +251,11 @@ class Guardian:
     def poll(self):
         if self.process is not None:
             self.process.poll()
+
+    def wait_closed(self):
+        if self.process is not None:
+            try:self.process.wait(timeout=TERM_WAIT+KILL_WAIT+1)
+            except subprocess.TimeoutExpired:pass
 
     def completed(self):
         if self.process is None or self.process.poll()!=0:
@@ -253,40 +280,60 @@ def _terminate(child):
     raise ValueError("owned helper termination uncertain")
 
 
-def guardian_main(fd):
+def guardian_main(fd,ready):
     import resource_waiting as waiting
     import resource_runtime as rt
     interrupted=[False]
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
         signal.signal(sig,lambda *_:interrupted.__setitem__(0,True))
-    child=None
+    child=None;stage=80
     try:
-        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode) or not stat.S_ISFIFO(os.fstat(ready).st_mode):
             raise ValueError("owned helper control invalid")
-        state,attempt,argv,env=_read_packet(fd)
+        state,attempt,argv,env,config,admitted=_read_packet(fd)
+        stage=81
+        if state!=rt.S or config!=rt.CONFIG.identity_digest:raise ValueError("owned helper configuration changed")
+        stage=82
         intent,start,done=_files(state,attempt)
         record=_intent(state,attempt)
-        if not _equal(waiting._read(intent),record) or os.getppid()!=attempt["owner_pid"]:
-            raise ValueError("owned helper intent mismatch")
-        rows=rt.proc_table()
-        own=rows.get(os.getpid())
-        parent=rows.get(attempt["owner_pid"])
-        if not own or not parent or parent[2]!=attempt["supervisor_birth"] or own[1]!=os.getpid():
-            raise ValueError("owned helper guardian unavailable")
-        # No attempt replay: a repeated/incomplete start never spawns again.
-        if waiting._exists(start) or waiting._exists(done):
-            raise ValueError("owned helper start already exists")
-        # If the parent already closed the channel, stay held without starting.
-        if interrupted[0] or select.select([fd],[],[],0)[0]:
-            raise ValueError("owned helper control closed")
-        child=subprocess.Popen(argv,env=env,start_new_session=True,stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        if not _equal(waiting._read(intent),record):raise ValueError("owned helper intent mismatch")
+        slot="v2-"+attempt["token"];lease=rt.lease_path(slot)
+        # Gate belongs solely to the supervisor. Only the shared short
+        # launch serial is acquired here, immediately around direct spawn.
+        # Readiness/persistence and stopping never hold this lock.
+        with rt.launch_serial():
+            stage=81;rt.ensure_current_config()
+            stage=82
+            lr=waiting._read(lease,waiting.LEASE_LIMIT)
+            if (type(lr) is not dict or lr.get("phase")!="starting"
+                    or lr.get("launch_id")!=attempt["launch_id"] or lr.get("task")!=attempt["task"]
+                    or lr.get("created_at")!=attempt["created_at"] or lr.get("supervisor")!=attempt["owner_pid"]
+                    or lr.get("supervisor_birth")!=attempt["supervisor_birth"]
+                    or type(lr.get("owned_helper_protocol")) is not int or lr["owned_helper_protocol"]!=PROTOCOL
+                    or lr.get("health_protocol")!=1 or not rt.health_live(slot)
+                    or waiting._exists(start) or waiting._exists(done)):
+                raise ValueError("owned helper lease unavailable")
+            stage=83;rows=rt.final_admission(lease,admitted)
+            own=rows.get(os.getpid());parent=rows.get(attempt["owner_pid"])
+            if (os.getppid()!=attempt["owner_pid"] or not own or not parent
+                    or parent[2]!=attempt["supervisor_birth"] or parent[3].startswith("Z")
+                    or own[1]!=os.getpid() or interrupted[0] or select.select([fd],[],[],0)[0]):
+                raise ValueError("owned helper guardian unavailable")
+            stage=84
+            child=subprocess.Popen(argv,env=env,start_new_session=True,stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        stage=85
         observed=rt.proc_table().get(child.pid)
         if not observed or observed[0]!=os.getpid() or observed[1]!=child.pid:
             raise ValueError("owned helper child identity unavailable")
+        if child.poll() is not None:stage=86;raise ValueError("owned helper exited before readiness")
         record.update(guardian_pid=os.getpid(),guardian_birth=own[2],child_pid=child.pid,
                       child_birth=observed[2],child_pgid=child.pid)
         waiting._publish_new(start,record)
+        if child.poll() is not None:stage=86;raise ValueError("owned helper exited before readiness")
+        if os.write(ready,b"R")!=1:raise ValueError("owned helper readiness unavailable")
+        os.close(ready);ready=None
+        stage=87
         while True:
             code=child.poll()
             if code is not None:
@@ -296,22 +343,25 @@ def guardian_main(fd):
             if select.select([fd],[],[],.1)[0]:
                 if os.read(fd,1)!=b"":raise ValueError("owned helper control invalid")
                 code=_terminate(child);reason="eof";break
+        stage=88
         waiting._publish_new(done,{**record,"exit_code":code,"stop_reason":reason})
         return 0
     except BaseException:
         # Preserve uncertainty: never manufacture a terminal receipt if
-        # ready/stop identity or persistence failed.
+        # ready/stop identity or persistence failed. Only a static phase
+        # code can reach the parent; no exception text or secret metadata.
         if child is not None:
             try:_terminate(child)
             except BaseException:pass
-        return 75
+        return stage
     finally:
         os.close(fd)
+        if ready is not None:os.close(ready)
 
 
 if __name__=="__main__":
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     try:
-        sys.exit(guardian_main(int(sys.argv[1])))
+        sys.exit(guardian_main(int(sys.argv[1]),int(sys.argv[2])))
     except (OSError,ValueError,IndexError):
         sys.exit(75)

@@ -86,11 +86,11 @@ def install_legacy_fixture(home,repo):
     legacy="c1d363ab29a143609400706a002d077c2457d012"
     with tempfile.TemporaryDirectory(dir=home.parent) as directory:
         source=Path(directory)
-        for name in install.COMMANDS + install.MODULES:
+        for name in install.COMMANDS + install.LEGACY_MODULES:
             data=subprocess.check_output(["/usr/bin/git","--no-replace-objects","-C",str(repo),
                                           "cat-file","blob",legacy+":"+name],timeout=10)
             (source/name).write_bytes(data)
-        with patch.object(install,"SOURCE",source):
+        with patch.object(install,"SOURCE",source), patch.object(install,"MODULES",install.LEGACY_MODULES):
             install.manage("install",home)
 
 

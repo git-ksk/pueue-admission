@@ -22,6 +22,13 @@ class Release(unittest.TestCase):
             run("install")
             binary = home / ".local/bin"
             first = binary.resolve()
+            self.assertTrue((first / "resource_owned_helper.py").is_file())
+            self.assertFalse((first / "resource-owned-helper").exists())
+            # New flat runtime imports the observational helper module, but
+            # never exposes the protected-only launch marker.
+            probe = subprocess.run([sys.executable, "-B", "-c", "import resource_recovery"],
+                                   cwd=first, env={"HOME": str(home)}, capture_output=True)
+            self.assertEqual(probe.returncode, 0, probe.stderr.decode())
             cfg = resource_config.load_config(home)
             self.assertEqual(cfg.paths.pueue, home / "private-client")
             state = cfg.paths.state_dir / "existing"
@@ -209,7 +216,7 @@ class Release(unittest.TestCase):
     def test_package_pins_file_provider_and_setup_without_native_helpers(self):
         import io,json,stat,zipfile
         import resource_package as pkg
-        required={"resource_file_custody.py","resource-protected-setup"}
+        required={"resource_file_custody.py","resource-protected-setup","resource_owned_helper.py","resource-owned-helper"}
         self.assertTrue(required<=set(pkg.SOURCE_FILES))
         self.assertFalse(any(n.startswith("native/") or n=="resource_keychain.py" for n in pkg.SOURCE_FILES))
         sources={n:("synthetic "+n).encode() for n in pkg.SOURCE_FILES}

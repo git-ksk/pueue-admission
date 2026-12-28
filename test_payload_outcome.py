@@ -194,12 +194,27 @@ sys.exit(result)
         with self.assertRaises(rt.Deferred):
             waiting.previous(self.receipt)
 
+    def _owned_helper_namespace(self):
+        # Real guardian independently loads exactly the same private HOME
+        # configuration; avoid mocking another process's config boundary.
+        home=self.root/"owned-home";home.mkdir(mode=0o700)
+        local=home/".local";local.mkdir(mode=0o700)
+        self.state=local/"state";self.state.mkdir(mode=0o700)
+        self.bin=local/"bin";self.bin.mkdir(mode=0o700)
+        patches=contextlib.ExitStack();self.addCleanup(patches.close)
+        patches.enter_context(patch.dict(os.environ,{"HOME":str(home)}))
+        import resource_config as rc
+        patches.enter_context(patch.multiple(rt,H=home,CONFIG=rc.load_config(home),S=self.state,
+                              START=self.state/"resource-start.lock",B=self.bin))
+        waiting.mark(self.receipt,"launch-boundary",None)
+        marker=self.bin/"resource-owned-helper"
+        marker.write_bytes(Path(__file__).with_name("resource-owned-helper").read_bytes());marker.chmod(0o700)
+        return marker
+
     def test_owned_helper_normal_payload_success_and_failure_are_independent(self):
         import resource_owned_helper as helper
         import time
-        marker=self.bin/"resource-owned-helper"
-        source=Path(__file__).with_name("resource-owned-helper")
-        marker.write_bytes(source.read_bytes());marker.chmod(0o700)
+        marker=self._owned_helper_namespace()
         ready=self.root/"helper-ready"
         payload=self.root/"main-marker"
         # The helper ignores TERM only after its own fixture rendezvous.
@@ -210,9 +225,15 @@ sys.exit(result)
             str(ready),str(payload)]
         cmd=[str(marker),"--helper",*helper_cmd,"--",*main_cmd]
         env={b"LC_ALL":b"C",b"PYTHONCOERCECLOCALE":b"0",b"ENVELOPE_TEST_VALUE":b"SEALED_SYNTHETIC_owned"}
+        rechecks=[]
+        def recheck():
+            # The slow native probe never holds launch_serial.
+            with rt.launch_serial(wait=.2):rechecks.append("same-attempt")
         with patch.object(rt,"SOURCE_DELIVERY",object()), rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
             result=rt.supervise(cmd,self.slot,fd,gate,task=TASK,created=CREATED,
-                                payload_identity=self.receipt,exec_env=env,quiet_child=True)
+                                payload_identity=self.receipt,exec_env=env,quiet_child=True,
+                                admitted_leases=set(),recheck_payload_identity=recheck)
+        self.assertEqual(rechecks,["same-attempt","same-attempt"])
         self.assertEqual(result,7)
         self.assertEqual(payload.read_bytes(),b"main")
         self.done(7)
@@ -223,6 +244,53 @@ sys.exit(result)
         self.assertEqual((proof["exit_code"],proof["stop_reason"]),(-9,"eof"))
         self.assertFalse(rt.lease_path(self.slot).exists())
         self.assertNotIn(proof["child_pid"],rt.proc_table())
+
+    def test_owned_helper_pre_main_attempt_change_holds_without_replay(self):
+        import resource_owned_helper as helper
+        import time
+        marker=self._owned_helper_namespace();ready=self.root/"sidecar-ready";payload=self.root/"never-run"
+        sidecar=[sys.executable,"-B","-c","import pathlib,signal,sys,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);pathlib.Path(sys.argv[1]).touch();time.sleep(20)",str(ready)]
+        main=[sys.executable,"-B","-c","import pathlib,sys;pathlib.Path(sys.argv[1]).touch()",str(payload)]
+        checks=[]
+        def recheck():
+            with rt.launch_serial(wait=.2):checks.append(True)
+            if len(checks)==2:
+                end=time.monotonic()+3
+                while not ready.exists() and time.monotonic()<end:time.sleep(.05)
+                self.assertTrue(ready.exists())
+                raise rt.Deferred("synthetic native attempt changed after helper ready")
+        cmd=[str(marker),"--helper",*sidecar,"--",*main]
+        env={b"LC_ALL":b"C",b"PYTHONCOERCECLOCALE":b"0"}
+        with patch.object(rt,"SOURCE_DELIVERY",object()),rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+            result=rt.supervise(cmd,self.slot,fd,gate,task=TASK,created=CREATED,
+                                payload_identity=self.receipt,exec_env=env,quiet_child=True,
+                                admitted_leases=set(),recheck_payload_identity=recheck)
+        self.assertEqual((result,len(checks)),(75,2));self.assertFalse(payload.exists())
+        root=self.state/"resource-outcomes";attempt=waiting._read(root/(TOKEN+"-launch.json"))
+        record=helper.terminal(self.state,attempt)
+        self.assertEqual((record["exit_code"],record["stop_reason"]),(-9,"eof"))
+        self.assertFalse((root/(TOKEN+"-exit.json")).exists())
+        self.assertTrue(rt.lease_path(self.slot).exists())
+        self.assertNotIn(record["child_pid"],rt.proc_table())
+        self.assertNotIn(record["guardian_pid"],rt.proc_table())
+
+    def test_owned_helper_early_exit_never_releases_main(self):
+        marker=self._owned_helper_namespace();payload=self.root/"never-run"
+        cmd=[str(marker),"--helper","/usr/bin/true","--",sys.executable,"-B","-c",
+             "import pathlib,sys;pathlib.Path(sys.argv[1]).touch()",str(payload)]
+        # Force the second read-only check to observe the early natural exit
+        # if the helper managed to publish readiness before exiting.
+        import time
+        count=[]
+        def recheck():
+            count.append(True)
+            if len(count)==2:time.sleep(.3)
+        with patch.object(rt,"SOURCE_DELIVERY",object()),rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+            result=rt.supervise(cmd,self.slot,fd,gate,task=TASK,created=CREATED,
+                                payload_identity=self.receipt,exec_env={b"LC_ALL":b"C"},quiet_child=True,
+                                admitted_leases=set(),recheck_payload_identity=recheck)
+        self.assertEqual(result,75);self.assertFalse(payload.exists())
+        self.assertTrue(rt.lease_path(self.slot).exists())
 
     def test_owned_helper_recovery_requires_exact_terminal_proof_and_absence(self):
         import resource_owned_helper as helper

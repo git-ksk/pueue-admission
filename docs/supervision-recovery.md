@@ -102,8 +102,19 @@ does not receive the read end; neither actual command receives the writer.
 Helper stdout/stderr are deliberately discarded (not raw native logs or
 diagnostic exports). The normal payload retains existing encrypted diagnostic
 handling. The guardian directly owns its helper's Popen child, publishes
-start identity durably before the main payload may start, and observes
-natural exit or pipe EOF. For EOF or its own interrupt it requests TERM,
+start identity durably, and acknowledges completed persistence over a separate
+private one-byte readiness pipe. This confirms direct-child process identity,
+not application-level initialization. The first helper spawn is already a
+launch boundary: failures before main start retain the fence and never replay.
+Before enabling the helper and again after its readiness acknowledgement, the
+supervisor performs a read-only check of the original native attempt and
+already-consumed claim. The guardian takes the existing short launch-serial
+lock only for direct helper spawn with current configuration, lease/health,
+parent identity and control EOF checked. It never owns the start gate or slot.
+The supervisor rechecks admission and that the guardian and helper are still
+live immediately before direct main spawn; early exit is HOLD. Slow native
+observation and readiness never extend the launch-serial lock.
+The guardian then observes natural exit or pipe EOF. For EOF or its own interrupt it requests TERM,
 waits at most two seconds, then KILL and waits at most two seconds for
 that same unreaped direct child. No sampled PID/PGID is used for signalling.
 

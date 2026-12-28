@@ -20,10 +20,14 @@ COMMANDS = ("resource-submit", "resource-status", "resource-guard",
             "resource-telemetry", "resource-parallel")
 
 
-MODULES = ("resource_admission.py", "resource_cloud_run.py", "resource_config.py",
+LEGACY_MODULES = ("resource_admission.py", "resource_cloud_run.py", "resource_config.py",
            "resource_dispatch.py", "resource_ledger.py", "resource_m1_dispatch.py",
            "resource_markers.py", "resource_park.py", "resource_platform.py",
            "resource_recovery.py", "resource_runtime.py", "resource_waiting.py")
+# Keep the exact pre-helper inventory valid for historical migration.
+# The marker itself is protected-package-only; flat installs need the
+# observational module because their common runtime imports it.
+MODULES = LEGACY_MODULES + ("resource_owned_helper.py",)
 
 
 def private(path):
@@ -65,7 +69,8 @@ def verify(folder):
     if type(data) is dict and "schema" in data:
         return pkg.verify_generation(folder)
     files = inventory(folder)
-    if set(COMMANDS + MODULES) != files.keys() or files != data:
+    if (set(files) not in (set(COMMANDS + LEGACY_MODULES), set(COMMANDS + MODULES))
+            or files != data):
         raise ValueError("modified installation")
     return None
 

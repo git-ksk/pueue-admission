@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One real, private protected Pueue owned sidecar and restart-of-waiting case."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,12 +24,18 @@ def require(ok, message):
 
 
 def actual(role,arg):
-    require(os.environb==FIXTURE_ENV,"owned command env mismatch")
     expected=HELPER_ARG if role=="--helper-run" else MAIN_ARG
     require(os.fsencode(arg)==expected,"owned command argv mismatch")
     cwd=Path.cwd()
     require(cwd.name==FIXTURE_CWD+"-generic" and cwd.parent.parent==Path("/tmp").resolve()
             and cwd.parent.name.startswith("pqenv-"),"not isolated owned fixture")
+    # D.setup uses the same venv and exact FIXTURE_ENV in its direct
+    # reference spawn. Compare the complete effective environment, including
+    # any Darwin/Python injection, and every explicitly supplied entry.
+    reference=(cwd.parent/"fixture-env-reference").read_bytes()
+    fingerprint=hashlib.sha256(b"\0".join(k+b"="+v for k,v in sorted(os.environb.items()))).hexdigest().encode("ascii")
+    require(all(os.environb.get(k)==v for k,v in FIXTURE_ENV.items())
+            and fingerprint==reference,"owned command env mismatch")
     if role=="--helper-run":
         signal.signal(signal.SIGTERM,signal.SIG_IGN)
         (cwd/"helper-ready").write_bytes(b"ready\n")
