@@ -97,7 +97,7 @@ class InstalledEndpoint(ConfiguredEndpoint):
         # Preserve the existing private HOME behavior (including lexical
         # representations already accepted by Path.home/runtime_config).
         if Path(value)==self.rt.H:return True
-        if route not in ("park","direct"):return False
+        if route not in ("park","direct","deploy"):return False
         try:
             return self.account_home(value)==raw and Path(os.fsdecode(payload.cwd))!=Path(value)
         except (OSError,RuntimeError,ValueError,TypeError,KeyError):

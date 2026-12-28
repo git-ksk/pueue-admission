@@ -68,13 +68,18 @@ def payload(mode,expected,dummy_digest):
     root=Path.cwd().parent; manager=root/"h"; normal=root/"synthetic-login-home-canary"
     need(root.name.startswith("pahome-") and root.parent==Path("/tmp").resolve()
          and (root/"fixture").read_bytes()==b"payload-home-fixture\n")
+    is_deploy=mode.startswith("deploy-")
+    normal_home=mode=="normal" or is_deploy
     need(digest_env(os.environb)==expected and b"UNLISTED_CANARY" not in os.environb
-         and os.environb.get(b"PUEUE_GROUP")==b"unit" and os.environb.get(b"PUEUE_WORKER_ID",b"").isdigit())
-    need(Path.home()==(normal if mode=="normal" else manager))
-    if mode=="normal":
+         and os.environb.get(b"PUEUE_GROUP")==(b"heavy" if is_deploy else b"unit")
+         and os.environb.get(b"PUEUE_WORKER_ID",b"").isdigit())
+    need(Path.home()==(normal if normal_home else manager))
+    if normal_home:
         need(hashlib.sha256((Path.home()/".config/dummy-credential").read_bytes()).hexdigest()==dummy_digest)
-    else:need(mode=="private" and dummy_digest=="-")
+    else:need(mode in ("private","unit-hold") and dummy_digest=="-")
     with (Path.cwd()/"executions").open("ab") as out:out.write(b"run\n")
+    if mode=="unit-hold":
+        wait_for(lambda:(Path.cwd()/"release").exists(),75)
     return 0
 
 
@@ -131,15 +136,18 @@ class Fixture:
         return self.run([PY,"-I","-B",str(HERE),"--fixture-entry",str(self.root),*args],cwd=cwd,
                         env={**self.runtime,"UNLISTED_CANARY":"unlisted-home-canary"},expected=expected)
 
-    def submit(self,mode,*,explicit=True,keyed=True,expected=0):
+    def submit(self,mode,*,explicit=True,keyed=True,expected=0,home=None,extra=(),floor="15"):
         cwd=self.root/("work-"+mode)
+        is_deploy=mode.startswith("deploy-")
+        normal_home=mode=="normal" or is_deploy
         env={os.fsencode(k):os.fsencode(v) for k,v in self.runtime.items()}
-        if mode=="normal":env[b"HOME"]=os.fsencode(self.normal)
-        args=["unit","--label","payload-home-fixture","--min-free-gib","15","--disk-mib","128"]
-        if explicit:args.extend(("--payload-home",str(self.normal)))
+        if normal_home:env[b"HOME"]=os.fsencode(self.normal)
+        args=["deploy" if is_deploy else "unit","--label","payload-home-fixture","--min-free-gib",floor,"--disk-mib","128"]
+        if explicit:args.extend(("--payload-home",str(self.normal if home is None else home)))
         if keyed:args.extend(("--request-id","payload-home-fixture-stable"))
+        args.extend(extra)
         args.extend(("--",PY,"-I","-B",str(HERE),"--fixture-payload",mode,digest_env(env),
-                     hashlib.sha256(self.secret).hexdigest() if mode=="normal" else "-"))
+                     hashlib.sha256(self.secret).hexdigest() if normal_home else "-"))
         out=self.installed(*args,cwd=cwd,expected=expected)
         if expected:return None
         ident=out.strip().decode("ascii");need(ident.isdigit());return ident
@@ -155,6 +163,22 @@ class Fixture:
         need(proof["task"]==ident and proof["exit_code"]==0 and not (self.state/("resource-v2-"+token+"-lease.json")).exists())
         return row
 
+    def denied(self,ident,mode,executions=None):
+        row=wait_for(lambda:(lambda r:r if "Done" in r.get("status",{}) else None)(self.rows().get(ident,{})))
+        need(row["status"]["Done"]["result"]=={"Failed":75} and row["path"]==str(self.q))
+        need(row["envs"]["HOME"]==str(self.manager) and "--payload-home" not in row["command"])
+        path=self.root/("work-"+mode)/"executions"
+        if executions is None:need(not path.exists())
+        else:need(path.read_bytes()==executions)
+        import shlex
+        argv=shlex.split(row["command"]);token=argv[argv.index("--token")+1]
+        need(not (self.state/("resource-v2-"+token+"-lease.json")).exists())
+
+    def replay(self,ident,mode,executions=None):
+        self.cli("restart","--in-place","--stashed",ident)
+        need("Stashed" in self.rows()[ident]["status"])
+        self.cli("enqueue",ident);self.denied(ident,mode,executions)
+
     def scan(self):
         for root in (self.state,self.manager/"Library/Logs"):
             for path in root.rglob("*"):
@@ -165,7 +189,9 @@ class Fixture:
 
     def scenario(self,artifact,sha,revision):
         (self.root/"fixture").write_bytes(b"payload-home-fixture\n")
-        for path in (self.normal,self.root/"producer-tmp",self.root/"work-normal",self.root/"work-private"):path.mkdir(mode=0o700)
+        for path in (self.normal,self.root/"producer-tmp",*(self.root/("work-"+mode) for mode in
+                    ("normal","private","unit-hold","deploy-success","deploy-drift","deploy-exclusive","deploy-guard"))):
+            path.mkdir(mode=0o700)
         self.normal.chmod(0o755);(self.normal/".config").mkdir(mode=0o700)
         (self.normal/".config/dummy-credential").write_bytes(self.secret)
         self.run([PY,"-B",str(REPO/"install.py"),"install","--target",str(self.manager),"--artifact",artifact,
@@ -194,11 +220,51 @@ class Fixture:
         need(self.submit("normal")==ident and len(self.rows())==1 and self.rows()[ident]==complete)
         self.stage="private-default"
         direct=self.submit("private",explicit=False,keyed=False);self.terminal(direct,"private")
+        self.stage="deploy-submission-denials"
+        before=self.rows()
+        self.submit("deploy-success",expected=75)  # deploy remains non-keyed
+        self.submit("deploy-success",keyed=False,home=self.root,expected=75)
+        self.submit("deploy-success",keyed=False,extra=("--cloud-run-secret-refs",),expected=75)
+        self.normal.chmod(0o775);self.submit("deploy-success",keyed=False,expected=75);self.normal.chmod(0o755)
+        need(self.rows()==before)
+        self.stage="deploy-guard"
+        guard=self.submit("deploy-guard",keyed=False,floor="9999")
+        self.denied(guard,"deploy-guard")
+        self.stage="deploy-exclusivity"
+        hold=self.submit("unit-hold",explicit=False,keyed=False)
+        hold_dir=self.root/"work-unit-hold"
+        try:
+            wait_for(lambda:(hold_dir/"executions").exists())
+            blocked=self.submit("deploy-exclusive",keyed=False)
+            self.denied(blocked,"deploy-exclusive")
+        finally:(hold_dir/"release").write_bytes(b"release\n")
+        self.terminal(hold,"unit-hold")
+        self.stage="deploy-worker-home-drift"
+        self.cli("pause","--group","heavy","--wait")
+        drift=self.submit("deploy-drift",keyed=False)
+        need("Queued" in self.rows()[drift]["status"])
+        try:
+            self.normal.chmod(0o775)
+            self.cli("start","--group","heavy")
+            self.denied(drift,"deploy-drift")
+        finally:self.normal.chmod(0o755)
+        self.replay(drift,"deploy-drift")
+        self.stage="deploy-success"
+        deploy=self.submit("deploy-success",keyed=False)
+        terminal=self.terminal(deploy,"deploy-success")
+        import shlex
+        argv=shlex.split(terminal["command"]);token=argv[argv.index("--token")+1]
+        outcome=self.state/"resource-outcomes"/(token+"-exit.json")
+        proof=outcome.read_bytes()
+        self.replay(deploy,"deploy-success",b"run\n")
+        need(outcome.read_bytes()==proof)
         need(all(hashlib.sha256(p.read_bytes()).hexdigest()==v for p,v in stable.items()))
         self.stage="scan";self.stop();self.scan()
         return {"installed_synthetic_account_fixture":True,"manager_identity_unchanged":True,"normal_home_child_exit":0,
                 "private_default_child_exit":0,"same_id_once_after_restart":True,"changed_home_hold":True,
-                "unsafe_mode_hold":True,"at_rest_canary_absent":True,"daemon_reaped":True}
+                "unsafe_mode_hold":True,"ordinary_deploy_child_exit":0,"deploy_invalid_submission_no_add":True,
+                "deploy_guard_hold":True,"deploy_exclusivity_hold":True,"deploy_worker_home_drift_hold":True,
+                "deploy_native_restart_no_replay":True,"at_rest_canary_absent":True,"daemon_reaped":True}
 
 
 def main():

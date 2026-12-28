@@ -82,7 +82,17 @@ class EntryTests(unittest.TestCase):
         self.transport.payload_environment.assert_called_once_with(False,payload_home=normal)
         self.assertIs(self.transport.submit.call_args.kwargs["env"],self.env)
         self.assertIs(self.transport.submit.call_args.kwargs["allow_legacy_lookup"],False)
-        for kind,extra in (("audit",[]),("deploy",[]),("review",["--review-profile",ad.REVIEW_PROFILE]),
+        self.transport.reset_mock()
+        result,_=self.invoke(["deploy","--label",self.label,"--payload-home",normal,
+                              "--",*self.command],factory=factory)
+        self.assertEqual(result,0)
+        self.transport.payload_environment.assert_called_once_with(False,payload_home=normal)
+        self.assertEqual(self.transport.submit.call_args.args[:3],("deploy",self.label,self.command))
+        self.assertIsNone(self.transport.submit.call_args.args[5])
+        self.assertIs(self.transport.submit.call_args.kwargs["env"],self.env)
+        self.assertIs(self.transport.submit.call_args.kwargs["allow_legacy_lookup"],False)
+        for kind,extra in (("audit",[]),("deploy",["--request-id","deny-deploy"]),
+                           ("deploy",["--cloud-run-secret-refs"]),("review",["--review-profile",ad.REVIEW_PROFILE]),
                            ("parallel",[]),("v2-run",[]),("unit",["--payload-home",normal]),
                            ("unit",["--fixture-protected"]),("unit",["--fixture-opaque"])):
             with self.subTest(kind=kind,extra=extra):
@@ -151,13 +161,16 @@ class ProtectedPayloadTests(unittest.TestCase):
                 for bad in (str(other),str(alias),str(normal)+"/",str(root/"missing"),"relative","/"):
                     with self.subTest(bad=bad),self.assertRaises((OSError,PayloadUnavailable)):
                         endpoint.environment(payload_home=bad)
-                for route in ("parallel","readonly","cloud-run","deploy"):
+                endpoint.preflight_payload(payload,"deploy","",False)
+                self.assertTrue(endpoint.payload_allowed(payload,SimpleNamespace(route="deploy")))
+                for route in ("parallel","readonly","cloud-run"):
                     self.assertFalse(endpoint.payload_allowed(payload,SimpleNamespace(route=route)))
                 self.assertFalse(endpoint.payload_allowed(Payload(payload.argv,os.fsencode(normal),effective,payload.label),SimpleNamespace(route="park")))
                 with patch.object(protected.pwd,"getpwuid",return_value=SimpleNamespace(pw_dir=str(other))):
                     self.assertFalse(endpoint.payload_allowed(payload,SimpleNamespace(route="park")))
                 normal.chmod(0o775)
                 self.assertFalse(endpoint.payload_allowed(payload,SimpleNamespace(route="park")))
+                self.assertFalse(endpoint.payload_allowed(payload,SimpleNamespace(route="deploy")))
                 with self.assertRaises(PayloadUnavailable):endpoint.environment(payload_home=str(normal))
                 # Old mode continues to work, even after the external home
                 # changes permissions or is unavailable.
