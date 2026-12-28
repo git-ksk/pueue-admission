@@ -103,16 +103,41 @@ def scenario(q,d):
         exit_record=json.loads((outcome/(token+"-exit.json")).read_text())
         require(exit_record["exit_code"]==0 and (cwd/"main-executions").read_bytes()==b"run\n",
                 "main payload outcome not durable once")
-        # Guardian may still be terminating; native Done and pipe EOF are
-        # never alone sufficient for archive. Tick until the existing
-        # two-sample recovery and keyed dispatcher accept the same waiter.
-        end=time.monotonic()+20
-        while time.monotonic()<end:
-            dispatched=d["tick"](q)
-            if dispatched==waiting:break
-            require(dispatched=="","unexpected native dispatch")
-            time.sleep(.15)
-        else:raise RuntimeError("owned helper recovery did not resume same waiter")
+        # The existing dispatcher deliberately returns 75 when an unresolved
+        # terminal lease remains. This is a hold, not a failed submission or
+        # authorization to start another native task. One transitional audit
+        # may race with successful guardian termination; preserve both valid
+        # outcomes but never accept an unrelated error or replay.
+        def audit():
+            r=subprocess.run([python,"-B",str(REPO/"resource-submit"),"audit","--fixture-protected"],
+                             cwd=q.root,env=q.env,capture_output=True,timeout=30)
+            d["D"]["absent_metadata"](r.stdout+r.stderr,(*d["CANARIES"],HELPER_ARG,MAIN_ARG))
+            return r
+        lease_before=lease.read_bytes()
+        transition=audit();transition_rc=transition.returncode
+        if transition_rc==75:
+            require(transition.stderr.strip()==b"BLOCK: protected delivery held" and not transition.stdout.strip(),
+                    "unexpected transitional audit result")
+            require(lease.is_file() and lease.read_bytes()==lease_before
+                    and q.status(first,"Done",{"Failed":75})==terminal
+                    and q.status(waiting,"Stashed")==waiting_row and q.status(manual,"Stashed")==manual_row
+                    and not (state/"resource-park-reconcile.json").exists()
+                    and (cwd/"main-executions").read_bytes()==b"run\n",
+                    "transitional hold changed original authority")
+        else:
+            require(transition_rc==0 and transition.stdout.decode("ascii").strip().splitlines()[-1:]==[waiting],
+                    "unexpected transitional dispatch")
+        # Wait only for this already-started direct helper/guardian. Do not
+        # repeatedly invoke dispatcher ticks or clear the hold manually.
+        def helper_absent():
+            if not (outcome/(token+"-helper-done.json")).is_file():return False
+            rows=resource_platform.MacOSPlatform().process_rows()
+            return start["guardian_pid"] not in rows and start["child_pid"] not in rows
+        wait_for(helper_absent,"owned helper termination proof/absence missing",seconds=12)
+        if transition_rc==75:
+            final_tick=audit()
+            require(final_tick.returncode==0 and final_tick.stdout.decode("ascii").strip().splitlines()[-1:]==[waiting],
+                    "owned helper recovery did not resume same waiter")
         after=q.status(waiting,"Done","Success")
         require(after["created_at"]==waiting_row["created_at"] and (q.root/"executions.txt").read_bytes()==b"executed\n",
                 "waiter identity or launch count changed")
@@ -133,6 +158,12 @@ def scenario(q,d):
         # Scope this scan to manager/native artifacts; fixture source and
         # no child logs except deliberately discarded synthetic canaries.
         d["D"]["scan"](q, (HELPER_ARG, MAIN_ARG))
+        return {"transitional_audit_exit":transition_rc,"main_payload_exit":exit_record["exit_code"],
+                "main_native_exit":75,"main_execution_count":1,"helper_exit":proof["exit_code"],
+                "helper_stop_reason":proof["stop_reason"],"guardian_and_child_absent":True,
+                "waiter_native_result":"Success","waiter_same_id_once":True,"matching_recovery_samples":2,
+                "lease_archived":True,"unrelated_helper_live":True,"manual_stash_preserved":True,
+                "native_replay_prevented":True,"plaintext_canary_absent":True}
     finally:
         # Test harness owns this direct Popen only. Actual managed guardian
         # has its own bounded EOF path and no numeric PID signals.
@@ -148,7 +179,8 @@ def main():
     a=p.parse_args()
     d=runpy.run_path(str(HERE.with_name("native-pueue-protected-delivery.py")))
     with d["POC"]["queue"](d["POC"]["executable"](a.pueue),d["POC"]["executable"](a.pueued)) as q:
-        scenario(q,d)
+        evidence=scenario(q,d)
+    print(json.dumps(evidence,sort_keys=True))
     print("Native protected owned-helper PASS: main exit0, supervisor loss, EOF direct reaped, same keyed waiter once, unrelated live")
 
 
