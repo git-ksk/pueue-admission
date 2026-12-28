@@ -181,6 +181,31 @@ class MacOSPlatform:
         pages = _integer(fields[1], "invalid free memory observation")
         return size * pages / 2**20
 
+    def process_rows_without_probe(self, *, timeout=5):
+        """Exclude only this exact successfully reaped native ps child.
+
+        A ps snapshot can include the observer subprocess itself. Its
+        Popen PID and direct parent establish which row may be removed.
+        Every other row remains visible to the caller.
+        """
+        own = os.getpid()
+        with subprocess.Popen((_PS, "-axo", _PROCESS_COLUMNS), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True) as probe:
+            try:
+                output, _ = probe.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                probe.kill()
+                probe.communicate()
+                raise
+            if probe.returncode != 0:
+                raise ProbeError("process probe did not complete")
+            rows = parse_process_rows(output, own_pid=own)
+            if probe.pid in rows:
+                if rows[probe.pid][0] != own or probe.pid == own:
+                    raise ProbeError("process probe identity mismatch")
+                del rows[probe.pid]
+        return rows
+
     def process_rows(self, *, detailed=False, timeout=5):
         getpid = os.getpid if self._getpid is None else self._getpid
         columns = _TELEMETRY_COLUMNS if detailed else _PROCESS_COLUMNS

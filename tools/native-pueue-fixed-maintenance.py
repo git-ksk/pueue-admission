@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import sys
+import subprocess
 import tempfile
 from unittest.mock import patch
 
@@ -98,6 +99,15 @@ class MaintenanceFixture(Fixture):
         try:self.command("normal",expected=75)
         finally:lease.unlink()
         need(self.rows()==before)
+        if ambiguous:
+            # Initialize genuine protected admission history before fencing;
+            # first-use history rejection alone cannot prove the worker gate.
+            self.stage="seed-protected-history"
+            seed=self.run([str(self.manager/".local/bin/resource-submit"),"deploy","--label","fixture-prior",
+                           "--min-free-gib","15","--disk-mib","128","--","/usr/bin/touch",str(self.root/"seed-child")]).strip().decode()
+            need(seed.isdigit())
+            prior=wait_for(lambda:(lambda r:r if "Done" in r.get("status",{}) else None)(self.rows().get(seed,{})))
+            need(prior["status"]["Done"]["result"]=="Success" and (self.root/"seed-child").exists())
         self.stage="low-capacity-worker"
         self.canaries=(*self.canaries,b"synthetic-maintenance-output-canary")
         if ambiguous:(self.state/"dummy-uncertain").write_bytes(b"unresolved\n")
@@ -112,9 +122,22 @@ class MaintenanceFixture(Fixture):
             need(len(fences)==1 and not (receipt/"result").exists())
             before=self.rows()
             self.command("normal",expected=75);need(self.rows()==before)
-            self.run([str(self.manager/".local/bin/resource-submit"),"deploy","--label","fixture-ordinary",
-                      "--","/usr/bin/touch",str(self.root/"unexpected-child")],expected=75)
-            need(self.rows()==before and not (self.root/"unexpected-child").exists())
+            # Existing protected history may allow reservation, but no
+            # actual child may launch while the durable emergency remains.
+            r=subprocess.run([str(self.manager/".local/bin/resource-submit"),"deploy","--label","fixture-ordinary",
+                              "--min-free-gib","15","--disk-mib","128","--","/usr/bin/touch",str(self.root/"unexpected-child")],
+                             cwd=self.root,env=self.runtime,stdin=subprocess.DEVNULL,capture_output=True,timeout=35)
+            self.absent(r.stdout+r.stderr)
+            if r.returncode==75:
+                need(self.rows()==before)
+            else:
+                need(r.returncode==0)
+                denied=r.stdout.strip().decode();need(denied.isdigit() and denied not in before)
+                terminal=wait_for(lambda:(lambda row:row if "Done" in row.get("status",{}) else None)(self.rows().get(denied,{})))
+                need(terminal["status"]["Done"]["result"]=={"Failed":75})
+            after=self.rows()
+            need(all(after[i]==value for i,value in before.items()) and not (self.root/"unexpected-child").exists())
+            need(len(list(self.state.glob("resource-fixed-maintenance-*-emergency.json")))==1)
             self.stop()
             return {"ambiguous_cleanup_fenced":True,"ordinary_submission_held":True,"daemon_reaped":True}
         need(not fences)

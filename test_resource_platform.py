@@ -62,6 +62,21 @@ class PlatformTests(unittest.TestCase):
             ("/bin/ps", "-axo", "pid=,ppid=,pgid=,rss=,%cpu=,state=,lstart="),
         ])
 
+    def test_process_probe_excludes_only_reaped_direct_child(self):
+        host=platform.MacOSPlatform()
+        proc=Mock(pid=42,returncode=0)
+        proc.communicate.return_value=(f"41 1 41 R {_BIRTH}\n42 41 41 R {_BIRTH}\n43 41 41 R {_BIRTH}\n",None)
+        manager=Mock()
+        manager.__enter__=Mock(return_value=proc)
+        manager.__exit__=Mock(return_value=False)
+        with patch.object(platform.os,"getpid",return_value=41),patch.object(platform.subprocess,"Popen",return_value=manager):
+            self.assertEqual(set(host.process_rows_without_probe()),{41,43})
+            proc.communicate.assert_called_once_with(timeout=5)
+            proc.communicate.return_value=(f"41 1 41 R {_BIRTH}\n42 99 41 R {_BIRTH}\n",None)
+            with self.assertRaises(platform.ProbeError):host.process_rows_without_probe()
+            proc.returncode=1
+            with self.assertRaises(platform.ProbeError):host.process_rows_without_probe()
+
     def test_extra_disk_never_masks_protected_headroom_or_observation_failure(self):
         host = platform.MacOSPlatform("/Volumes/work", disk_usage=Mock(side_effect=[
             SimpleNamespace(free=9), SimpleNamespace(free=80),

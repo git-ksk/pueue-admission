@@ -134,7 +134,7 @@ class FixedMaintenance:
             raise reject()
 
     def no_children(self):
-        rows = self.rt.proc_table()
+        rows = self.rt.HOST.process_rows_without_probe()
         if os.getpid() not in rows: raise reject()
         owned = {os.getpid()}
         while True:
