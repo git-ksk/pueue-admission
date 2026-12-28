@@ -186,11 +186,11 @@ def command_for(args, login, view, review):
     raise Held("migration route held")
 
 
-def fixed_python():
+def fixed_python(path=Path("/opt/homebrew/bin/python3")):
     # Never resolve the manager interpreter through the caller's PATH/venv.
     # The source launcher is itself pinned to the package-supported CPython.
     package.target_ok()
-    path=Path("/opt/homebrew/bin/python3").resolve(strict=True)
+    path=path.resolve(strict=True)
     st=path.lstat()
     need(path==Path(sys.executable).resolve(strict=True) and stat.S_ISREG(st.st_mode)
          and st.st_uid in (0,os.getuid()) and not st.st_mode&0o022 and os.access(path,os.X_OK))

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -80,8 +81,13 @@ elif sys.argv[1:2]==["deploy"]:
         body=body.replace("LOCK_ID",repr(tuple(self.selection["lock"])))
         for name in ("resource-submit","resource-status","resource-guard","resource_park.py","resource-telemetry"):
             p=self.generation/name;p.write_text(body);p.chmod(0o700)
+        fixed_python=route.fixed_python
+        # Hosted regression uses setup-python; validate its own actual
+        # interpreter with the same checks. Only the native installed
+        # acceptance uses the default production Homebrew pin unmodified.
         for patcher in (patch.object(route.package,"verify_generation",return_value={"artifact_sha256":"5"*64,"revision":"4"*40}),
-                        patch.object(route.config,"load_config",return_value=self.cfg)):
+                        patch.object(route.config,"load_config",return_value=self.cfg),
+                        patch.object(route,"fixed_python",side_effect=lambda:fixed_python(Path(sys.executable)))):
             patcher.start();self.addCleanup(patcher.stop)
 
     def put(self,path,data):
