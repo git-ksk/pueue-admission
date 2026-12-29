@@ -171,14 +171,15 @@ release status and exact released assets are recorded in GitHub Releases.
 
 ## Unreleased v0.1.3 acceptance boundary
 
-This candidate follows the v0.1.2 release gate (#63–#65). Its exact scope is opt-in cooperative detached-worker lifecycle (#61), bounded orphan recovery (#67), bounded protected observation (#68), registration-index reliability (#69), atomic state publication (#70), and cooperative startup deadlines (#71). Unknown or arbitrary vendor-owned detached processes must still HOLD: no automatic adoption, signal, replay, lease deletion, or guarantee of third-party logger cleanup.
+This candidate follows the v0.1.2 release gate (#63–#65). Its exact scope is opt-in cooperative detached-worker lifecycle (#61), bounded orphan recovery (#67), bounded protected observation (#68), registration-index reliability (#69), atomic state publication (#70), cooperative startup deadlines (#71), and bounded protected dispatch with exact pre-release intent recovery (#73). Unknown or arbitrary vendor-owned detached processes must still HOLD: no automatic adoption, signal, replay, lease deletion, or guarantee of third-party logger cleanup.
 
-Require all of the following before treating the six issues as accepted:
+Require all of the following before treating the seven issues as accepted:
 
 - Full source regression and custody suites; existing isolated native checks, protected delivery and output, and actual direct/cooperative helper scenarios.
 - Two fresh locked orphan-recovery samples and synthetic protected history scaling, including the unchanged dispatcher tick budget and protected task observation at small and large history sizes. Observe-only timeouts and invalid receipts have fixed reasons and do not authorize retries.
 - Registration-index boundary and accepted-history recovery tests, including failures before/after publication and preservation of unrelated histories and the registration journal. State publication fault/cleanup tests must preserve the existing fence on uncertain writes.
 - Deterministic cooperative startup boundary tests for all phases and the overall budget, delayed worker/proof success, malformed or conflicting markers, and timely durable readiness before main launch. Direct-helper behavior must remain compatible.
+- Protected dispatch and pre-release intent recovery with 38 and 100 authenticated history rows under the actual unchanged eight-second tick, bounded full observations and no enqueue in the recovery tick. Verify same native ID on the following normal tick, stale/changed authority, deadline and before/after release failures, and a real isolated native recovery scenario. No repair of an unknown or already-released intent.
 - Exact v0.1.2 → v0.1.3 compatible package acceptance retaining queue, custody and history. Verify the prior release tag and its source tree; the hosted test builds from pinned source revisions and pinned wheels. For local release acceptance, verify the actual published v0.1.2 ZIP's checksum and source manifest against that tagged tree, including the embedded revision, and build the candidate from its exact reviewed commit and the pinned wheels.
 
 Independent review, isolated acceptance, public release and a controlled live update remain separate gates. No live update is implied by isolated acceptance or a release tag.

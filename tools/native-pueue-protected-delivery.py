@@ -204,6 +204,23 @@ def parked(q):
     scan(q)
 
 
+def recover_pre_release(q):
+    setup(q)
+    ident=generic(q,request=REQUEST);row=q.status(ident,"Stashed");token=native_token(row)
+    flag=q.root/"fixture-stop-before-release";private_file(flag,b"stop\n")
+    tick(q,75)
+    require(P["rec"](q,ident)["phase"]=="dispatching","interrupted intent not held")
+    require(q.tasks()[ident]==row and not (q.root/"envelopes"/(token+".release")).exists(),"interrupted intent released")
+    flag.unlink()
+    require(tick(q)=="" and P["rec"](q,ident)["phase"]=="parked","exact pre-release intent not recovered")
+    require(q.tasks()[ident]==row and len(q.tasks())==1 and not (q.root/"executions.txt").exists(),"recovery tick enqueued or added")
+    require(tick(q)==ident,"normal next tick did not dispatch same native ID")
+    token,result=terminal(q,ident)
+    require(generic(q,request=REQUEST)==ident and len(q.tasks())==1,"recovery duplicated registration")
+    require((q.root/"executions.txt").read_bytes()==b"executed\n","recovery replayed payload")
+    replay(q,ident,token,result);scan(q)
+
+
 def lost(q,case):
     setup(q)
     if case=="add":
@@ -719,7 +736,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
     a=p.parse_args()
     scenarios=(("direct",direct),("parked rotation",parked),("legacy collision",legacy_collision),("lost add",lambda q:lost(q,"add")),
-               ("lost enqueue",lambda q:lost(q,"enqueue")),("lost direct enqueue",lambda q:lost(q,"direct")),
+               ("lost enqueue",lambda q:lost(q,"enqueue")),("pre-release intent recovery",recover_pre_release),("lost direct enqueue",lambda q:lost(q,"direct")),
                ("readonly",readonly),("deploy success",lambda q:deploy(q,"success")),
                ("deploy failure",lambda q:deploy(q,"failure")),("deploy drift",lambda q:deploy(q,"drift")),
                ("parallel success",parallel),("parallel primary ending",lambda q:parallel(q,True)),

@@ -77,6 +77,23 @@ cannot be accepted at that capacity. Larger histories outside the legacy
 migration reader's 4 MiB budget remain an offline migration HOLD; do not
 delete evidence to make them fit.
 
+The protected dispatcher uses two independently authenticated selection reads
+within the existing eight-second tick. If too little time remains to begin
+the durable phase change it reports `WAIT budget-before-phase` without
+writing a dispatch intent. It verifies the exact current native row, registry,
+custody and authority before release, without re-projecting the entire
+history per record. A fixed stage name can accompany a tick timeout.
+
+A protected `dispatching` record is still a fence. Automatic recovery is
+limited to one exact unscheduled, authenticated native stash with matching
+registration and two independent current observations that establish no
+release, invocation, entry, claim, diagnostic, lease or outcome evidence.
+Only its phase changes back to `parked` (`WAIT pre-release-intent-recovered`);
+that tick does not add or enqueue anything. The next ordinary tick must
+select the same accepted native ID with fresh admission. Any release witness,
+unknown evidence, changed authority or raw legacy dispatch intent remains
+HOLD, even if the native task looks stashed. Do not manually replay it.
+
 Use a new non-secret stable ID per logical operation. Save it before
 calling. A numeric response identifies the accepted native task. Retry
 only an identical keyed call after timeout or lost acknowledgement.

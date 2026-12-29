@@ -110,12 +110,90 @@ class _DispatchCustody:
             if not hmac.compare_digest(key,self._bytes(self.provider.decrypt_key(self.scope,ref))):
                 raise reject()
 
+    def witness(self):
+        self._check(self.scope)
+        self.reconfirm()
+        def material(value):
+            if value is None:return None
+            return (value.key_id,value.version,hashlib.sha256(value.key).digest())
+        return (material(self._identity),material(self._current),
+                tuple(sorted((ref.key_id,ref.version,hashlib.sha256(key).digest())
+                             for ref,key in self._refs.items())))
+
     def close(self):
         self.active=False
         self._identity=self._current=None
         self._refs.clear()
         self.provider=None
         self.gate=None
+
+
+def _dispatch_digest(value):
+    # In-memory exact typed witness only, never emitted or persisted.
+    return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(",",":"),
+                                      ensure_ascii=True,allow_nan=False).encode("ascii")).digest()
+
+
+class _DispatchObservation:
+    """One authenticated read, not a launch permit or durable cache."""
+    def __init__(self,transport,gate,controller,state,evidence):
+        self.transport=transport;self.gate=gate;self.controller=controller
+        self.owner=(os.getpid(),threading.get_ident())
+        self.state=state;self.evidence=evidence
+
+    def check(self):
+        import resource_park as park
+        if self.owner!=(os.getpid(),threading.get_ident()) or self.evidence is None:raise reject()
+        if park.dispatch_lock_pin(self.gate,self.controller)!=self.evidence["lock"]:raise reject()
+
+    def fingerprint(self,row):
+        self.check()
+        ident=str(row.get("id"))
+        if self.state["tasks"].get(ident) is not row:raise reject()
+        if ident not in self.evidence["rows"]:
+            if row.get("_source_opaque") or row.get("_protected_delivery"):raise reject()
+            return self.transport.ad.command_digest(row)
+        bound,digest,contract,witness=self.evidence["rows"][ident]
+        if _dispatch_digest(row)!=witness:raise reject()
+        return digest
+
+    def target(self,ident,record,phase):
+        self.check()
+        row=self.state["tasks"].get(ident)
+        if row is None or ident not in self.evidence["rows"]:raise reject()
+        bound,digest,contract,_=self.evidence["rows"][ident]
+        ctx=bound.context
+        if (self.fingerprint(row)!=digest or ctx.route!="park" or set(record)!={
+                "id","version","phase","authorized","fingerprint","token","created",
+                "task_created_at","request_id","request_hash"}
+                or record["phase"]!=phase or type(record["version"]) is not int
+                or record["version"]!=2 or record["authorized"] is not True
+                or record["id"]!=ident or record["token"]!=bound.token
+                or record["task_created_at"]!=bound.native.created_at
+                or record["request_id"]!=ctx.request_alias or record["request_hash"]!=contract
+                or record["fingerprint"]!=digest or row["status"]!={"Stashed":{"enqueue_at":None}}):
+            raise reject()
+        return _DispatchTarget(self.transport,self.gate,self.controller,self.evidence,bound,record)
+
+
+class _DispatchTarget:
+    """Single-use same-lock witness. Contains no projected plaintext or keys."""
+    def __init__(self,transport,gate,controller,evidence,bound,record):
+        self.transport=transport;self.gate=gate;self.controller=controller
+        self.owner=(os.getpid(),threading.get_ident());self.bound=bound
+        self.record=dict(record);self.used=False
+        self.pin=tuple(evidence[key] for key in ("lock","raw","metadata","custody"))
+
+    def check(self):
+        import resource_park as park
+        if (self.owner!=(os.getpid(),threading.get_ident())
+                or park.dispatch_lock_pin(self.gate,self.controller)!=self.pin[0]):
+            raise reject()
+
+    def take(self):
+        self.check()
+        if self.used:raise reject()
+        self.used=True
 
 
 class NativeDelivery:
@@ -528,7 +606,7 @@ class NativeDelivery:
             self.validate_payload(payload,bound.context)
         return bound,payload
 
-    def _snapshot(self,raw,lane=None):
+    def _snapshot(self,raw,lane=None,*,evidence=None):
         rows={}
         self.token_inventory(raw)
         known={}
@@ -556,6 +634,10 @@ class NativeDelivery:
                          "_protected_delivery":bound.token,"_protected_route":bound.context.route,
                          "_protected_info":(bound.context.kind,bound.token,bound.context.disk_mib,bound.context.floor_gib),
                          "_source_opaque":bound.token}
+            if evidence is not None:
+                if lane is None:raise reject()
+                value=rows[ident]
+                evidence[ident]=(bound,lane.fingerprint(value),lane.request_digest(bound.context),_dispatch_digest(value))
         return {**raw,"tasks":rows}
 
     def _snapshot_metadata_pin(self):
@@ -582,24 +664,119 @@ class NativeDelivery:
                 captured.append((identity(before,False),tuple(values)))
         return tuple(captured)
 
-    def _scoped_snapshot(self,raw):
+    def _scoped_snapshot(self,raw,*,evidence=None):
         # Observational only: create a new lane and verified history scope for
         # EACH snapshot. Never cache this across add/bind/registry writes.
         self._reconfirm_dispatch()
         pin=self._snapshot_metadata_pin()
         has_history=bool(pin[0][1] or pin[1][1] or pin[2][1])
         if not has_history:
-            result=self._snapshot(raw)
+            result=self._snapshot(raw,evidence=None if evidence is None else evidence["rows"])
         else:
             lane=self.lane()
             with lane.snapshot_generation():
-                result=self._snapshot(raw,lane)
+                result=self._snapshot(raw,lane,evidence=None if evidence is None else evidence["rows"])
         # Reauthenticate global manager proof after the pass, and compare exact
         # relevant directory/file identities. Custody/key drift must not escape.
         if has_history:self.lane()._current()
         if self._snapshot_metadata_pin()!=pin:raise reject()
         self._reconfirm_dispatch()
+        if evidence is not None:
+            evidence.update(raw=_dispatch_digest(raw),metadata=pin,custody=self._dispatch_custody.witness())
         return result
+
+    def capture_dispatch(self,gate,controller):
+        import resource_park as park
+        evidence={"lock":park.dispatch_lock_pin(gate,controller),"rows":{}}
+        # New full authenticated snapshot each time; drop lane/key view before
+        # the caller changes any persistent record.
+        with self.dispatch_read_scope(gate):
+            state=self._scoped_snapshot(self.raw(),evidence=evidence)
+        result=_DispatchObservation(self,gate,controller,state,evidence)
+        result.check()
+        return result
+
+    def _recheck_dispatch_keys(self,witness):
+        def material(value):
+            if type(value) is not KeyMaterial or type(value.key) is not bytes or len(value.key)!=32:raise reject()
+            KeyRef(value.key_id,value.version).record()
+            return (value.key_id,value.version,hashlib.sha256(value.key).digest())
+        identity,current,refs=witness
+        if identity is None or current is None:raise reject()
+        if material(self.provider.identity(self.scope))!=identity:raise reject()
+        if material(self.provider.current_encrypt_key(self.scope))!=current:raise reject()
+        for key,version,value in refs:
+            fresh=self.provider.decrypt_key(self.scope,KeyRef(key,version))
+            if type(fresh) is not bytes or len(fresh)!=32 or not hmac.compare_digest(hashlib.sha256(fresh).digest(),value):
+                raise reject()
+
+    def recheck_dispatch_target(self,target,*,released=False):
+        if target.transport is not self:raise reject()
+        view=self._dispatch_custody
+        if view is not None:
+            if released or view.gate is not target.gate:raise reject()
+            view._check(self.scope)
+        target.check();self.rt.ensure_current_config();self.endpoint.verify()
+        lock,raw_pin,metadata,custody=target.pin
+        raw=self.raw();native=target.bound.native
+        if _dispatch_digest(raw)!=raw_pin or self.token_inventory(raw).get(native.token)!=[
+                (native.task_id,native.created_at,True)]:raise reject()
+        row=raw["tasks"][native.task_id]
+        if row["status"]!={"Stashed":{"enqueue_at":None}} or self.binding(native.task_id,row)[0]!=native:raise reject()
+        def metadata_check():
+            fresh=self._snapshot_metadata_pin()
+            if released:
+                # Only the exact target release file may have appeared since
+                # the authenticated read; verify its signature separately.
+                name=native.token+".release"
+                if sum(n==name for n,_ in fresh[0][1])!=1:raise reject()
+                without=((fresh[0][0],tuple(item for item in fresh[0][1] if item[0]!=name)),*fresh[1:])
+            else:without=fresh
+            if without!=metadata:raise reject()
+            return fresh
+        before=metadata_check()
+        self._recheck_dispatch_keys(custody)
+        if not released:self.assert_unreleased_registration(native.token)
+        else:
+            # Fresh key view for this verification alone, after the release
+            # transaction's own view has closed. No state mutation here.
+            with self.dispatch_read_scope(target.gate):
+                self.lane().verify_release(target.bound)
+                self._reconfirm_dispatch()
+            self._recheck_dispatch_keys(custody)
+            if metadata_check()!=before or _dispatch_digest(self.raw())!=raw_pin:raise reject()
+        target.check()
+        return raw
+
+    def recheck_raw_dispatch(self,ident,raw_pin):
+        self.rt.ensure_current_config()
+        raw=self.raw()
+        if _dispatch_digest(raw)!=raw_pin or self.candidate(raw["tasks"][ident]):raise reject()
+
+    def release_dispatch_target(self,target,record,registry_fence):
+        # A target witness cannot be reused, even if a check or publication
+        # fails. A new tick can only recover a provably never-released intent.
+        target.take()
+        if _dispatch_digest(record)!=_dispatch_digest({**target.record,"phase":"dispatching"}):raise reject()
+        raw=self.recheck_dispatch_target(target)
+        ident=target.bound.native.task_id
+        with self.dispatch_read_scope(target.gate):
+            lane=self.lane()
+            with lane.snapshot_generation():
+                bound,payload=self._inspect_row(ident,raw["tasks"][ident],lane)
+                words=shlex.join(self.virtual(bound.token,bound.context,payload))
+                projected={**raw["tasks"][ident],"command":words,"original_command":words,
+                           "path":os.fsdecode(payload.cwd)}
+                if bound!=target.bound:raise reject()
+                self.park_record(record,bound,projected,("dispatching",),lane=lane)
+            self._reconfirm_dispatch()
+        # One independent key view for the release transaction itself; it
+        # closes before the independent post-release proof and native enqueue.
+        def fence(released):
+            registry_fence()
+            self.recheck_dispatch_target(target,released=released)
+            registry_fence()
+        return self.release(bound.native,bound.context,dispatch_fence=fence,dispatch_gate=target.gate)
 
     def snapshot(self,raw=None):
         raw=self.raw() if raw is None else raw
@@ -751,18 +928,26 @@ class NativeDelivery:
         if argv!=expected:raise reject()
         return self.add(token,self.ctx,self.payload).task_id
 
-    def release(self,native,ctx):
-        self.rt.ensure_current_config()
-        fresh,_=self.native(self.raw(),native.token,ctx,"Stashed")
-        if fresh!=native:raise reject()
-        bound=ManagedAttempt(native,ctx)
-        self.pre_release(bound)
-        self._reconfirm_dispatch()
-        with self.authorize("release",bound):self.lane().authorize_release(bound)
-        # Cached inspection never authorizes a native enqueue. Fresh custody
-        # checks also detect a lock/rotation after durable release; retain
-        # existing uncertainty fences on any mismatch, never replay.
-        self._reconfirm_dispatch()
+    def release(self,native,ctx,*,dispatch_fence=None,dispatch_gate=None):
+        if (dispatch_fence is None)!=(dispatch_gate is None):raise reject()
+        if dispatch_gate is not None and ctx.route!="park":raise reject()
+        # Existing direct routes preserve their prior behavior. A protected
+        # parked release has an operation-local key view, not a mutation-
+        # spanning authenticated history snapshot.
+        scope=self.dispatch_read_scope(dispatch_gate) if dispatch_gate is not None else contextlib.nullcontext()
+        with scope:
+            self.rt.ensure_current_config()
+            fresh,_=self.native(self.raw(),native.token,ctx,"Stashed")
+            if fresh!=native:raise reject()
+            bound=ManagedAttempt(native,ctx)
+            self.pre_release(bound)
+            self._reconfirm_dispatch()
+            if dispatch_fence is not None:dispatch_fence(False)
+            with self.authorize("release",bound):self.lane().authorize_release(bound)
+            # Fresh provider checks detect a lock/rotation after the durable
+            # release. Never replay an uncertain or already released attempt.
+            self._reconfirm_dispatch()
+        if dispatch_fence is not None:dispatch_fence(True)
         self.endpoint.call(["enqueue",native.task_id])
         self.after_enqueue()
         if ctx.route!="park":
@@ -774,8 +959,8 @@ class NativeDelivery:
 
     def pre_release(self,bound):pass
 
-    def park_record(self,record,bound,row,phases):
-        ctx=bound.context;lane=self.lane()
+    def park_record(self,record,bound,row,phases,*,lane=None):
+        ctx=bound.context;lane=lane or self.lane()
         if (ctx.route!="park" or record.get("phase") not in phases or record.get("authorized") is not True
                 or record.get("token")!=bound.token or record.get("id")!=bound.native.task_id
                 or record.get("task_created_at")!=bound.native.created_at

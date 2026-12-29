@@ -217,10 +217,10 @@ class SnapshotTests(unittest.TestCase):
                     self.assertIsNotNone(gate.fd)
                     self.assertIsNone(t._dispatch_custody)
                     observations.append("recovery")
-                def snapshot(records):
-                    self.assertIsNotNone(t._dispatch_custody)
+                def inspect(transport,gate,controller,records,deadline,report):
+                    self.assertIs(transport,t)
+                    self.assertIsNone(t._dispatch_custody)
                     observations.append("inspect")
-                    return {"tasks":{}}
                 records={"1":{"phase":"parked"}} if parked else {}
                 with patch.object(rt,"SOURCE_DELIVERY",t),patch.object(rt,"lock"), \
                      patch.object(rt,"Gate"),patch.object(rt,"ensure_current_config"), \
@@ -229,7 +229,7 @@ class SnapshotTests(unittest.TestCase):
                      patch.object(park,"tick_budget"),patch.object(park,"journal_exists",return_value=False), \
                      patch.object(park.markers,"present",return_value=False),patch.object(park,"read",return_value=records), \
                      patch.object(park.recovery,"recover_locked",side_effect=recovery), \
-                     patch.object(park,"reconciled_snapshot",side_effect=snapshot):
+                     patch.object(park,"_protected_tick",side_effect=inspect):
                     self.assertIsNone(park.tick())
                 self.assertEqual(observations,["recovery","inspect"] if parked else ["recovery"])
                 self.assertIsNone(t._dispatch_custody)

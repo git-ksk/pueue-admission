@@ -4,7 +4,7 @@ Resource-aware admission control for local development and coding agents, built 
 
 **v0.1.1 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
-The unreleased v0.1.3 candidate follows v0.1.2 acceptance: opt-in cooperative helper lifecycle (#61), bounded two-sample orphan recovery (#67), protected task observation (#68), bounded registration index (#69), atomic state publication (#70), and bounded cooperative startup phases (#71). Unverified third-party detached processes still HOLD. This development branch is not publication or live-update evidence.
+The unreleased v0.1.3 candidate follows v0.1.2 acceptance: opt-in cooperative helper lifecycle (#61), bounded two-sample orphan recovery (#67), protected task observation (#68), bounded registration index (#69), atomic state publication (#70), bounded cooperative startup phases (#71), and bounded protected dispatch with exact pre-release intent recovery (#73). Unverified third-party detached processes still HOLD. This development branch is not publication or live-update evidence.
 
 ## Architecture
 
