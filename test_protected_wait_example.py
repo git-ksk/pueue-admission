@@ -2,10 +2,13 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
+import pwd
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -27,10 +30,20 @@ class ProtectedWaitExample(unittest.TestCase):
         self.assertIsNotNone(match)
         return compile(match[1],"operator-guide-protected-wait","exec")
 
-    def evaluate(self,response,*,task_id="7",passed=False,invoked=True):
+    def evaluate(self,response,*,task_id="7",passed=False,invoked=True,
+                 uid=None,euid=None,login_record=None):
         out,err=io.StringIO(),io.StringIO()
         kwargs={"side_effect":response} if isinstance(response,Exception) else {"return_value":response}
-        with patch.object(sys,"argv",["-",task_id]),patch.object(Path,"home",return_value=self.login), \
+        actual_uid=os.getuid()
+        user_id=actual_uid if uid is None else uid
+        effective_id=actual_uid if euid is None else euid
+        record=SimpleNamespace(pw_dir=str(self.login)) if login_record is None else login_record
+        lookup={"side_effect":record} if isinstance(record,Exception) else {"return_value":record}
+        # The manager HOME deliberately differs from the login home, even
+        # for successful observations. No executable may be selected from it.
+        with patch.object(sys,"argv",["-",task_id]),patch.dict(os.environ,{"HOME":str(self.manager)}), \
+             patch.object(os,"getuid",return_value=user_id),patch.object(os,"geteuid",return_value=effective_id), \
+             patch.object(pwd,"getpwuid",**lookup), \
              patch.object(subprocess,"run",**kwargs) as observe,redirect_stdout(out),redirect_stderr(err):
             with self.assertRaises(SystemExit) as stopped:
                 exec(self.program(),{"__name__":"__main__"})
@@ -98,6 +111,20 @@ class ProtectedWaitExample(unittest.TestCase):
             child.assert_called_once()
         self.assertEqual((code,out,err),(75,"","HOLD: observation OBSERVER_TIMEOUT\n"))
         self.evaluate(subprocess.CompletedProcess([],code,out.encode(),err.encode()))
+
+    def test_login_home_lookup_or_identity_failure_never_invokes_observer(self):
+        for kwargs in ({"uid":0,"euid":0},{"euid":os.getuid()+1},
+                       {"login_record":KeyError("private lookup failure")},
+                       {"login_record":OSError("private lookup failure")},
+                       {"login_record":SimpleNamespace(pw_dir="relative")},
+                       {"login_record":SimpleNamespace(pw_dir="/")},
+                       {"login_record":SimpleNamespace(pw_dir=str(self.login/"missing"))}):
+            with self.subTest(kwargs=kwargs):self.evaluate(None,invoked=False,**kwargs)
+        alias=self.root/"login-alias";alias.symlink_to(self.login)
+        self.evaluate(None,invoked=False,login_record=SimpleNamespace(pw_dir=str(alias)))
+        self.login.chmod(0o777)
+        try:self.evaluate(None,invoked=False)
+        finally:self.login.chmod(0o700)
 
     def test_malformed_expected_id_never_invokes_observer(self):
         for ident in ("","07","7;command","７","123456789012345678901"):

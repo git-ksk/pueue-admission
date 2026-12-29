@@ -329,13 +329,18 @@ from the observation itself). A caller can use the following as a single
 success check. The example's exit 0 is PASS; exit 1 is HOLD, meaning success
 was not established. HOLD is not permission to resubmit or to clear a fence.
 The 30-second observation timeout is a caller-side bound, not a job timeout.
+The example selects the installed facade from the owner login home, not
+from an overridden `HOME` (such as the protected manager home).
 
 <!-- protected-wait-success-example -->
 ```sh
 /opt/homebrew/bin/python3 - "${PROTECTED_TASK_ID-}" <<'PY'
 import json
+import os
 from pathlib import Path
+import pwd
 import re
+import stat
 import subprocess
 import sys
 
@@ -356,7 +361,16 @@ if len(sys.argv) != 2 or re.fullmatch(r"(?:0|[1-9][0-9]{0,19})", sys.argv[1], re
     hold()
 task_id = sys.argv[1]
 try:
-    route = Path.home() / ".local" / "bin" / "resource-migration-route"
+    uid = os.getuid()
+    if uid == 0 or uid != os.geteuid():
+        hold()
+    login = Path(pwd.getpwuid(uid).pw_dir)
+    if not login.is_absolute() or login == Path("/") or login.resolve(strict=True) != login:
+        hold()
+    info = login.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+        hold()
+    route = login / ".local" / "bin" / "resource-migration-route"
     observed = subprocess.run(
         [str(route), "observe", "protected", "wait", task_id],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -374,7 +388,7 @@ try:
     }
     if type(receipt) is not dict or receipt != expected or type(receipt["payload_exit_code"]) is not int:
         hold()
-except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, RecursionError):
+except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
     hold()
 print("PASS: protected success observed")
 raise SystemExit(0)
