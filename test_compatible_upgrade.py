@@ -106,8 +106,10 @@ class UpgradeTests(unittest.TestCase):
             if isinstance(source,str) and source.startswith(".pending-") and kwargs.get("src_dir_fd") is not None:
                 raise PermissionError("synthetic inactive generation rename failure")
             return real(source,destination,**kwargs)
-        with patch.object(pkg.os,"rename",side_effect=rename):
-            with self.assertRaises(PermissionError):self.phase("switch")
+        with patch.object(pkg.os,"rename",side_effect=rename) as renamed:
+            with self.assertRaisesRegex(ValueError,"^compatible protected update held; inspect selector and progress$"):
+                self.phase("switch")
+            renamed.assert_called_once()
         self.assertEqual(self.selector.read_bytes(),self.old_selection)
         self.assertEqual((self.manager/".local/bin").resolve(),self.old)
         self.assertFalse(self.progress.exists())
