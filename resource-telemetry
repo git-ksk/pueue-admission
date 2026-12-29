@@ -254,9 +254,43 @@ def report(root):
         latest=c.execute('SELECT * FROM host ORDER BY ts DESC LIMIT 1').fetchone()
         observed=freshness(latest,time.time())
         prev=c.execute('SELECT * FROM host WHERE ts<? ORDER BY ts DESC LIMIT 1',(latest['ts']-60,)).fetchone() if observed['sample_state']!='unknown' else None
-        groups=[dict(r) for r in c.execute("""SELECT class,count(*) AS jobs,sum(result='Success') AS successes,avg(CASE WHEN ended IS NOT NULL THEN ended-started END) AS mean_wrapper_seconds,avg(started-enqueued) AS mean_queue_seconds,avg(payload_first-started) AS mean_observed_admission_seconds FROM jobs GROUP BY class ORDER BY class""")]
+        # Accept only stored numeric Unix timestamps from epoch 0 through
+        # the last representable year (9999). Bounded nonnegative endpoints
+        # and ordering also prove finite differences. Each pair stands on
+        # its own evidence; no missing timestamp is inferred from another.
+        groups=[dict(r) for r in c.execute("""
+            WITH valid_times AS (
+                SELECT *,
+                    CASE WHEN typeof(created) IN ('integer','real') AND created>=0 AND created<253402300800 THEN created END AS valid_created,
+                    CASE WHEN typeof(enqueued) IN ('integer','real') AND enqueued>=0 AND enqueued<253402300800 THEN enqueued END AS valid_enqueued,
+                    CASE WHEN typeof(started) IN ('integer','real') AND started>=0 AND started<253402300800 THEN started END AS valid_started
+                FROM jobs
+            ), intervals AS (
+                SELECT *,
+                    CASE WHEN valid_enqueued>=valid_created THEN valid_enqueued-valid_created END AS created_to_enqueue,
+                    CASE WHEN valid_started>=valid_created THEN valid_started-valid_created END AS created_to_wrapper_start,
+                    CASE WHEN valid_started>=valid_enqueued THEN valid_started-valid_enqueued END AS native_queue
+                FROM valid_times
+            )
+            SELECT class,count(*) AS jobs,sum(result='Success') AS successes,
+                avg(CASE WHEN ended IS NOT NULL THEN ended-started END) AS mean_wrapper_seconds,
+                avg(native_queue) AS mean_queue_seconds,count(native_queue) AS native_queue_samples,
+                avg(created_to_enqueue) AS mean_created_to_enqueue_seconds,count(created_to_enqueue) AS created_to_enqueue_samples,
+                avg(created_to_wrapper_start) AS mean_created_to_wrapper_start_seconds,count(created_to_wrapper_start) AS created_to_wrapper_start_samples,
+                avg(payload_first-started) AS mean_observed_admission_seconds
+            FROM intervals GROUP BY class ORDER BY class
+        """)]
         running=[dict(r) for r in c.execute("""SELECT j.task_id,j.class,MAX(s.rss_bytes) AS sampled_peak_rss_bytes,MAX(s.cpu_pct) AS sampled_peak_cpu_pct,COUNT(s.ts) AS samples FROM jobs j LEFT JOIN samples s ON j.key=s.key WHERE j.status='Running' GROUP BY j.key""")]
-        return {**observed,'host':dict(latest) if latest else None,'host_samples':c.execute('SELECT count(*) FROM host').fetchone()[0],'swap_mib_per_min':(latest['swap_mib']-prev['swap_mib'])*60/(latest['ts']-prev['ts']) if prev else None,'classes':groups,'running':running,'workload_profiles':[dict(r) for r in c.execute("""WITH peaks AS (SELECT key,MAX(rss_bytes) AS rss,MAX(cpu_pct) AS cpu,COUNT(*) AS samples FROM samples GROUP BY key) SELECT j.class,substr(j.repo_hash,1,12) AS repo,substr(j.command_hash,1,12) AS workload,COUNT(*) AS completed_sampled_runs,MAX(p.rss) AS max_sampled_rss_bytes,MAX(p.cpu) AS max_sampled_cpu_pct,MIN(p.samples) AS min_samples_per_run,AVG(j.ended-j.started) AS mean_wrapper_seconds FROM jobs j JOIN peaks p ON j.key=p.key WHERE j.result='Success' GROUP BY j.class,j.repo_hash,j.command_hash ORDER BY completed_sampled_runs DESC LIMIT 30""")],'note':'RSS sums shared pages; CPU is ps sampled percent; short jobs may lack payload samples; host disk and swap are not attributed to individual jobs; free disk is the protected Data volume or the lower reading when a second volume is configured.'}
+        profiles=[dict(r) for r in c.execute("""WITH peaks AS (SELECT key,MAX(rss_bytes) AS rss,MAX(cpu_pct) AS cpu,COUNT(*) AS samples FROM samples GROUP BY key) SELECT j.class,substr(j.repo_hash,1,12) AS repo,substr(j.command_hash,1,12) AS workload,COUNT(*) AS completed_sampled_runs,MAX(p.rss) AS max_sampled_rss_bytes,MAX(p.cpu) AS max_sampled_cpu_pct,MIN(p.samples) AS min_samples_per_run,AVG(j.ended-j.started) AS mean_wrapper_seconds FROM jobs j JOIN peaks p ON j.key=p.key WHERE j.result='Success' GROUP BY j.class,j.repo_hash,j.command_hash ORDER BY completed_sampled_runs DESC LIMIT 30""")]
+        # Preserve the legacy timing formulas and all finite results. A
+        # corrupt historical timestamp can otherwise make their SQL average
+        # infinite, which is not a JSON number.
+        for rows,fields in ((groups,("mean_wrapper_seconds","mean_observed_admission_seconds")),
+                            (profiles,("mean_wrapper_seconds",))):
+            for row in rows:
+                for field in fields:
+                    if isinstance(row[field],float) and not math.isfinite(row[field]):row[field]=None
+        return {**observed,'host':dict(latest) if latest else None,'host_samples':c.execute('SELECT count(*) FROM host').fetchone()[0],'swap_mib_per_min':(latest['swap_mib']-prev['swap_mib'])*60/(latest['ts']-prev['ts']) if prev else None,'classes':groups,'running':running,'workload_profiles':profiles,'note':'RSS sums shared pages; CPU is ps sampled percent; short jobs may lack payload samples; host disk and swap are not attributed to individual jobs; free disk is the protected Data volume or the lower reading when a second volume is configured.'}
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser();p.add_argument('action',choices=['collect','report']);p.add_argument('--root',type=pathlib.Path,default=ROOT);a=p.parse_args()

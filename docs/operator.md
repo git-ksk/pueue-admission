@@ -274,6 +274,27 @@ Telemetry retains its historical observation parser. Legacy helpers still
 have migration callers and remain installed. See [release gates](releasing.md).
 
 
+## Queue timing in telemetry
+
+The class report uses each retained job once (the existing retention window).
+All three averages are independently paired intervals in seconds:
+
+- `mean_queue_seconds` / `native_queue_samples`: native actual
+  `enqueued_at` to wrapper `start`, as before.
+- `mean_created_to_enqueue_seconds` / `created_to_enqueue_samples`: native
+  `created_at` to actual `enqueued_at`, including time spent parked. This
+  is creation-to-enqueue, not a measurement of only the parked phase.
+- `mean_created_to_wrapper_start_seconds` /
+  `created_to_wrapper_start_samples`: native `created_at` to wrapper
+  `start`, not payload start.
+
+Counts are jobs with two valid, ordered timestamps for that particular
+interval, not host samples. They can differ for partly observed jobs.
+An unavailable or invalid interval is excluded; when no valid job has
+that interval, the mean is `null` and the count is zero. A measured zero
+is included. A scheduled stash timestamp, observation time or payload
+measurement does not substitute for an actual native boundary.
+
 ## Observing a v2 payload result independently of cleanup (#40)
 
 `resource-status --task <native-task-id>` (or with `--json`) reports an
