@@ -84,6 +84,26 @@ writing a dispatch intent. It verifies the exact current native row, registry,
 custody and authority before release, without re-projecting the entire
 history per record. A fixed stage name can accompany a tick timeout.
 
+If a protected submission was durably registered but interrupted during
+final confirmation or journal retirement, the dispatcher can retire only
+that exact fully committed journal. It authenticates the original intent,
+record, index, protected payload binding and fingerprint; the task must
+still be the unique unscheduled stash with no release or execution
+witness. A frozen manager, conflicting reconciliation, unresolved lease,
+ambiguous record or changed custody remains HOLD. The retirement tick
+does not release, enqueue, repair any registry entry or add a task. The
+next normal tick can independently select that same native ID. Existing
+owner-ID reconciliation remains necessary for any incomplete registration.
+
+Global resource status includes `pending_registration` only when a
+registration journal is observed or unreadable. Its age in seconds may
+be unknown. An exact fully authenticated committed observation can show
+the native ID and `PENDING_COMMITTED_OBSERVED`; otherwise it reports
+`PENDING_UNVERIFIED` with no native ID. These are observations, not
+permission to replay. No request ID, alias, payload or local path is
+included in this diagnostic. A failed retirement or durability check is
+HOLD; never retry a submission under a new ID.
+
 For an eligible parked task, status may show the last observed dispatcher
 reason and its time, such as `GROUP_RESERVED`, `REPOSITORY_CONFLICT`,
 `EXCLUSIVE_WORKLOAD`, or `DISK_RESERVE`. These are last verified decisions,

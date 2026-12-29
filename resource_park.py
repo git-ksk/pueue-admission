@@ -1,7 +1,7 @@
 """Explicit pilot intake and one-shot dispatcher for cooperative Pueue jobs.
 No restart command, no queue reset, no automatically adopted manual stashes.
 """
-import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib,threading
+import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib,threading,datetime
 import resource_runtime as rt, resource_admission as ad, resource_dispatch as dispatch
 import resource_markers as markers
 import resource_recovery as recovery
@@ -509,6 +509,146 @@ def _persist_held_plan(records,pin,changes):
  if _exact_dispatch(read())!=_exact_dispatch({**records,**changes}):raise rt.Deferred('dispatch reconciliation changed')
  JOURNAL.unlink();sync_state()
 
+def _registration_witness(transport=None):
+ # Exactly one owner-private journal and its bytes. Do not expose aliases
+ # or hashes, or infer absence from a changed/unreadable inode.
+ from resource_package import private_file,strict_json
+ pin=rt.observation_identity(REGISTRATION.lstat())
+ raw=private_file(REGISTRATION,4096,mode=0o600) if transport is None else transport.endpoint.private(REGISTRATION,4096)
+ if rt.observation_identity(REGISTRATION.lstat())!=pin:raise rt.Deferred('registration intent changed')
+ intent=strict_json(raw)
+ now=time.time()
+ if (type(intent) is not dict or set(intent)!={'phase','token','class','group','created','payload_hash','request_id'}
+     or intent['phase']!='registering' or not _index_matches(_INDEX_TOKEN,intent['token'])
+     or type(intent['class']) is not str or intent['class'] not in ad.DURABLE
+     or intent['group']!=ad.GROUP[intent['class']]
+     or type(intent['created']) not in (int,float) or not 0<intent['created']<=now
+     or not all(_index_matches(_INDEX_HASH,intent[k]) for k in ('payload_hash','request_id'))):
+  raise rt.Deferred('invalid registration intent')
+ return intent,raw,pin
+
+def _registration_recovery_fence():
+ # Unlike dispatch, this path requires the journal. No unrelated lease
+ # recovery is attempted, even when a committed target is available.
+ rt.ensure_current_config();rt.check_emergency()
+ if not rt.INSTALLED or markers.present(FREEZE) or journal_exists() or rt.lease_names():
+  raise rt.Deferred('registration recovery authority held')
+
+def _committed_registration_record(intent,records):
+ if any(r['phase']=='dispatching' for r in records.values()):raise rt.Deferred('registration recovery authority held')
+ matches=[(i,r) for i,r in records.items() if r.get('token')==intent['token'] or r.get('request_id')==intent['request_id']]
+ if len(matches)!=1:raise rt.Deferred('registration record not uniquely committed')
+ i,record=matches[0]
+ if (record.get('phase')!='parked' or record.get('token')!=intent['token']
+     or record.get('request_id')!=intent['request_id'] or record.get('request_hash')!=intent['payload_hash']
+     or type(record.get('created')) not in (int,float) or not intent['created']<=record['created']<=time.time()):
+  raise rt.Deferred('registration record not committed')
+ return i,record
+
+def _committed_registration_context(intent,record,bound):
+ ctx=bound.context
+ birth=datetime.datetime.fromisoformat(bound.native.created_at).timestamp()
+ if (ctx.route!='park' or ctx.kind!=intent['class'] or ctx.native_group!=intent['group']
+     or ctx.request_alias!=intent['request_id'] or bound.token!=intent['token']
+     or not intent['created']<=birth<=record['created']<=time.time()):
+  raise rt.Deferred('registration intent binding changed')
+
+def _registration_queue_proof(s,records,digest):
+ if not ad.group_ok(s):raise rt.Deferred('queue topology mismatch')
+ _check_registered_park_routes(s['tasks'],records)
+ if any('Stashed' in row['status'] and i not in records for i,row in s['tasks'].items()):
+  raise rt.Deferred('unregistered parked task')
+ for i,record in records.items():
+  row=s['tasks'].get(i)
+  if record['phase']=='parked':
+   if not row or not dispatch.eligible_record(record,row,digest=digest):raise rt.Deferred('parked registration changed')
+  elif record['phase']=='dispatched':
+   if (not row or digest(row)!=record['fingerprint'] or len(row['status'])!=1
+       or not set(row['status'])<={'Queued','Running','Done'}):raise rt.Deferred('dispatch history changed')
+
+def pending_registration_summary(transport=None,state=None,evidence=None,digest=None,deadline=None):
+ # Advisory status only. The default reader can report a bounded journal
+ # age but never guesses a native ID. A protected global snapshot may pass
+ # its already-authenticated exact row evidence under the existing SH gate.
+ summary={'state':'PENDING_UNVERIFIED','age_seconds':None,'native_id':None}
+ try:
+  if not rt.exists_strict(REGISTRATION):return None
+  intent,raw,pin=_registration_witness(transport)
+  age=time.time()-intent['created']
+  if math.isfinite(age) and age>=0:summary['age_seconds']=int(age)
+  if state is None or evidence is None or digest is None or deadline is None or deadline-time.monotonic()<.25:
+   return summary
+  _registration_recovery_fence()
+  records,registry_pin=_dispatch_registry()
+  ident,record=_committed_registration_record(intent,records)
+  from resource_delivery import _verified_park_record
+  row=state['tasks'][ident];bound,fingerprint,contract,_=evidence['rows'][ident]
+  if (digest(row)!=fingerprint or bound.native.task_id!=ident
+      or not _verified_park_record(ident,record,'parked',row,bound,fingerprint,contract)):
+   return summary
+  _committed_registration_context(intent,record,bound)
+  _registration_queue_proof(state,records,digest)
+  transport.assert_unreleased_registration(intent['token'])
+  _registration_recovery_fence()
+  if (_registration_witness(transport)!=(intent,raw,pin) or _dispatch_registry(records)[1]!=registry_pin
+      or transport._snapshot_metadata_pin()!=evidence['metadata']):return summary
+  transport._reconfirm_dispatch()
+  summary.update(state='PENDING_COMMITTED_OBSERVED',native_id=ident)
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,rt.Deferred):pass
+ return summary
+
+def _restore_registration_journal(raw):
+ # Retirement uncertainty is a HOLD, not permission to dispatch. Restore
+ # only the original bytes and only if no journal is present. Never replace
+ # a different or unsafe entry; a partial restoration also remains a fence.
+ try:
+  fd=os.open(REGISTRATION,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+ except OSError:return
+ try:
+  with os.fdopen(fd,'wb') as stream:
+   stream.write(raw);stream.flush();os.fsync(stream.fileno())
+  sync_state()
+ except OSError:pass
+
+def _recover_committed_registration(transport,gate,controller,deadline,report):
+ # Only the already-committed case can retire automatically. Keep the raw
+ # owner request-ID reconciliation path unchanged for every incomplete case.
+ _registration_recovery_fence()
+ intent,raw,journal_pin=_registration_witness(transport)
+ records,registry_pin=_dispatch_registry()
+ ident,record=_committed_registration_record(intent,records)
+ def unchanged():
+  _registration_recovery_fence()
+  if _registration_witness(transport)!=(intent,raw,journal_pin) or _dispatch_registry(records)[1]!=registry_pin:
+   raise rt.Deferred('registration recovery evidence changed')
+ report('protected-registration-read')
+ obs=transport.capture_dispatch(gate,controller)
+ _registration_queue_proof(obs.state,records,obs.fingerprint)
+ target=obs.target(ident,record,'parked')
+ _committed_registration_context(intent,record,target.bound)
+ transport.assert_unreleased_registration(intent['token'])
+ del obs
+ unchanged()
+ if not _remaining_dispatch(deadline,report):return None
+ # A record/index interruption may have left the directory sync uncertain.
+ # Verify their already-existing bytes, then sync, never rewrite them.
+ rt.sync_directory(ROOT);sync_state()
+ target.take()
+ transport.recheck_dispatch_target(target)
+ unchanged()
+ transport.assert_unreleased_registration(intent['token'])
+ target.check()
+ if not _remaining_dispatch(deadline,report):return None
+ report('protected-registration-retire')
+ # Cooperating writers are excluded by the same Gate/controller; rechecked
+ # exact file and custody pins precede the sole mutation. No next dispatch
+ # or unrelated recovery is permitted in this tick.
+ try:REGISTRATION.unlink();sync_state()
+ except (OSError,TickExpired,KeyboardInterrupt):
+  _restore_registration_journal(raw)
+  raise
+ report('committed-registration-recovered');return None
+
 def _protected_read(transport,gate,controller,expected):
  _dispatch_fence()
  records,pin=_dispatch_registry(expected)
@@ -727,14 +867,18 @@ def _tick_locked(controller,deadline,report,decisions):
  # Avoid a native snapshot or start-gate acquisition on idle, lease-free
  # ticks. An orphan may remain even when there is no parked work to dispatch.
  if markers.present(FREEZE):return none("frozen")
- if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
+ pending_registration=rt.exists_strict(REGISTRATION)
+ if pending_registration and not protected:raise rt.Deferred('uncertain registration; manual review required')
  if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
- records=read()
- if not any(r['phase']=='parked' or protected and r['phase']=='dispatching' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
+ if not pending_registration:
+  records=read()
+  if not any(r['phase']=='parked' or protected and r['phase']=='dispatching' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
  with rt.Gate(wait=1) as gate:
   rt.ensure_current_config()
   if markers.present(FREEZE):return none("frozen")
-  if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
+  if rt.exists_strict(REGISTRATION):
+   if not protected:raise rt.Deferred('uncertain registration; manual review required')
+   return _recover_committed_registration(rt.SOURCE_DELIVERY,gate,controller,deadline,report)
   if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
   records=read()
   pending=_reserved_stashes(records)
@@ -821,7 +965,7 @@ def main():
   except rt.LockBusy:diagnostic('WAIT lock-busy')
   except ad.RetryAdmission:diagnostic('WAIT resource-postpone')
   except TickExpired:
-   stage=next((value for value in reversed(reason) if value in ('protected-initial-read','protected-fresh-read','protected-phase-write','protected-release','protected-recovery-read','protected-recovery-phase')),None)
+   stage=next((value for value in reversed(reason) if value in ('protected-initial-read','protected-fresh-read','protected-phase-write','protected-release','protected-recovery-read','protected-recovery-phase','protected-registration-read','protected-registration-retire')),None)
    diagnostic('HOLD tick-budget'+(' stage='+stage if stage else ''))
   except (OSError,subprocess.SubprocessError):diagnostic('HOLD io')
   except (rt.Deferred,RuntimeError,ValueError,TypeError,KeyError,AttributeError):diagnostic('HOLD authority')

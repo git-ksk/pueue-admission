@@ -24,12 +24,18 @@ class UpgradeFixture(Fixture):
               "--","/bin/sh","-c","printf 'run\\n' >> executions"]
         command=[str(self.manager/".local/bin/resource-submit"),*args]
         if fault:
-            # Test-only failure AFTER native stashed/bound, before registry
-            # publication. Actual immutable old modules/native endpoint.
-            code=("import sys,runpy; from pathlib import Path; g=Path(sys.argv.pop(1)); sys.path.insert(0,str(g)); "
-                  "import resource_park as park; "
-                  "park.save=lambda *_: (_ for _ in ()).throw(OSError('fixture interrupted')); "
-                  "sys.argv[0]=str(g/'resource-submit'); runpy.run_path(sys.argv[0],run_name='__main__')")
+            # Actual immutable modules/native endpoint. Inject only the
+            # selected fixture fault at the existing durable boundary.
+            prefix=("import sys,runpy; from pathlib import Path; g=Path(sys.argv.pop(1)); sys.path.insert(0,str(g)); ")
+            if fault=="after-commit":
+                interruption=("import resource_delivery as d; original=d.NativeDelivery.confirm_parked_commit; "
+                              "d.NativeDelivery.confirm_parked_commit=lambda self,*a,**kw: "
+                              "(original(self,*a,**kw), (_ for _ in ()).throw(OSError('fixture interrupted after commit')))[0]; ")
+            else:
+                # Existing interrupted-before-registry acceptance unchanged.
+                interruption=("import resource_park as park; "
+                              "park.save=lambda *_: (_ for _ in ()).throw(OSError('fixture interrupted')); ")
+            code=prefix+interruption+"sys.argv[0]=str(g/'resource-submit'); runpy.run_path(sys.argv[0],run_name='__main__')"
             command=[PY,"-I","-B","-c",code,str((self.manager/".local/bin").resolve()),*args]
         result=self.run(command,cwd=work,expected=expected)
         return None if expected else result.strip().decode("ascii")
@@ -166,13 +172,44 @@ class UpgradeFixture(Fixture):
              and all(index[i]==[r.get(k) for k in ("token","fingerprint","request_id","request_hash","created")]
                      for i,r in records.items()) and not journal.exists() and self.child.pid==daemon_pid
              and set(self.rows())=={*birth,fresh} and all(update.sha(path.read_bytes())==value for path,value in stable.items()))
+        # #84 candidate-native acceptance: the actual final confirmation
+        # has completed, but the journal has intentionally not retired.
+        # No other task or package actor may be changed by the repair tick.
+        self.stage="committed-registration-retirement"
+        (self.root/"work-committed").mkdir(mode=0o700)
+        before_rows=self.rows();self.direct(key("committed"),"committed",fault="after-commit",expected=75)
+        committed_rows=self.rows();new_ids=set(committed_rows)-set(before_rows)
+        need(len(new_ids)==1 and {i:r for i,r in committed_rows.items() if i in before_rows}==before_rows)
+        committed=new_ids.pop();need(committed_rows[committed]["status"]=={"Stashed":{"enqueue_at":None}} and journal.exists())
+        execution=self.root/"work-committed/executions"
+        registry=self.state/"resource-parked";index_path=self.state/"resource-registration-index.json"
+        def registry_bytes():return {p.name:p.read_bytes() for p in registry.glob("*.json")}
+        saved_registry=registry_bytes();saved_index=index_path.read_bytes()
+        need(committed in json.loads(saved_index) and (committed+".json") in saved_registry and not execution.exists())
+        observed=json.loads(self.routed("status","--json"))["pending_registration"]
+        need(observed["state"]=="PENDING_COMMITTED_OBSERVED" and observed["native_id"]==committed
+             and type(observed["age_seconds"]) is int and observed["age_seconds"]>=0)
+        need(not self.routed("tick").strip() and not journal.exists() and self.rows()==committed_rows
+             and registry_bytes()==saved_registry and index_path.read_bytes()==saved_index and not execution.exists())
+        self.stage="committed-same-native-id-child"
+        need(self.routed("tick").strip()==("DISPATCH "+committed).encode())
+        self.terminal(committed,"committed")
+        receipt=json.loads(self.routed("observe","protected","wait",committed))
+        need(receipt["native_state"]=="Done" and receipt["payload_exit_code"]==0
+             and receipt["cleanup_fence"]=="NO_FENCE_OBSERVED" and self.direct(key("committed"),"committed")==committed
+             and execution.read_bytes()==b"run\n" and self.child.pid==daemon_pid
+             and {i:r for i,r in self.rows().items() if i!=committed}==before_rows
+             and set(self.rows())==set(committed_rows) and index_path.read_bytes()==saved_index
+             and not journal.exists() and all(update.sha(path.read_bytes())==value for path,value in stable.items()))
         self.stop();self.scan()
         return {"actual_old_new_installed_packages":True,"same_daemon_no_restart":True,"same_native_ids":True,
                 "terminal_history_retained":True,"parked_payload_exit":0,"interrupted_payload_exit":0,
                 "actor_load_status_synthetic":True,"closed_denials":True,"only_same_id_reconciliation":True,
                 "custody_config_queue_identity_unchanged":True,"daemon_reaped":True,
                 "new_active_facade_status_tick_receipt":True,"new_installed_keyed_direct_child_exit":0,
-                "new_native_count_delta":1,"new_registry_index_exact":True}
+                "new_native_count_delta":1,"new_registry_index_exact":True,
+                "committed_journal_retirement_only":True,"committed_same_native_id_child_exit":0,
+                "committed_native_count_delta":1,"committed_no_duplicate_execution":True}
 
 
 def main():

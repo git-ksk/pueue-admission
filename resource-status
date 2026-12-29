@@ -139,7 +139,12 @@ def observe(s,now,read=record,*,digest=None):
   rows.append({'id':i,'label':t.get('label') or '', 'group':g,'class':kind,'pueue_state':q,'state':state,'reason_code':code,'last_observed_reason':reason,'reason_observed_at':observed,'elapsed_seconds':elapsed,'blocking_job_ids':blockers,'parked_age_rank':rank,'recheck_interval_seconds':interval,'estimated_start':None})
  recovery=recovery_summary(running_names,queue_observed)
  if recovery['state_observation']=='unavailable':warnings.append({'code':'RECOVERY_OBSERVATION_UNAVAILABLE'})
- return {'schema_version':1,'observed_at':datetime.datetime.fromtimestamp(now,datetime.timezone.utc).isoformat(),'consistency':'non_atomic_read_only_snapshot','jobs':rows,'warnings':warnings,'recovery':recovery,'notes':['Blocking IDs are observed candidates, not guaranteed dependencies.','No predicted start time; 30s is a nominal recheck interval, not an ETA.','Parked age rank is not execution order.','Recovery observes state records and queue correlation, not supervisor health or admission permission.']}
+ data={'schema_version':1,'observed_at':datetime.datetime.fromtimestamp(now,datetime.timezone.utc).isoformat(),'consistency':'non_atomic_read_only_snapshot','jobs':rows,'warnings':warnings,'recovery':recovery,'notes':['Blocking IDs are observed candidates, not guaranteed dependencies.','No predicted start time; 30s is a nominal recheck interval, not an ETA.','Parked age rank is not execution order.','Recovery observes state records and queue correlation, not supervisor health or admission permission.']}
+ from resource_park import pending_registration_summary
+ pending=(s.get('_pending_registration_diagnostic') if digest is not None else None)
+ if pending is None:pending=pending_registration_summary()
+ if pending is not None:data['pending_registration']=pending
+ return data
 def payload_observation(s,task,*,index=None):
  # Explicit task query only; ordinary jobs keeps the active-only contract.
  # No record, corrupt record, identity mismatch or interrupted publication
@@ -201,14 +206,14 @@ _StatusExpired=rt.ObservationExpired
 def _status_alarm_owner():return rt.observation_alarm_owner()
 def status_observation_budget(deadline):return rt.observation_budget(deadline,clock=time)
 
-def protected_status_snapshot(transport):
+def protected_status_snapshot(transport,*,pending_diagnostic=False):
  # Count the existing bounded SH wait toward the overall budget, but
  # arm only after lock ownership and disarm before the gate releases it.
  deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
  _status_alarm_owner()
  with task_observation_gate() as gate:
   with status_observation_budget(deadline):
-   captured=transport.capture_status(gate,deadline)
+   captured=transport.capture_status(gate,deadline,pending_diagnostic=True) if pending_diagnostic else transport.capture_status(gate,deadline)
  if time.monotonic()>=deadline:raise _StatusExpired
  return captured
 
@@ -216,7 +221,7 @@ def status_snapshot(task):
  rt.activate_protected_fixture_observer()
  transport=rt.SOURCE_DELIVERY
  if transport is None:return rt.state(),None
- if task is None:return protected_status_snapshot(transport)
+ if task is None:return protected_status_snapshot(transport,pending_diagnostic=True)
  # Preserve the existing explicit task observation contract.
  with task_observation_gate() as gate:
   with transport.dispatch_read_scope(gate):
@@ -298,6 +303,9 @@ def main():
  fields=('lease_entries','unmatched_lease_entries','emergency_entries')
  counts=' '.join(k+'='+('?' if recovery[k] is None else str(recovery[k])) for k in fields)
  print(f"Recovery: {recovery['state']} | {counts} | queue={recovery['queue_observation']} state={recovery['state_observation']} (not admission clearance)")
+ if 'pending_registration' in data:
+  pending=data['pending_registration'];age=pending['age_seconds'];ident=pending['native_id']
+  print(f"Pending registration: {pending['state']} age={'?' if age is None else str(age)+'s'} task={'?' if ident is None else '#'+ident} (observation only)")
  for x in data['jobs']:
   n=x['elapsed_seconds'];elapsed='?' if n is None else f'{n//60}m{n%60:02d}s';blockers=','.join('#'+i for i in x['blocking_job_ids']) or '-'
   when=(f" observed={datetime.datetime.fromtimestamp(x['reason_observed_at'],datetime.timezone.utc).isoformat()}"
