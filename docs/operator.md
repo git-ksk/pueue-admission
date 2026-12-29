@@ -341,6 +341,38 @@ Explicit protected task reads use a short, shared lock on the existing
 start-gate inode and one verified snapshot; they never create a lock or
 grant admission authority. Ordinary global status is unchanged.
 
+For 1 to 10 already accepted protected native task IDs, use a single explicit
+batch query in the protected epoch instead of repeating status calls. Run
+this from the owner login shell (not with the private manager HOME):
+
+```sh
+"$HOME/.local/bin/resource-migration-route" observe protected status-batch 7 12 8
+```
+
+Replace the example IDs with IDs from the protected submission records.
+Duplicates, noncanonical numeric IDs and larger lists are rejected; receipts
+are returned in the exact input order. This is a status query, not a batch
+wait or polling service. The JSON object contains `schema_version`,
+`observed_at` (UTC, verified queue-read completion time), `consistency` and
+`receipts`. Each receipt has the same fixed eight fields as an individual
+protected observation. An unknown/missing/mismatched or raw legacy task has
+`native_state`, `wrapper_result`, `wrapper_code` and `payload_exit_code`
+`null`, with payload and cleanup `UNKNOWN`. A failure verifying the common
+snapshot fails the entire read (75); a valid snapshot can contain individually
+unknown or partial evidence. No unrequested task list or raw output is emitted.
+
+The private manager's equivalent JSON-only command is `resource-status
+--json --tasks 7 12 8`; it emits `payload_observations` in its existing
+un-normalized six-field per-task format. The manager authenticates one fresh queue
+snapshot within the existing four-second shared-read budget and releases the
+shared gate before per-task receipt/fence reads. The per-task records may
+change while being read; this is not an atomic status transaction. The
+facade uses one capture, still bounded by 10 seconds and the existing
+25-second outer observation bound. Successful observation (exit 0) does
+not establish any task's success; apply the individual receipt conditions
+below to each expected ID. Never resubmit merely because an observation is
+unknown, incomplete or failed.
+
 ### Counting observed success in automation
 
 The facade's `wait` exit 0 acknowledges the observation, not task success.

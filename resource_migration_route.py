@@ -224,11 +224,17 @@ def run(manager,generation,program,args,lock_fd, *, capture=False, timeout=10):
 
 def protected_receipt(result, ident):
     need(result.returncode==0 and type(result.stdout) is bytes and len(result.stdout)<=legacy.MAX_BYTES)
-    obj=package.strict_json(result.stdout)["payload_observation"]
+    return normalize_protected_receipt(package.strict_json(result.stdout)["payload_observation"],ident)
+
+
+def normalize_protected_receipt(obj,ident,*,allow_unknown=False):
     need(type(obj) is dict and set(obj)=={"task_id","pueue_state","wrapper_result",
                                        "payload_state","payload_exit_code","cleanup_fence"}
          and obj.get("task_id")==ident
-         and obj.get("pueue_state") in ("Running","Queued","Paused","Stashed","Done")
+         and (obj.get("pueue_state") in ("Running","Queued","Paused","Stashed","Done")
+              or allow_unknown and obj.get("pueue_state") is None and obj.get("wrapper_result") is None
+              and obj.get("payload_state")=="UNKNOWN" and obj.get("payload_exit_code") is None
+              and obj.get("cleanup_fence")=="UNKNOWN")
          and obj.get("payload_state") in ("UNKNOWN","EXIT_OBSERVED")
          and obj.get("cleanup_fence") in ("UNKNOWN","FENCE_OBSERVED","NO_FENCE_OBSERVED"))
     wrapper=obj.get("wrapper_result");wrapper_code=None
@@ -248,7 +254,51 @@ def protected_receipt(result, ident):
             "payload_exit_code":code,"cleanup_fence":obj["cleanup_fence"]}
 
 
+BATCH_TASK_LIMIT=10
+BATCH_CONSISTENCY="non_atomic_read_only_snapshot"
+
+
+def batch_receipt(result,ids):
+    # The child emits only 1..10 fixed receipts. A small independent bound
+    # rejects unexpected active lists or arbitrary raw diagnostic output.
+    need(result.returncode==0 and type(result.stdout) is bytes and len(result.stdout)<=16*1024)
+    obj=package.strict_json(result.stdout)
+    need(type(obj) is dict and set(obj)=={"schema_version","observed_at","consistency","payload_observations"}
+         and type(obj["schema_version"]) is int and obj["schema_version"]==1
+         and package.valid_stamp(obj["observed_at"]) and obj["observed_at"].endswith("+00:00")
+         and obj["consistency"]==BATCH_CONSISTENCY and type(obj["payload_observations"]) is list
+         and len(obj["payload_observations"])==len(ids))
+    receipts=[normalize_protected_receipt(item,ident,allow_unknown=True)
+              for ident,item in zip(ids,obj["payload_observations"],strict=True)]
+    return {"schema_version":1,"observed_at":obj["observed_at"],"consistency":BATCH_CONSISTENCY,
+            "receipts":receipts}
+
+
+def observe_batch(ids,manager,generation,verify,lock_fd):
+    need(1<=len(ids)<=BATCH_TASK_LIMIT and all(legacy.matches(legacy.ID,i) for i in ids)
+         and len(set(ids))==len(ids))
+    deadline=time.monotonic()+25
+    verify()
+    remaining=deadline-time.monotonic()
+    if remaining<=0:raise ObservationHeld("OBSERVER_TIMEOUT")
+    try:
+        result=run(manager,generation,"resource-status",["--json","--tasks",*ids],lock_fd,
+                   capture=True,timeout=min(10,remaining))
+    except subprocess.TimeoutExpired:raise ObservationHeld("OBSERVER_TIMEOUT") from None
+    except (OSError,subprocess.SubprocessError):raise ObservationHeld("OBSERVER_UNAVAILABLE") from None
+    if result.returncode!=0:raise ObservationHeld("OBSERVER_UNAVAILABLE")
+    try:receipt=batch_receipt(result,ids)
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,RuntimeError,RecursionError,OverflowError):
+        raise ObservationHeld("INVALID_RECEIPT") from None
+    verify()
+    if time.monotonic()>=deadline:raise ObservationHeld("OBSERVER_TIMEOUT")
+    print(json.dumps(receipt,separators=(",",":")))
+    return 0
+
+
 def observe(args, view, manager, generation, verify,lock_fd):
+    if len(args)>=2 and args[0]=="protected" and args[1]=="status-batch":
+        return observe_batch(args[2:],manager,generation,verify,lock_fd)
     need(len(args)==3 and args[0] in ("legacy","protected") and legacy.matches(legacy.ID,args[2]))
     epoch,verb,ident=args
     if epoch=="legacy":

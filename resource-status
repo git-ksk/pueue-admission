@@ -1,6 +1,6 @@
 #!/opt/homebrew/bin/python3
 """Read-only, best-effort queue observation. Never authorizes work."""
-import argparse,contextlib,datetime,fcntl,json,math,os,pathlib,signal,stat,subprocess,sys,threading,time
+import argparse,contextlib,datetime,fcntl,json,math,os,pathlib,re,signal,stat,subprocess,sys,threading,time
 from types import SimpleNamespace
 import resource_runtime as rt,resource_admission as ad
 from resource_dispatch import REASONS,read_parked_decisions,parked_reason
@@ -140,7 +140,7 @@ def observe(s,now,read=record,*,digest=None):
  recovery=recovery_summary(running_names,queue_observed)
  if recovery['state_observation']=='unavailable':warnings.append({'code':'RECOVERY_OBSERVATION_UNAVAILABLE'})
  return {'schema_version':1,'observed_at':datetime.datetime.fromtimestamp(now,datetime.timezone.utc).isoformat(),'consistency':'non_atomic_read_only_snapshot','jobs':rows,'warnings':warnings,'recovery':recovery,'notes':['Blocking IDs are observed candidates, not guaranteed dependencies.','No predicted start time; 30s is a nominal recheck interval, not an ETA.','Parked age rank is not execution order.','Recovery observes state records and queue correlation, not supervisor health or admission permission.']}
-def payload_observation(s,task):
+def payload_observation(s,task,*,index=None):
  # Explicit task query only; ordinary jobs keeps the active-only contract.
  # No record, corrupt record, identity mismatch or interrupted publication
  # is UNKNOWN, even if Pueue itself claims Success.
@@ -150,14 +150,16 @@ def payload_observation(s,task):
          'payload_state':'UNKNOWN','payload_exit_code':None,'cleanup_fence':'UNKNOWN'}
  if s is None:return result
  try:
-  tasks={str(i):t for i,t in s['tasks'].items()}
+  tasks={str(i):t for i,t in s['tasks'].items()} if index is None else index[0]
   t=tasks.get(task)
   if not t or type(t.get('id')) is not int or str(t['id'])!=task:return result
-  info=task_info(t);created=rt.identity(t)
+  info=task_info(t) if index is None else index[1].get(task)
+  created=rt.identity(t)
   if not info or not recovery._timestamp(created):return result
   kind,token=info[:2]
-  if [i for i,row in tasks.items() if (task_info(row) or (None,None))[1]==token]!=[task]:
-   return result
+  matches=([i for i,row in tasks.items() if (task_info(row) or (None,None))[1]==token]
+           if index is None else index[2].get(token))
+  if matches!=[task]:return result
   status=t.get('status')
   if not isinstance(status,dict) or len(status)!=1:return result
   q=next(iter(status))
@@ -199,27 +201,90 @@ _StatusExpired=rt.ObservationExpired
 def _status_alarm_owner():return rt.observation_alarm_owner()
 def status_observation_budget(deadline):return rt.observation_budget(deadline,clock=time)
 
+def protected_status_snapshot(transport):
+ # Count the existing bounded SH wait toward the overall budget, but
+ # arm only after lock ownership and disarm before the gate releases it.
+ deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
+ _status_alarm_owner()
+ with task_observation_gate() as gate:
+  with status_observation_budget(deadline):
+   captured=transport.capture_status(gate,deadline)
+ if time.monotonic()>=deadline:raise _StatusExpired
+ return captured
+
 def status_snapshot(task):
  rt.activate_protected_fixture_observer()
  transport=rt.SOURCE_DELIVERY
  if transport is None:return rt.state(),None
- if task is None:
-  # Count the existing bounded SH wait toward the overall budget, but
-  # arm only after lock ownership and disarm before the gate releases it.
-  deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
-  _status_alarm_owner()
-  with task_observation_gate() as gate:
-   with status_observation_budget(deadline):
-    captured=transport.capture_status(gate,deadline)
-  if time.monotonic()>=deadline:raise _StatusExpired
-  return captured
+ if task is None:return protected_status_snapshot(transport)
  # Preserve the existing explicit task observation contract.
  with task_observation_gate() as gate:
   with transport.dispatch_read_scope(gate):
    return rt.state(),None
 
+BATCH_TASK_LIMIT=10
+BATCH_CONSISTENCY='non_atomic_read_only_snapshot'
+
+def valid_batch_ids(ids):
+ import resource_waiting as outcome
+ return (type(ids) in (list,tuple) and 1<=len(ids)<=BATCH_TASK_LIMIT
+         and all(type(i) is str and outcome.TASK.fullmatch(i) is not None for i in ids)
+         and len(set(ids))==len(ids))
+
+def payload_identity_index(snapshot):
+ # One index includes all recognized tokens, including raw rows, so a
+ # duplicate native identity cannot be attributed to a requested attempt.
+ import resource_waiting as outcome
+ tasks=snapshot['tasks'];infos={};tokens={}
+ if type(tasks) is not dict:raise ValueError('invalid batch snapshot')
+ for ident,row in tasks.items():
+  if (type(ident) is not str or not outcome.TASK.fullmatch(ident) or type(row) is not dict
+      or type(row.get('id')) is not int or str(row['id'])!=ident):raise ValueError('invalid batch snapshot identity')
+  info=task_info(row)
+  if info is not None:
+   infos[ident]=info;tokens.setdefault(info[1],[]).append(ident)
+ return tasks,infos,tokens
+
+def batch_payload_observations(ids):
+ if not valid_batch_ids(ids):raise ValueError('invalid batch ids')
+ rt.activate_protected_fixture_observer()
+ from resource_delivery import NativeDelivery
+ transport=rt.SOURCE_DELIVERY
+ if not isinstance(transport,NativeDelivery):raise rt.Deferred('protected batch observation unavailable')
+ snapshot,digest=protected_status_snapshot(transport)
+ # The shared gate and key/custody view have closed. Keep the one verified
+ # queue projection, index the native identities once, and independently
+ # read only each requested attempt's evidence. These records can change.
+ observed_at=datetime.datetime.fromtimestamp(time.time(),datetime.timezone.utc).isoformat()
+ index=payload_identity_index(snapshot);tasks,infos,_=index
+ if not callable(digest):raise ValueError('invalid protected batch snapshot')
+ receipts=[]
+ for ident in ids:
+  row=tasks.get(ident);info=infos.get(ident)
+  if (row is None or info is None or not row.get('_protected_delivery')
+      or row.get('_protected_delivery')!=info[1] or row.get('_source_opaque')!=info[1]):
+   # An unknown ID, unsupported/mismatched row, or a legacy/raw task in
+   # this manager is never presented as an authenticated protected result.
+   receipts.append(payload_observation(None,ident));continue
+  # Verify this exact identity-bound projection, not a new scan.
+  fingerprint=digest(row)
+  if type(fingerprint) is not str or not re.fullmatch(r'[0-9a-f]{64}',fingerprint):
+   raise ValueError('invalid protected batch witness')
+  receipts.append(payload_observation(snapshot,ident,index=index))
+ return {'schema_version':1,'observed_at':observed_at,'consistency':BATCH_CONSISTENCY,
+         'payload_observations':receipts}
+
 def main():
- ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true');ap.add_argument('--task',help='observe one v2 task payload exit and cleanup fence');a=ap.parse_args();now=time.time()
+ ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true')
+ choice=ap.add_mutually_exclusive_group();choice.add_argument('--task',help='observe one v2 task payload exit and cleanup fence')
+ choice.add_argument('--tasks',nargs='+',action='append',help='observe 1 to 10 distinct protected native task IDs (JSON only)')
+ a=ap.parse_args();now=time.time()
+ if a.tasks is not None:
+  if not a.json or len(a.tasks)!=1 or not valid_batch_ids(a.tasks[0]):ap.error('expected --json and 1 to 10 distinct native numeric task IDs')
+  try:data=batch_payload_observations(a.tasks[0])
+  except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,subprocess.SubprocessError,rt.Deferred,_StatusExpired):
+   print('HOLD: protected batch observation unavailable',file=sys.stderr);return 1
+  print(json.dumps(data,ensure_ascii=False,indent=2));return 0
  if a.task is not None:
   import resource_waiting as outcome
   if not outcome.TASK.fullmatch(a.task):ap.error('expected a native numeric task ID')
