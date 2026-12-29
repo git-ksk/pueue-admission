@@ -2,7 +2,7 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
-## Unreleased v0.1.3 — cooperative lifecycle, recovery and operational reliability
+## [0.1.3] — Release notes: cooperative lifecycle, recovery and operational reliability
 
 - #61: Explicit opt-in cooperative detached worker lifecycle with authenticated readiness and durable EOF/terminal evidence. A scope violation or unverified detached process remains HOLD; arbitrary vendor-owned workers are not adopted or signalled.
 - #67: Reuse existing protected read-only snapshot verification separately for each of the two locked recovery observations. Drop the view before process inspection and archive, retain unchanged lease bytes/inode and PID-birth checks, and keep the existing dispatcher time budget.
@@ -11,13 +11,14 @@ Notable user-facing changes will be recorded here. The project follows [Semantic
 - #70: Publish lease and registry state via unique owner-only temporary files, checked inode/directory identity and durable replacement. Uncertain writes HOLD, preserving evidence rather than restoring stale records or replaying work.
 - #71: Give cooperative helper startup independent bounded transfer, preflight, readiness and durable-proof phases with a shared 20-second monotonic cap. Intermediate markers do not authorize the main payload. The direct-helper protocol is unchanged.
 - #73: Within the unchanged eight-second dispatch tick, use separate fresh authenticated selection reads and one-use target proof, without repeated per-row history scans or a post-phase full projection. Insufficient time before phase publication defers without writing an intent. Only an exact, independently corroborated never-released protected stash may restore its original parked phase; recovery does not enqueue, add, or replay, and a later normal tick must re-evaluate admission. A release witness or uncertainty remains HOLD.
-- Compatible package acceptance targets exact v0.1.2 → v0.1.3 while retaining the validated historical v0.1.1 inventory reader. Release and controlled live update remain separate gates, following v0.1.2 acceptance.
+- Inactive package publication uses a durable pending marker and briefly makes only the exact new staging root writable for same-parent rename, then re-seals and verifies it before activation. This fixes the reproduced Darwin permission error without making existing generations or staged descendants writable. Uncertainty preserves the previous active authority and blocks another package operation. Both ordinary and protected-compatible package paths use this helper.
+- Exact published v0.1.2 → v0.1.3 compatible package acceptance passed on the reviewed source tree, retaining the validated historical v0.1.1 inventory reader. Publication and controlled live update remain separate gates. See [verification and publication boundary](docs/releasing.md#v013-acceptance-and-publication-boundary) and [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for exact published tags, assets and checksums.
 
-## Unreleased v0.1.2 — protected registration reliability
+## [0.1.2] — Release notes (2026-12-29 UTC): protected registration reliability
 
 - Explicit same-ID registration reconciliation for an already authenticated never-released native stash (#63).
 - Bound gate-scoped protected snapshot history scans and report privacy-safe intake phases; no enlarged admission budget (#64).
-- Exact-version compatible protected update candidate, preserving custody, existing task identities and old installed files, with CLOSED recovery and final activation gates (#65). Native/package acceptance and publication remain separate.
+- Exact-version compatible protected update, preserving custody, existing task identities and old installed files, with CLOSED recovery and final activation gates (#65). Public version and exact artifact are recorded in [v0.1.2](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.2); a live update requires separate acceptance.
 
 ## [0.1.1] — Release notes (2026-12-28 UTC)
 
