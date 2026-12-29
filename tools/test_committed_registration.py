@@ -92,26 +92,99 @@ class CommittedRegistration(unittest.TestCase):
         self.assertEqual(self.service(),('','DISPATCH WAIT committed-registration-recovered'))
         self.assertFalse(self.journal.exists());self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[])
 
-    def test_fsync_uncertainty_restores_exact_journal_no_foreign_overwrite(self):
+    def test_owner_recovery_committed_original_timestamp(self):
+        self.interrupt('before-registry')
+        raw=self.journal.read_bytes();normal=park.sync_state
+        def stopped():
+            if self.journal.exists() and '16' in json.loads(self.index.read_text()):
+                raise OSError('owner commit response loss')
+            return normal()
+        with patch.object(park,'sync_state',side_effect=stopped),self.assertRaises(rt.Deferred):
+            park.reconcile_registration(self.request)
+        record=park.read()['16'];self.assertEqual(record['created'],json.loads(raw)['created'])
+        before=self.untouched()
+        self.assertEqual(self.service(),('','DISPATCH WAIT committed-registration-recovered'))
+        self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[])
+        self.assertFalse(self.journal.exists());self.assertFalse(park.JOURNAL.exists())
+
+    def test_marker_sync_uncertain_preserves_original_and_restart(self):
         record=self.committed(2);before=self.untouched();raw=self.journal.read_bytes()
         with patch.object(rt,'sync_directory',side_effect=OSError('pre-retire fsync fixture')):
             self.assertEqual(self.service(),('','DISPATCH HOLD io'))
+        self.assertEqual(self.journal.read_bytes(),raw)
+        normal=park.sync_state
+        def stopped():
+            if park.JOURNAL.exists():raise OSError('marker directory sync loss')
+            return normal()
+        with patch.object(park,'sync_state',side_effect=stopped):
+            self.assertEqual(self.service(),('','DISPATCH HOLD io partial-reconciliation'))
         self.assertEqual(self.journal.read_bytes(),raw);self.assertEqual(self.untouched(),before)
-        normal=park.sync_state;fail=[]
-        def sync():
-            if not self.journal.exists() and not fail:
-                fail.append(True);raise OSError('post-retire fsync fixture')
+        marker=park.JOURNAL.read_bytes();self.assertNotIn(self.request.encode(),marker)
+        self.assertNotIn(b'synthetic-only',marker);self.assertNotIn(os.fsencode(self.work),marker)
+        self.fresh_transport()
+        self.assertEqual(self.service(),('','DISPATCH WAIT committed-registration-recovered'))
+        self.assertFalse(park.JOURNAL.exists());self.assertFalse(self.journal.exists())
+        self.assertEqual(self.untouched(),before);self.absent_release(record['token'])
+
+    def test_original_unlink_sync_failure_marker_only_resumes_once(self):
+        record=self.committed(2);before=self.untouched();normal=park.sync_state
+        def stopped():
+            if not self.journal.exists():raise OSError('original absence durability unknown')
             return normal()
-        with patch.object(park,'sync_state',side_effect=sync):self.assertEqual(self.service(),('','DISPATCH HOLD io'))
-        self.assertEqual(fail,[True]);self.assertEqual(self.journal.read_bytes(),raw);self.assertEqual(self.untouched(),before)
-        def occupied():
-            if not self.journal.exists():
-                self.journal.write_bytes(b'foreign fixture');self.journal.chmod(0o600)
-                raise OSError('post-retire occupied fixture')
+        with patch.object(park,'sync_state',side_effect=stopped):
+            self.assertEqual(self.service(),('','DISPATCH HOLD io partial-reconciliation'))
+        self.assertFalse(self.journal.exists());self.assertTrue(park.JOURNAL.exists())
+        self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[])
+        self.absent_release(record['token'])
+        with self.assertRaises(PayloadUnavailable):self.transport.preflight_token('a'*32)
+        # An otherwise valid keyed or direct new submission is not allowed
+        # to create a native task behind a marker-only uncertainty.
+        previous=Path.cwd()
+        try:
+            os.chdir(self.work)
+            for request in ('fresh-fixture-id',None):
+                with self.subTest(request=request),self.assertRaises((rt.Deferred,PayloadUnavailable)),patch.object(park,'intake_enabled',return_value=True),contextlib.redirect_stderr(io.StringIO()):
+                    self.transport.submit('unit','synthetic new',['/bin/true'],512,15.0,request,env=self.payload.env)
+        finally:os.chdir(previous)
+        self.assertEqual(self.calls.count('add'),1);self.assertEqual(self.untouched(),before)
+        self.fresh_transport()
+        self.assertEqual(self.service(),('','DISPATCH WAIT committed-registration-recovered'))
+        self.assertEqual(self.untouched(),before);self.assertFalse(park.JOURNAL.exists())
+        self.assertEqual(self.service(),('DISPATCH 16',''));self.assertEqual(self.enqueued,['16'])
+        self.assertEqual(self.submit_capacity(self.request),'16');self.assertEqual(self.calls.count('add'),1)
+
+    def test_final_marker_sync_uncertainty_reappeared_after_release_holds(self):
+        record=self.committed(2);before=self.untouched();normal=park.sync_state;markers=[]
+        def stopped():
+            if not self.journal.exists() and park.JOURNAL.exists():markers.append(park.JOURNAL.read_bytes())
+            if not self.journal.exists() and not park.JOURNAL.exists():raise OSError('final marker sync')
             return normal()
-        with patch.object(park,'sync_state',side_effect=occupied):self.assertEqual(self.service(),('','DISPATCH HOLD io'))
-        self.assertEqual(self.journal.read_bytes(),b'foreign fixture');self.assertEqual(self.untouched(),before)
-        self.assertEqual(self.enqueued,[]);self.absent_release(record['token'])
+        with patch.object(park,'sync_state',side_effect=stopped):self.assertEqual(self.service(),('','DISPATCH HOLD io'))
+        self.assertEqual(len(markers),1);self.assertFalse(self.journal.exists());self.assertFalse(park.JOURNAL.exists())
+        self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[])
+        self.assertEqual(self.service(),('DISPATCH 16',''));self.assertEqual(self.enqueued,['16'])
+        # Possible reboot reappearance cannot retire a previously released
+        # target or create new execution authority.
+        park.JOURNAL.write_bytes(markers[0]);park.JOURNAL.chmod(0o600);after=self.untouched()
+        self.assertEqual(self.service(),('','DISPATCH HOLD authority partial-reconciliation'))
+        self.assertEqual(self.untouched(),after);self.assertEqual(self.enqueued,['16'])
+
+    def test_corrupt_or_drifted_marker_never_retired(self):
+        self.committed(2);before=self.untouched();normal=park.sync_state
+        def stopped():
+            if park.JOURNAL.exists():raise OSError('marker sync fixture')
+            return normal()
+        with patch.object(park,'sync_state',side_effect=stopped):self.assertEqual(self.service()[0],'')
+        original=self.journal.read_bytes();raw=park.JOURNAL.read_bytes();value=json.loads(raw)
+        for key,replacement in (('phase','reconciling'),('journal_sha256','1'*64),('record','1'*64),('registry','1'*64),('configuration','1'*64)):
+            self.put(park.JOURNAL,{**value,key:replacement})
+            self.assertEqual(self.service(),('','DISPATCH HOLD authority partial-reconciliation'))
+            self.assertEqual(self.journal.read_bytes(),original);self.assertEqual(self.untouched(),before)
+        park.JOURNAL.write_bytes(raw);park.JOURNAL.chmod(0o600)
+        self.journal.write_bytes(b'foreign fixture')
+        self.assertEqual(self.service(),('','DISPATCH HOLD authority partial-reconciliation'))
+        self.assertEqual(self.journal.read_bytes(),b'foreign fixture');self.assertEqual(park.JOURNAL.read_bytes(),raw)
+        self.assertEqual(self.enqueued,[])
 
     def test_corrupt_mismatched_and_duplicate_committed_claims_never_retire(self):
         record=self.committed(2);raw=self.journal.read_bytes();before=self.untouched()
@@ -137,15 +210,18 @@ class CommittedRegistration(unittest.TestCase):
         self.assertEqual(self.enqueued,[]);self.absent_release(record['token'])
 
     def test_retirement_deadline_after_unlink_preserves_fence(self):
-        record=self.committed(2);raw=self.journal.read_bytes();before=self.untouched();normal=park.sync_state;fail=[]
+        record=self.committed(2);before=self.untouched();normal=park.sync_state;fail=[]
         def expire():
-            if not self.journal.exists() and not fail:
+            if not self.journal.exists():
                 fail.append(True);raise park.TickExpired('fixture after unlink')
             return normal()
         with patch.object(park,'sync_state',side_effect=expire):
-            self.assertEqual(self.service(),('','DISPATCH HOLD tick-budget stage=protected-registration-retire'))
-        self.assertEqual(self.journal.read_bytes(),raw);self.assertEqual(self.untouched(),before)
-        self.assertEqual(self.enqueued,[]);self.absent_release(record['token'])
+            self.assertEqual(self.service(),('','DISPATCH HOLD tick-budget stage=protected-registration-retire partial-reconciliation'))
+        self.assertEqual(fail,[True]);self.assertFalse(self.journal.exists());self.assertTrue(park.JOURNAL.exists())
+        self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[]);self.absent_release(record['token'])
+        self.fresh_transport()
+        self.assertEqual(self.service(),('','DISPATCH WAIT committed-registration-recovered'))
+        self.assertFalse(park.JOURNAL.exists())
 
     def test_pending_diagnostic_exact_authenticated_id_only_no_extra_scans(self):
         record=self.committed(2);status=runpy.run_path(str(Path(__file__).resolve().parents[1]/'resource-status'))

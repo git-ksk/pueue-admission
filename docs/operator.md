@@ -92,11 +92,21 @@ still be the unique unscheduled stash with no release or execution
 witness. A frozen manager, conflicting reconciliation, unresolved lease,
 ambiguous record or changed custody remains HOLD. The retirement tick
 does not release, enqueue, repair any registry entry or add a task. The
-next normal tick can independently select that same native ID. Existing
-owner-ID reconciliation remains necessary for any incomplete registration.
+next normal tick can independently select that same native ID. Before
+removing the original registration journal it fsyncs a distinct, private
+retirement marker at the existing reconciliation-journal path. If either
+original-journal removal or its directory sync is interrupted, the marker
+blocks new admission and dispatch. A later tick can resume only after
+fresh authentication of the same exact still-unreleased committed record,
+and durably prove the original journal absent before removing the marker.
+No compensating writes run after an expired tick. If the final marker
+removal sync fails, the original absence is already durable; a marker
+that reappears after a crash and whose native task has since been released
+requires owner review. Incomplete registration, malformed markers and
+unrelated reconciliation remain owner-review cases.
 
 Global resource status includes `pending_registration` only when a
-registration journal is observed or unreadable. Its age in seconds may
+registration journal or retirement marker is observed or unreadable. Its age in seconds may
 be unknown. An exact fully authenticated committed observation can show
 the native ID and `PENDING_COMMITTED_OBSERVED`; otherwise it reports
 `PENDING_UNVERIFIED` with no native ID. These are observations, not

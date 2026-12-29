@@ -167,7 +167,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
   existing=request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records)
   if existing is not None:return existing
  if len(_reserved_stashes(records))>=MAX_PARKED:raise rt.Deferred('parked capacity reached; no task registered')
- if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; reconcile before retry')
+ if rt.exists_strict(REGISTRATION) or journal_exists():raise rt.Deferred('uncertain registration; reconcile before retry')
  transport=rt.SOURCE_DELIVERY
  protected=transport is not None and hasattr(transport,'preflight_token') and getattr(transport,'ctx',None) is not None
  if rt.INSTALLED and not protected:raise rt.Deferred('protected submission required')
@@ -509,14 +509,14 @@ def _persist_held_plan(records,pin,changes):
  if _exact_dispatch(read())!=_exact_dispatch({**records,**changes}):raise rt.Deferred('dispatch reconciliation changed')
  JOURNAL.unlink();sync_state()
 
-def _registration_witness(transport=None):
- # Exactly one owner-private journal and its bytes. Do not expose aliases
- # or hashes, or infer absence from a changed/unreadable inode.
+def _private_registration_witness(path,limit):
  from resource_package import private_file,strict_json
- pin=rt.observation_identity(REGISTRATION.lstat())
- raw=private_file(REGISTRATION,4096,mode=0o600) if transport is None else transport.endpoint.private(REGISTRATION,4096)
- if rt.observation_identity(REGISTRATION.lstat())!=pin:raise rt.Deferred('registration intent changed')
- intent=strict_json(raw)
+ pin=rt.observation_identity(path.lstat())
+ raw=private_file(path,limit,mode=0o600)
+ if rt.observation_identity(path.lstat())!=pin:raise rt.Deferred('registration evidence changed')
+ return strict_json(raw),raw,pin
+
+def _validate_registration_intent(intent):
  now=time.time()
  if (type(intent) is not dict or set(intent)!={'phase','token','class','group','created','payload_hash','request_id'}
      or intent['phase']!='registering' or not _index_matches(_INDEX_TOKEN,intent['token'])
@@ -525,13 +525,38 @@ def _registration_witness(transport=None):
      or type(intent['created']) not in (int,float) or not 0<intent['created']<=now
      or not all(_index_matches(_INDEX_HASH,intent[k]) for k in ('payload_hash','request_id'))):
   raise rt.Deferred('invalid registration intent')
- return intent,raw,pin
+ return intent
 
-def _registration_recovery_fence():
- # Unlike dispatch, this path requires the journal. No unrelated lease
- # recovery is attempted, even when a committed target is available.
+def _registration_witness(transport=None):
+ intent,raw,pin=_private_registration_witness(REGISTRATION,4096)
+ return _validate_registration_intent(intent),raw,pin
+
+_RETIRING='retiring-registration-v1'
+def _retirement_digest(value):
+ return hashlib.sha256(_exact_dispatch(value).encode('ascii')).hexdigest()
+
+def _retirement_marker():
+ value,raw,pin=_private_registration_witness(JOURNAL,8192)
+ if (type(value) is not dict or set(value)!={'phase','intent','journal_sha256','id','birth','record','registry','index','configuration'}
+     or value['phase']!=_RETIRING or not _index_matches(_INDEX_ID,value['id'])
+     or type(value['birth']) is not str or not 0<len(value['birth'])<=128
+     or not all(_index_matches(_INDEX_HASH,value[k]) for k in ('journal_sha256','record','registry','index','configuration'))):
+  raise rt.Deferred('invalid retirement marker')
+ _validate_registration_intent(value['intent'])
+ return value,raw,pin
+
+def _retirement_value(transport,intent,original_sha,ident,record,records):
+ return {'phase':_RETIRING,'intent':intent,'journal_sha256':original_sha,'id':ident,
+         'birth':record['task_created_at'],'record':_retirement_digest(record),
+         'registry':_retirement_digest(records),'index':_retirement_digest(registration_index(records)),
+         'configuration':_retirement_digest([rt.CONFIG.identity_digest,transport.policy_digest(),
+                                             transport.endpoint.queue,transport.endpoint.config_digest,
+                                             transport.scope.record()])}
+
+def _registration_recovery_fence(*,retiring=False):
+ # No unrelated lease recovery, dispatch intent or ordinary reconciliation.
  rt.ensure_current_config();rt.check_emergency()
- if not rt.INSTALLED or markers.present(FREEZE) or journal_exists() or rt.lease_names():
+ if not rt.INSTALLED or markers.present(FREEZE) or journal_exists()!=retiring or rt.lease_names():
   raise rt.Deferred('registration recovery authority held')
 
 def _committed_registration_record(intent,records):
@@ -550,7 +575,9 @@ def _committed_registration_context(intent,record,bound):
  birth=datetime.datetime.fromisoformat(bound.native.created_at).timestamp()
  if (ctx.route!='park' or ctx.kind!=intent['class'] or ctx.native_group!=intent['group']
      or ctx.request_alias!=intent['request_id'] or bound.token!=intent['token']
-     or not intent['created']<=birth<=record['created']<=time.time()):
+     or not intent['created']<=birth<=time.time()
+     or not ((type(record['created']) is type(intent['created']) and record['created']==intent['created'])
+             or birth<=record['created']<=time.time())):
   raise rt.Deferred('registration intent binding changed')
 
 def _registration_queue_proof(s,records,digest):
@@ -572,7 +599,12 @@ def pending_registration_summary(transport=None,state=None,evidence=None,digest=
  # its already-authenticated exact row evidence under the existing SH gate.
  summary={'state':'PENDING_UNVERIFIED','age_seconds':None,'native_id':None}
  try:
-  if not rt.exists_strict(REGISTRATION):return None
+  if not rt.exists_strict(REGISTRATION):
+   if not journal_exists():return None
+   marker=_retirement_marker()
+   age=time.time()-marker[0]['intent']['created']
+   if math.isfinite(age) and age>=0:summary['age_seconds']=int(age)
+   return summary
   intent,raw,pin=_registration_witness(transport)
   age=time.time()-intent['created']
   if math.isfinite(age) and age>=0:summary['age_seconds']=int(age)
@@ -597,29 +629,38 @@ def pending_registration_summary(transport=None,state=None,evidence=None,digest=
  except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,rt.Deferred):pass
  return summary
 
-def _restore_registration_journal(raw):
- # Retirement uncertainty is a HOLD, not permission to dispatch. Restore
- # only the original bytes and only if no journal is present. Never replace
- # a different or unsafe entry; a partial restoration also remains a fence.
+def _sync_retirement_marker(witness):
+ # Resume even after a previous file/directory fsync failed, only with
+ # the exact verified inode and bytes. Never create a new fence after a
+ # timeout or attempt compensating restoration in an expired tick.
+ fd=os.open(JOURNAL,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
  try:
-  fd=os.open(REGISTRATION,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
- except OSError:return
- try:
-  with os.fdopen(fd,'wb') as stream:
-   stream.write(raw);stream.flush();os.fsync(stream.fileno())
-  sync_state()
- except OSError:pass
+  if rt.observation_identity(os.fstat(fd))!=witness[2]:raise rt.Deferred('retirement marker changed')
+  os.fsync(fd)
+ finally:os.close(fd)
+ sync_state()
+ if _retirement_marker()!=witness:raise rt.Deferred('retirement marker changed')
 
 def _recover_committed_registration(transport,gate,controller,deadline,report):
- # Only the already-committed case can retire automatically. Keep the raw
- # owner request-ID reconciliation path unchanged for every incomplete case.
- _registration_recovery_fence()
- intent,raw,journal_pin=_registration_witness(transport)
+ # Retirement has its own durable denial fence using the existing
+ # reconciliation path. Older readers, malformed markers and unrelated
+ # reconciliation stay HOLD. Neither phase authorizes execution.
+ marker=_retirement_marker() if journal_exists() else None
+ original=_registration_witness(transport) if rt.exists_strict(REGISTRATION) else None
+ if not marker and not original:raise rt.Deferred('registration evidence unavailable')
+ intent=original[0] if original else marker[0]['intent']
+ original_sha=hashlib.sha256(original[1]).hexdigest() if original else marker[0]['journal_sha256']
+ _registration_recovery_fence(retiring=marker is not None)
  records,registry_pin=_dispatch_registry()
  ident,record=_committed_registration_record(intent,records)
+ expected=_retirement_value(transport,intent,original_sha,ident,record,records)
+ if marker and _exact_dispatch(marker[0])!=_exact_dispatch(expected):
+  raise rt.Deferred('retirement marker evidence changed')
  def unchanged():
-  _registration_recovery_fence()
-  if _registration_witness(transport)!=(intent,raw,journal_pin) or _dispatch_registry(records)[1]!=registry_pin:
+  _registration_recovery_fence(retiring=marker is not None)
+  if ((_registration_witness(transport) if rt.exists_strict(REGISTRATION) else None)!=original
+      or (_retirement_marker() if marker is not None else None)!=marker
+      or _dispatch_registry(records)[1]!=registry_pin):
    raise rt.Deferred('registration recovery evidence changed')
  report('protected-registration-read')
  obs=transport.capture_dispatch(gate,controller)
@@ -630,9 +671,16 @@ def _recover_committed_registration(transport,gate,controller,deadline,report):
  del obs
  unchanged()
  if not _remaining_dispatch(deadline,report):return None
- # A record/index interruption may have left the directory sync uncertain.
- # Verify their already-existing bytes, then sync, never rewrite them.
+ # The exact already-existing record/index must be durable before forming
+ # the fence. No registry/index write or unrelated recovery is permitted.
  rt.sync_directory(ROOT);sync_state()
+ if marker is None:
+  fd=os.open(JOURNAL,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+  with os.fdopen(fd,'wb') as stream:
+   stream.write(_exact_dispatch(expected).encode('ascii'));stream.flush();os.fsync(stream.fileno())
+  marker=_retirement_marker()
+  if _exact_dispatch(marker[0])!=_exact_dispatch(expected):raise rt.Deferred('retirement marker changed')
+ _sync_retirement_marker(marker)
  target.take()
  transport.recheck_dispatch_target(target)
  unchanged()
@@ -640,13 +688,19 @@ def _recover_committed_registration(transport,gate,controller,deadline,report):
  target.check()
  if not _remaining_dispatch(deadline,report):return None
  report('protected-registration-retire')
- # Cooperating writers are excluded by the same Gate/controller; rechecked
- # exact file and custody pins precede the sole mutation. No next dispatch
- # or unrelated recovery is permitted in this tick.
- try:REGISTRATION.unlink();sync_state()
- except (OSError,TickExpired,KeyboardInterrupt):
-  _restore_registration_journal(raw)
-  raise
+ if original is not None:REGISTRATION.unlink()
+ # Even on marker-only restart prove the original absence durable before
+ # retiring the fence. Any error/timeout leaves the marker in place.
+ sync_state()
+ if rt.exists_strict(REGISTRATION) or _retirement_marker()!=marker:
+  raise rt.Deferred('retirement evidence changed')
+ _registration_recovery_fence(retiring=True)
+ target.check()
+ if not _remaining_dispatch(deadline,report):return None
+ JOURNAL.unlink()
+ # If this last fsync fails, original absence was already durable. A
+ # resurrected marker still demands a fresh unstarted exact proof.
+ sync_state()
  report('committed-registration-recovered');return None
 
 def _protected_read(transport,gate,controller,expected):
@@ -867,19 +921,17 @@ def _tick_locked(controller,deadline,report,decisions):
  # Avoid a native snapshot or start-gate acquisition on idle, lease-free
  # ticks. An orphan may remain even when there is no parked work to dispatch.
  if markers.present(FREEZE):return none("frozen")
- pending_registration=rt.exists_strict(REGISTRATION)
+ pending_registration=rt.exists_strict(REGISTRATION) or journal_exists()
  if pending_registration and not protected:raise rt.Deferred('uncertain registration; manual review required')
- if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
  if not pending_registration:
   records=read()
   if not any(r['phase']=='parked' or protected and r['phase']=='dispatching' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
  with rt.Gate(wait=1) as gate:
   rt.ensure_current_config()
   if markers.present(FREEZE):return none("frozen")
-  if rt.exists_strict(REGISTRATION):
+  if rt.exists_strict(REGISTRATION) or journal_exists():
    if not protected:raise rt.Deferred('uncertain registration; manual review required')
    return _recover_committed_registration(rt.SOURCE_DELIVERY,gate,controller,deadline,report)
-  if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
   records=read()
   pending=_reserved_stashes(records)
   overflow=len(pending)>MAX_PARKED

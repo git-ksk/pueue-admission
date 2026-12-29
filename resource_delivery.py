@@ -425,6 +425,7 @@ class NativeDelivery:
     def preflight_token(self,token,*,own_registration=False,after_raw_journal=False):
         import resource_park as park
         if type(token) is not str or not _TOKEN.fullmatch(token):raise reject()
+        if self.rt.exists_strict(park.JOURNAL):raise reject()
         if (token in self.durable_tokens() or token in self.token_inventory(self.raw())
                 or any(rec.get("token")==token for rec in park.read().values())):
             raise reject()
