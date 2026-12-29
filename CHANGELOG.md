@@ -2,11 +2,11 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
-## Unreleased v0.1.2 — protected registration reliability
+## [0.1.2] — 2026-12-29 UTC — protected registration reliability
 
 - Explicit same-ID registration reconciliation for an already authenticated never-released native stash (#63).
 - Bound gate-scoped protected snapshot history scans and report privacy-safe intake phases; no enlarged admission budget (#64).
-- Exact-version compatible protected update candidate, preserving custody, existing task identities and old installed files, with CLOSED recovery and final activation gates (#65). Native/package acceptance and publication remain separate.
+- Explicit update from the supported post-release v0.1.1 host-route package, preserving custody, existing task identities and old installed files, with CLOSED recovery and final activation gates (#65). See the [release notes](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.2) for the package revision and hosted runner exception.
 
 ## [0.1.1] — Release notes (2026-12-28 UTC)
 

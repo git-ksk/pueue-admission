@@ -8,7 +8,7 @@ a service or edits a daemon, queue, PATH, shell profile or existing HOME.
 
 ## Protected v0.1.1 installation
 
-For new v0.1.1 managed submissions, use the reviewed artifact and the explicit owner steps in [protected setup](protected-setup.md). The historical flat installation example below is for v0.1.0 compatibility only; a new protected installation without verified custody holds rather than creating a raw task. No automatic update, migration, daemon setup or custody activation occurs implicitly.
+For new v0.1.2 managed submissions, use the reviewed artifact and the explicit owner steps in [protected setup](protected-setup.md). The historical flat installation example below is for v0.1.0 compatibility only; a new protected installation without verified custody holds rather than creating a raw task. No automatic update, migration, daemon setup or custody activation occurs implicitly.
 
 ## Historical flat installation (v0.1.0)
 
@@ -71,7 +71,7 @@ calling. A numeric response identifies the accepted native task. Retry
 only an identical keyed call after timeout or lost acknowledgement.
 No new ID, unkeyed fallback, native restart of a task or automatic replay.
 A changed fingerprint, missing history or journal requires investigation.
-The v0.1.2 candidate adds a fixed `INTAKE HOLD stage=...` diagnostic to
+v0.1.2 adds a fixed `INTAKE HOLD stage=...` diagnostic to
 protected submission failures. It identifies the last phase only, never
 proves whether an external action occurred. For example a failed
 `post-bind-snapshot` or `commit-confirmation` may leave an existing native
@@ -120,7 +120,7 @@ backlog. Never manually clear registration or recovery journals.
 
 ### Interrupted protected keyed registration
 
-The v0.1.2 candidate adds a narrow, explicit recovery operation to the
+v0.1.2 adds a narrow, explicit recovery operation to the
 selected protected manager (not available in the published v0.1.1 package):
 
 ```sh
@@ -284,7 +284,7 @@ result between native task identities or generations. This is an isolated accept
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
 
 
-## Compatible protected package update (v0.1.2 candidate)
+## Compatible protected package update (v0.1.2)
 
 Ordinary upgrade, rollback and uninstall still refuse protected state. The
 separate `install.py upgrade-protected-compatible` action is deliberately

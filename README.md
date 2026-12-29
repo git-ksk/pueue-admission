@@ -2,7 +2,7 @@
 
 Resource-aware admission control for local development and coding agents, built on [Pueue](https://github.com/Nukesor/pueue).
 
-**v0.1.1 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
+**v0.1.2 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
 ## Architecture
 
@@ -16,7 +16,7 @@ The verified native CI target is macOS on Apple Silicon with Pueue 4.0.5 and Pyt
 
 Use positional submission with `--request-id` for durable non-deploy work. A periodic dispatcher releases eligible stashes after conflict and recovery checks. Unkeyed compatibility submissions and separately authorized deploys use direct registration. Post-enqueue resource changes can still cause worker-slot waiting. Uncertain execution requires reconciliation. Actual payload exit is observed separately from native wrapper and cleanup results. A protected v2 request can explicitly opt into a directly owned sidecar using the [owned helper contract](docs/supervision-recovery.md#explicit-owned-helper); only its directly owned child is automatically terminated and reaped. Arbitrary detached grandchildren remain HOLD.
 
-See the [release roadmap](docs/roadmap.md), [v0.1.1 verification and publication gates](docs/releasing.md#v011-acceptance-and-publication-boundary), [releases](https://github.com/git-ksk/pueue-admission/releases), and [milestones](https://github.com/git-ksk/pueue-admission/milestones).
+See the [release roadmap](docs/roadmap.md), [v0.1.2 verification and installation notes](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.2), [releases](https://github.com/git-ksk/pueue-admission/releases), and [milestones](https://github.com/git-ksk/pueue-admission/milestones).
 
 ## Development and CI
 

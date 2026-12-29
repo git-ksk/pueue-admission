@@ -10,11 +10,12 @@ This is a development plan, not a release schedule. GitHub milestones track the 
 
 The public v0.1.1 tag and assets do not contain or claim a general migration of a pre-existing shared Mac queue. After release, #58–#60 added explicit login HOME separation, protected host routing and fixed maintenance, supporting a completed controlled transition of one existing Mac installation. This post-release local transition did not replace the v0.1.1 tag or assets and does not establish a general installation, migration or upgrade guarantee. The broader verifiable package and migration scope remains in #38.
 
+[v0.1.2](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.2) was published on 2026-12-29 UTC. The [milestone](https://github.com/git-ksk/pueue-admission/milestone/8) closed with #63, #64 and #65 completed. The release notes document the hosted runner exception and supported upgrade path.
+
 ## Upcoming milestones
 
 | Milestone | Issues | Exit criteria |
 | --- | --- | --- |
-| v0.1.2 — Protected registration reliability | #63, #64, #65 | Explicit same-ID reconciliation of a uniquely authenticated never-released native stash; bounded protected history inspection without enlarging intake budgets or weakening validation; verifiable compatible package update with retained history, custody and selector/queue identity. Require native macOS and fault/scale acceptance before release or live update. |
 | [v0.2.0 — Admission and operational improvements](https://github.com/git-ksk/pueue-admission/milestone/6) | #37, #38, #39, #43, #44, #61 | Durable pre-launch deferral across workload classes, verifiable installation and upgrades, structured outcomes, measured fairness, dispatcher health diagnostics, and verified lifecycle integration for third-party detached helpers or explicit conservative HOLD. |
 | [Registry scalability](https://github.com/git-ksk/pueue-admission/milestone/7) | #45 | Measure and bound registry growth while preserving request identity and recovery evidence. |
 

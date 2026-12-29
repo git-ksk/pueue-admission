@@ -1,10 +1,10 @@
-# Protected v0.1.1 owner setup (isolated target only)
+# Protected v0.1.2 owner setup (isolated target only)
 
 This procedure creates a new independent private queue. It does not migrate or
 change your existing Pueue daemon, default configuration, history or keys.
 Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for
-publication status and the reviewed v0.1.1 artifact. Obtain the full Git revision
-and checksum independently before using it; a repository checkout or candidate
+publication status and the reviewed v0.1.2 artifact. Obtain the full Git revision
+and checksum independently before using it. The ZIP uses the tested pre-merge revision listed in the release notes. Pass that revision to `--revision`. A repository checkout or candidate
 archive alone does not establish publication.
 
 ## Install and prepare
