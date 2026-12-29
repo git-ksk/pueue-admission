@@ -152,6 +152,7 @@ elif sys.argv[1:2]==["deploy"]:
             (["submit","audit"],"resource-submit",["audit"]),
             (["tick"],"resource_park.py",["service-tick"]),
             (["park-status"],"resource_park.py",["status"]),
+            (["reconcile-registration","new-key"],"resource_park.py",["reconcile-registration","new-key"]),
             (["guard","--min-free-gib","15","check"],"resource-guard",["--min-free-gib","15","check"]),
             (["status","--json"],"resource-status",["--json"]),
             (["telemetry","collect"],"resource-telemetry",["collect"]),
@@ -162,7 +163,7 @@ elif sys.argv[1:2]==["deploy"]:
             result=self.read();self.assertEqual((result["program"],result["argv"],result["home"],result["shared"]),
                                                   (program,forward,str(self.manager),True))
         self.log.unlink()
-        for args in (["guard","run","/bin/true"],["status","--task","7"],["telemetry","collect","--root","x"],
+        for args in (["reconcile-registration",KEY],["reconcile-registration","new-key","extra"],["guard","run","/bin/true"],["status","--task","7"],["telemetry","collect","--root","x"],
                      ["tick","--protected"],["maintenance","clean","0"*32],["maintenance","tick","--","true"],["submit","freeze-build"],["submit","audit","--protected"]):
             self.assertEqual(self.call(*args)[0],75);self.assertFalse(self.log.exists())
 

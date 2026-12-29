@@ -77,6 +77,7 @@ def select_lock(login):
 
 
 def read_active(root, lock, login):
+    need(not os.path.lexists(root/"compatible-upgrade-pending.json"))
     raw=package.private_file(root/"selector.json",16384,0o600)
     data=package.strict_json(raw)
     need(type(data) is dict and type(data.get("schema")) is int and data["schema"] == 1
@@ -179,6 +180,10 @@ def command_for(args, login, view, review):
         return "resource-status",rest
     if verb=="tick":
         need(not rest);return "resource_park.py",["service-tick"]
+    if verb=="reconcile-registration":
+        need(len(rest)==1 and legacy.matches(legacy.REQUEST,rest[0]))
+        need(not any(rec.request_id==rest[0] for rec in view.registry.records))
+        return "resource_park.py",["reconcile-registration",rest[0]]
     if verb=="park-status":
         need(not rest);return "resource_park.py",["status"]
     if verb=="telemetry":

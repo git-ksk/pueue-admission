@@ -20,7 +20,8 @@ import sys
 import sysconfig
 import zipfile
 
-VERSION="0.1.1"
+VERSION="0.1.2"
+PREVIOUS_VERSION="0.1.1"
 TARGET="macos-arm64-cpython3.14"
 COMMANDS=("resource-submit","resource-status","resource-guard","resource-telemetry","resource-parallel","resource-output","resource-protected-setup","resource-owned-helper")
 LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config.py","resource_dispatch.py",
@@ -28,13 +29,14 @@ LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config
                 "resource_platform.py","resource_recovery.py","resource_runtime.py","resource_waiting.py")
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py","resource_diagnostics.py","resource_delivery.py","resource_output.py","resource_file_custody.py","resource_protected.py","resource_owned_helper.py",
     "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
-# Only two exact package inventories are recognized: the shipped v0.1.1
-# and the complete host route + maintenance candidate. No partial migration
-# capability and no unreleased intermediate inventory is accepted.
+# Only exact version/inventory pairs: shipped v0.1.1, its complete
+# post-release host route + maintenance generation, and full v0.1.2.
+# No partial capability or unknown intermediate inventory.
 RELEASED_SOURCE_FILES=SOURCE_FILES
 COMMANDS=COMMANDS+("disk-maintenance","resource-migration-route")
-SOURCE_FILES=RELEASED_SOURCE_FILES+("disk-maintenance","resource_maintenance.py",
+PREVIOUS_ROUTE_SOURCE_FILES=RELEASED_SOURCE_FILES+("disk-maintenance","resource_maintenance.py",
                                   "resource-migration-route","resource_migration_route.py","resource_legacy_routing.py")
+SOURCE_FILES=PREVIOUS_ROUTE_SOURCE_FILES+("resource_compatible_upgrade.py","resource_registration_recovery.py")
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,
@@ -229,13 +231,19 @@ def parse_artifact(raw,expected_sha,revision):
         raise stop()
     entries=zip_entries(raw,outer=True)
     selected=None
-    for inventory in (SOURCE_FILES,RELEASED_SOURCE_FILES):
+    if "package.json" not in entries:raise stop()
+    recorded=strict_json(entries["package.json"])
+    version=recorded.get("version") if type(recorded) is dict else None
+    # Exact historical inventory/version pairs only. Never infer a version
+    # from a subset or allow an unknown provider/metadata schema.
+    inventories=((SOURCE_FILES,) if version==VERSION else
+                 (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==PREVIOUS_VERSION else ())
+    for inventory in inventories:
         expected={"package.json",*("source/"+n for n in inventory),*("wheels/"+n for n in WHEELS)}
         if set(entries)==expected:selected=inventory;break
     if selected is None:raise stop()
     files={n:entries["source/"+n] for n in selected}
-    recorded=strict_json(entries["package.json"])
-    meta={"schema":2,"version":VERSION,"target":TARGET,"revision":revision,
+    meta={"schema":2,"version":version,"target":TARGET,"revision":revision,
           "source":source_record(files),"wheels":WHEELS}
     if canonical(recorded)!=canonical(meta):raise stop()
     wheels={n:entries["wheels/"+n] for n in WHEELS}
@@ -274,7 +282,7 @@ def populate(folder,raw,external_sha,revision):
         while parent!=folder:
             required_dirs.add(parent);parent=parent.parent
         write_file(path,data,0o500 if name in COMMANDS else 0o400)
-    manifest={"schema":2,"version":VERSION,"target":TARGET,"revision":meta["revision"],
+    manifest={"schema":2,"version":meta["version"],"target":TARGET,"revision":meta["revision"],
               "artifact_sha256":external_sha,"files":expected_inventory(files)}
     write_file(folder/"manifest.json",canonical(manifest),0o400)
     for directory in sorted(required_dirs,key=lambda p:len(p.parts),reverse=True):
@@ -290,7 +298,7 @@ def verify_generation(folder):
         raise stop()
     raw=private_file(folder/"release.zip",MAX_ARCHIVE,0o400)
     meta,files=parse_artifact(raw,manifest["artifact_sha256"],manifest["revision"])
-    expected={"schema":2,"version":VERSION,"target":TARGET,"revision":meta["revision"],
+    expected={"schema":2,"version":meta["version"],"target":TARGET,"revision":meta["revision"],
               "artifact_sha256":digest(raw),"files":expected_inventory(files)}
     if canonical(manifest)!=canonical(expected):raise stop()
     dirs={folder}

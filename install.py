@@ -245,7 +245,17 @@ def custody_status(home):
     except (OSError,ValueError,TypeError,KeyError,AttributeError):return "UNAVAILABLE_HELD"
 
 
-def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None):
+def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None,
+           compatible_plan=None,compatible_plan_sha=None,compatible_phase=None,confirm_recover=False):
+    if action=="upgrade-protected-compatible":
+        from resource_compatible_upgrade import manage as update, FinalizationHeld, FinalizationUncertain
+        if generation is not None or compatible_plan is None or compatible_plan_sha is None or compatible_phase is None:
+            raise ValueError("explicit compatible update plan, external checksum and phase required")
+        try:return update(home,artifact,artifact_sha256,revision,compatible_plan,compatible_plan_sha,compatible_phase,confirm_recover)
+        except (FinalizationHeld,FinalizationUncertain):raise
+        except (Exception,KeyboardInterrupt):raise ValueError("compatible protected update held; inspect selector and progress") from None
+    if any(x is not None for x in (compatible_plan,compatible_plan_sha,compatible_phase)) or confirm_recover:
+        raise ValueError("compatible update options require explicit compatible update")
     if not home.is_absolute() or home.resolve() != home or home == Path.home().resolve():
         raise ValueError("use a separate absolute canonical HOME")
     # Verify external provenance before creating any target namespace.
@@ -371,19 +381,27 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["doctor", "install", "upgrade", "rollback", "uninstall"])
+    parser.add_argument("action", choices=["doctor", "install", "upgrade", "rollback", "uninstall", "upgrade-protected-compatible"])
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--generation")
     parser.add_argument("--artifact",type=Path)
     parser.add_argument("--artifact-sha256")
     parser.add_argument("--revision")
     parser.add_argument("--confirm-offline", action="store_true")
+    parser.add_argument("--compatible-plan",type=Path)
+    parser.add_argument("--compatible-plan-sha256")
+    parser.add_argument("--compatible-phase",choices=("switch","recover","finalize"))
+    parser.add_argument("--confirm-recover",action="store_true")
     args = parser.parse_args()
     if args.action != "doctor" and not args.confirm_offline:
+        if args.action=="upgrade-protected-compatible":
+            parser.error("quiesce the exact planned host actors, preserve the daemon and pass --confirm-offline")
         parser.error("freeze producers, drain, stop the private namespace and pass --confirm-offline")
     os.umask(0o077)
     try:
         manage(args.action,args.target,args.generation,artifact=args.artifact,
-               artifact_sha256=args.artifact_sha256,revision=args.revision)
+               artifact_sha256=args.artifact_sha256,revision=args.revision,
+               compatible_plan=args.compatible_plan,compatible_plan_sha=args.compatible_plan_sha256,
+               compatible_phase=args.compatible_phase,confirm_recover=args.confirm_recover)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"Installer stopped: {exc}\n")

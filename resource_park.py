@@ -24,7 +24,7 @@ def save(i,record):
  fd=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
  try:os.fsync(fd)
  finally:os.close(fd)
-def read():
+def _read_records(private=None):
  root();records={}
  for name in os.listdir(ROOT):
   if not name.endswith('.json'):continue
@@ -32,9 +32,12 @@ def read():
   if not p.stem.isdigit():raise rt.Deferred('invalid parked registry name')
   s=p.lstat()
   if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_nlink!=1 or s.st_mode&0o077:raise rt.Deferred('unsafe parked registry record')
-  r=json.loads(p.read_text())
+  r=json.loads(p.read_text()) if private is None else private(p)
   if r.get('id')!=p.stem or r.get('phase') not in ('parked','dispatching','dispatched','held','revoked') or not isinstance(r.get('created'),(int,float)) or not math.isfinite(r['created']):raise rt.Deferred('invalid parked record')
   records[p.stem]=r
+ return records
+def read():
+ records=_read_records()
  if rt.INSTALLED:
   st=INDEX.lstat()
   if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
@@ -96,6 +99,8 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  if protected:transport.preflight_token(token)
  elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
  argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2',*rt.config_worker_args(),'--',*cmd]
+ stage=getattr(transport,'intake_stage',None) if protected else None
+ if stage is not None:stage('registration-journal')
  # Persist intent before the non-idempotent external action. A crash, lost
  # response or failed registry sync leaves the journal to block dispatch.
  intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':(rt.SOURCE_DELIVERY.request_hash(kind,label,disk,floor,cmd,cwd) if rt.SOURCE_DELIVERY is not None else hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest()),'request_id':request_id}
@@ -112,22 +117,108 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
   else:
    i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
   if not i.isdigit() or i in records:raise rt.Deferred('ambiguous parked registration')
+  if stage is not None:stage('post-bind-snapshot')
   t=rt.state()['tasks'][i];rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':dispatch.fingerprint(t),'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
   if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t):raise rt.Deferred('parked identity mismatch')
   if request_id is not None:rec.update(request_id=request_id,request_hash=request_hash(kind,label,disk,floor,cmd,cwd))
+  if stage is not None:stage('registry-commit')
   save(i,rec)
   if rt.INSTALLED:
+   if stage is not None:stage('index-commit')
    rt.write_lease(INDEX,registration_index({**records,i:rec}))
    sync_state()
+  if protected:
+   if stage is not None:stage('commit-confirmation')
+   transport.confirm_parked_commit(i,rec,t)
   # Once the record is durable and journal removal succeeds, return the ID.
   # Failure of the final directory sync can only resurrect the hold on reboot;
   # it must not tell a caller to resubmit a committed registration.
+  if stage is not None:stage('journal-retire')
   REGISTRATION.unlink()
  except (Exception,KeyboardInterrupt) as e:
   raise rt.Deferred('registration uncertain; do not retry; reconcile journal') from e
  try:sync_state()
  except OSError:pass # durable record already exists; retry same request ID if acknowledgment lost
  return i
+
+def reconcile_registration(request_id):
+ # Explicit operator action, not an automatic recovery or a second submit.
+ # Only an already sealed/bound, never-released protected stash is eligible.
+ # This same gate excludes normal registry writers and worker authorization.
+ from resource_payload import _strict_json
+ transport=rt.SOURCE_DELIVERY
+ if (not rt.INSTALLED or transport is None or not isinstance(request_id,str)
+     or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',request_id)):
+  raise rt.Deferred('protected registration recovery unavailable')
+ try:
+  with rt.Gate(wait=30) as gate,tick_budget(seconds=15):
+   rt.ensure_current_config()
+   if journal_exists():raise rt.Deferred('interrupted reconciliation')
+   rt.check_emergency()
+   def private(path,limit=1024*1024):
+    return _strict_json(transport.endpoint.private(path,limit))
+   owned=registration_identity(REGISTRATION.lstat())
+   intent=private(REGISTRATION,4096)
+   expected={'phase','token','class','group','created','payload_hash','request_id'}
+   if (type(intent) is not dict or set(intent)!=expected or intent['phase']!='registering'
+       or not isinstance(intent['token'],str) or not re.fullmatch('[0-9a-f]{32}',intent['token'])
+       or intent['class'] not in ad.DURABLE or intent['group']!=ad.GROUP[intent['class']]
+       or type(intent['created']) not in (int,float) or not math.isfinite(intent['created'])
+       or intent['created']<=0 or intent['created']>time.time()
+       or any(type(intent[k]) is not str or not re.fullmatch('[0-9a-f]{64}',intent[k])
+              for k in ('payload_hash','request_id'))):
+    raise rt.Deferred('invalid registration intent')
+   records=_read_records(private)
+   index=private(INDEX)
+   with transport.dispatch_read_scope(gate):
+    i,rec,raw=transport.registration_recovery_proof(intent,request_id,records)
+    # Only the candidate's own write may be missing from the index.
+    # An index-only entry implies record loss, not a possible write order.
+    # Never repair an unrelated index discrepancy or replace any record.
+    previous=records.get(i)
+    if previous is not None:
+     if (set(previous)!=set(rec) or any(type(previous[k]) is not type(rec[k]) or previous[k]!=rec[k]
+                     for k in rec if k!='created')
+          or type(previous['created']) not in (int,float) or not math.isfinite(previous['created'])
+          or not intent['created']<=previous['created']<=time.time()):
+      raise rt.Deferred('registration record changed')
+     rec=previous
+    others={k:v for k,v in records.items() if k!=i}
+    candidate={**others,i:rec}
+    def exact(a,b):return json.dumps(a,sort_keys=True,allow_nan=False)==json.dumps(b,sort_keys=True,allow_nan=False)
+    if (not exact(index,registration_index(others)) and
+        (previous is None or not exact(index,registration_index(candidate)))):
+     raise rt.Deferred('registration index changed')
+    if sum(r['phase']=='parked' for r in others.values())>=MAX_PARKED:
+     raise rt.Deferred('parked capacity reached')
+    transport._reconfirm_dispatch()
+    def unchanged():
+     rt.ensure_current_config()
+     fresh=transport.raw()
+     if (registration_identity(REGISTRATION.lstat())!=owned or private(REGISTRATION,4096)!=intent
+         or fresh['tasks'].get(i)!=raw or journal_exists()
+         or transport.token_inventory(fresh).get(intent['token'])!=[(i,rec['task_created_at'],True)]):
+      raise rt.Deferred('registration recovery evidence changed')
+     rt.check_emergency()
+     transport.assert_unreleased_registration(intent['token'])
+    unchanged()
+    if previous is None:save(i,rec)
+    # Existing record may reflect an interrupted directory fsync.
+    rt.sync_directory(ROOT)
+    if not exact(index,registration_index(candidate)):rt.write_lease(INDEX,registration_index(candidate))
+    sync_state()
+    if not exact(_read_records(private),candidate) or not exact(private(INDEX),registration_index(candidate)):
+     raise rt.Deferred('registration recovery verification failed')
+    transport._reconfirm_dispatch()
+    unchanged()
+    # Only now can the existing dispatcher observe a normal parked record.
+    REGISTRATION.unlink()
+    try:sync_state()
+    except OSError:pass # durable registry/index, possible reboot re-fence
+    return i
+ except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,TickExpired,subprocess.SubprocessError):
+  # Do not surface raw native rows, payloads or exceptions.
+  raise rt.Deferred('protected registration recovery held') from None
 
 def intake_enabled():
  # Deliberate freeze returns ordinary submissions to the old route. Unknown
@@ -308,7 +399,7 @@ def main():
   def error(self,message):
    if rt.INSTALLED:raise rt.Deferred('invalid protected arguments')
    return super().error(message)
- ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
+ ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');r=sp.add_parser('reconcile-registration');r.add_argument('request_id');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
  # Deny-only controls remain available while custody is locked or
  # unavailable. No observation/release authorization is granted here.
  if a.action not in ('freeze','revoke'):
@@ -317,6 +408,9 @@ def main():
    if a.action=='service-tick':print('DISPATCH HOLD authority',file=sys.stderr,flush=True)
    raise
  if a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))
+ elif a.action=='reconcile-registration':
+  if cmd:raise rt.Deferred('invalid protected arguments')
+  print(reconcile_registration(a.request_id))
  elif a.action=='tick':print('dispatch',tick())
  elif a.action=='service-tick':
   reason=[]
