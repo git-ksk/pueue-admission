@@ -189,8 +189,15 @@ class UpgradeFixture(Fixture):
         observed=json.loads(self.routed("status","--json"))["pending_registration"]
         need(observed["state"]=="PENDING_COMMITTED_OBSERVED" and observed["native_id"]==committed
              and type(observed["age_seconds"]) is int and observed["age_seconds"]>=0)
-        need(not self.routed("tick").strip() and not journal.exists() and self.rows()==committed_rows
-             and registry_bytes()==saved_registry and index_path.read_bytes()==saved_index and not execution.exists())
+        retirement=self.state/"resource-park-reconcile.json"
+        original=journal.read_bytes()
+        need(not self.routed("tick").strip() and journal.read_bytes()==original
+             and retirement.exists() and json.loads(retirement.read_bytes())["phase"]=="retiring-registration-v1"
+             and self.rows()==committed_rows and registry_bytes()==saved_registry
+             and index_path.read_bytes()==saved_index and not execution.exists())
+        need(not self.routed("tick").strip() and not journal.exists() and not retirement.exists()
+             and self.rows()==committed_rows and registry_bytes()==saved_registry
+             and index_path.read_bytes()==saved_index and not execution.exists())
         self.stage="committed-same-native-id-child"
         need(self.routed("tick").strip()==("DISPATCH "+committed).encode())
         self.terminal(committed,"committed")

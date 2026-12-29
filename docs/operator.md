@@ -90,11 +90,14 @@ that exact fully committed journal. It authenticates the original intent,
 record, index, protected payload binding and fingerprint; the task must
 still be the unique unscheduled stash with no release or execution
 witness. A frozen manager, conflicting reconciliation, unresolved lease,
-ambiguous record or changed custody remains HOLD. The retirement tick
-does not release, enqueue, repair any registry entry or add a task. The
-next normal tick can independently select that same native ID. Before
+ambiguous record or changed custody remains HOLD. The preparation and retirement ticks
+do not release, enqueue, repair any registry entry or add a task. A normal
+tick after retirement can independently select that same native ID. Before
 removing the original registration journal it fsyncs a distinct, private
-retirement marker at the existing reconciliation-journal path. If either
+retirement marker at the existing reconciliation-journal path. That tick
+reports `WAIT retirement-prepared`; both files remain, and the next
+tick independently authenticates the marker and original before removal.
+If either
 original-journal removal or its directory sync is interrupted, the marker
 blocks new admission and dispatch. A later tick can resume only after
 fresh authentication of the same exact still-unreleased committed record,

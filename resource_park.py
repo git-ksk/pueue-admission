@@ -1,7 +1,7 @@
 """Explicit pilot intake and one-shot dispatcher for cooperative Pueue jobs.
 No restart command, no queue reset, no automatically adopted manual stashes.
 """
-import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib,threading,datetime
+import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib,threading,datetime,base64
 import resource_runtime as rt, resource_admission as ad, resource_dispatch as dispatch
 import resource_markers as markers
 import resource_recovery as recovery
@@ -535,18 +535,27 @@ _RETIRING='retiring-registration-v1'
 def _retirement_digest(value):
  return hashlib.sha256(_exact_dispatch(value).encode('ascii')).hexdigest()
 
-def _retirement_marker():
- value,raw,pin=_private_registration_witness(JOURNAL,8192)
- if (type(value) is not dict or set(value)!={'phase','intent','journal_sha256','id','birth','record','registry','index','configuration'}
+def _retirement_marker(witness=None):
+ value,raw,pin=_private_registration_witness(JOURNAL,8192) if witness is None else witness
+ if (type(value) is not dict or set(value)!={'phase','intent','journal_bytes','journal_sha256','id','birth','record','registry','index','configuration'}
      or value['phase']!=_RETIRING or not _index_matches(_INDEX_ID,value['id'])
      or type(value['birth']) is not str or not 0<len(value['birth'])<=128
      or not all(_index_matches(_INDEX_HASH,value[k]) for k in ('journal_sha256','record','registry','index','configuration'))):
   raise rt.Deferred('invalid retirement marker')
  _validate_registration_intent(value['intent'])
+ from resource_package import strict_json
+ if type(value['journal_bytes']) is not str or len(value['journal_bytes'])>5464:
+  raise rt.Deferred('invalid retirement marker journal')
+ original=base64.b64decode(value['journal_bytes'],validate=True)
+ if (len(original)>4096 or base64.b64encode(original).decode('ascii')!=value['journal_bytes']
+     or hashlib.sha256(original).hexdigest()!=value['journal_sha256']
+     or _exact_dispatch(_validate_registration_intent(strict_json(original)))!=_exact_dispatch(value['intent'])):
+  raise rt.Deferred('retirement marker journal changed')
  return value,raw,pin
 
-def _retirement_value(transport,intent,original_sha,ident,record,records):
- return {'phase':_RETIRING,'intent':intent,'journal_sha256':original_sha,'id':ident,
+def _retirement_value(transport,intent,original,ident,record,records):
+ return {'phase':_RETIRING,'intent':intent,'journal_bytes':base64.b64encode(original).decode('ascii'),
+         'journal_sha256':hashlib.sha256(original).hexdigest(),'id':ident,
          'birth':record['task_created_at'],'record':_retirement_digest(record),
          'registry':_retirement_digest(records),'index':_retirement_digest(registration_index(records)),
          'configuration':_retirement_digest([rt.CONFIG.identity_digest,transport.policy_digest(),
@@ -601,7 +610,11 @@ def pending_registration_summary(transport=None,state=None,evidence=None,digest=
  try:
   if not rt.exists_strict(REGISTRATION):
    if not journal_exists():return None
-   marker=_retirement_marker()
+   witness=_private_registration_witness(JOURNAL,8192);value=witness[0]
+   if (type(value) is dict and set(value)=={'phase','ids','time'} and value['phase']=='reconciling'
+       and type(value['ids']) is list and all(_index_matches(_INDEX_ID,i) for i in value['ids'])
+       and type(value['time']) in (int,float) and 0<value['time']<=time.time()):return None
+   marker=_retirement_marker(witness)
    age=time.time()-marker[0]['intent']['created']
    if math.isfinite(age) and age>=0:summary['age_seconds']=int(age)
    return summary
@@ -649,11 +662,11 @@ def _recover_committed_registration(transport,gate,controller,deadline,report):
  original=_registration_witness(transport) if rt.exists_strict(REGISTRATION) else None
  if not marker and not original:raise rt.Deferred('registration evidence unavailable')
  intent=original[0] if original else marker[0]['intent']
- original_sha=hashlib.sha256(original[1]).hexdigest() if original else marker[0]['journal_sha256']
+ original_bytes=original[1] if original else base64.b64decode(marker[0]['journal_bytes'],validate=True)
  _registration_recovery_fence(retiring=marker is not None)
  records,registry_pin=_dispatch_registry()
  ident,record=_committed_registration_record(intent,records)
- expected=_retirement_value(transport,intent,original_sha,ident,record,records)
+ expected=_retirement_value(transport,intent,original_bytes,ident,record,records)
  if marker and _exact_dispatch(marker[0])!=_exact_dispatch(expected):
   raise rt.Deferred('retirement marker evidence changed')
  def unchanged():
@@ -674,18 +687,26 @@ def _recover_committed_registration(transport,gate,controller,deadline,report):
  # The exact already-existing record/index must be durable before forming
  # the fence. No registry/index write or unrelated recovery is permitted.
  rt.sync_directory(ROOT);sync_state()
- if marker is None:
-  fd=os.open(JOURNAL,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
-  with os.fdopen(fd,'wb') as stream:
-   stream.write(_exact_dispatch(expected).encode('ascii'));stream.flush();os.fsync(stream.fileno())
-  marker=_retirement_marker()
-  if _exact_dispatch(marker[0])!=_exact_dispatch(expected):raise rt.Deferred('retirement marker changed')
- _sync_retirement_marker(marker)
+ if marker is not None:_sync_retirement_marker(marker)
  target.take()
  transport.recheck_dispatch_target(target)
  unchanged()
  transport.assert_unreleased_registration(intent['token'])
  target.check()
+ if marker is None:
+  if not _remaining_dispatch(deadline,report):return None
+  report('protected-registration-prepare')
+  fd=os.open(JOURNAL,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+  with os.fdopen(fd,'wb') as stream:
+   stream.write(_exact_dispatch(expected).encode('ascii'));stream.flush();os.fsync(stream.fileno())
+  marker=_retirement_marker()
+  if _exact_dispatch(marker[0])!=_exact_dispatch(expected):raise rt.Deferred('retirement marker changed')
+  _sync_retirement_marker(marker)
+  unchanged()
+  # File creation can alter APFS manager-directory metadata. Nothing
+  # authorizes removal on this pre-creation snapshot. A new tick must
+  # independently authenticate the original and marker before removal.
+  report('retirement-prepared');return None
  if not _remaining_dispatch(deadline,report):return None
  report('protected-registration-retire')
  if original is not None:REGISTRATION.unlink()
@@ -1017,7 +1038,7 @@ def main():
   except rt.LockBusy:diagnostic('WAIT lock-busy')
   except ad.RetryAdmission:diagnostic('WAIT resource-postpone')
   except TickExpired:
-   stage=next((value for value in reversed(reason) if value in ('protected-initial-read','protected-fresh-read','protected-phase-write','protected-release','protected-recovery-read','protected-recovery-phase','protected-registration-read','protected-registration-retire')),None)
+   stage=next((value for value in reversed(reason) if value in ('protected-initial-read','protected-fresh-read','protected-phase-write','protected-release','protected-recovery-read','protected-recovery-phase','protected-registration-read','protected-registration-prepare','protected-registration-retire')),None)
    diagnostic('HOLD tick-budget'+(' stage='+stage if stage else ''))
   except (OSError,subprocess.SubprocessError):diagnostic('HOLD io')
   except (rt.Deferred,RuntimeError,ValueError,TypeError,KeyError,AttributeError):diagnostic('HOLD authority')

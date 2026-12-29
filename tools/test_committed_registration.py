@@ -1,5 +1,7 @@
 """#84 committed-only retirement, real synthetic custody; no live daemon."""
 import contextlib
+import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -57,15 +59,21 @@ class CommittedRegistration(unittest.TestCase):
     def untouched(self):return self.registry_bytes(),self.index.read_bytes(),json.dumps(self.queue,sort_keys=True)
 
     def case_scale(self,count):
-        record=self.committed(count);before=self.untouched();offset=len(self.calls)
-        with patch.object(self.transport,'capture_dispatch',wraps=self.transport.capture_dispatch) as capture,patch.object(park.recovery,'recover_locked',side_effect=AssertionError('registration recovery never archives unrelated leases')):
-            (out,err),scans,elapsed=self.counted(self.service)
-        self.assertEqual((out,err),('','DISPATCH WAIT committed-registration-recovered'))
-        self.assertEqual(scans,{'manager':2,'generation':2});capture.assert_called_once()
-        self.assertEqual(self.calls[offset:],['status','status']);self.assertFalse(self.journal.exists())
-        self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[]);self.absent_release(record['token'])
-        self.assertLess(elapsed,8.)
-        print('COMMITTED_RETIREMENT',json.dumps({'history':count,'scans':scans,'seconds':round(elapsed,4)}),flush=True)
+        record=self.committed(count);before=self.untouched();raw=self.journal.read_bytes()
+        for expected in ('retirement-prepared','committed-registration-recovered'):
+            offset=len(self.calls)
+            with patch.object(self.transport,'capture_dispatch',wraps=self.transport.capture_dispatch) as capture,patch.object(park.recovery,'recover_locked',side_effect=AssertionError('registration recovery never archives unrelated leases')):
+                (out,err),scans,elapsed=self.counted(self.service)
+            prepared=expected=='retirement-prepared'
+            self.assertEqual((out,err),('',f'DISPATCH WAIT {expected}'+(' partial-reconciliation' if prepared else '')))
+            self.assertEqual(scans,{'manager':2,'generation':2});capture.assert_called_once()
+            self.assertEqual(self.calls[offset:],['status','status'])
+            self.assertEqual(self.journal.exists(),prepared);self.assertEqual(park.JOURNAL.exists(),prepared)
+            if prepared:self.assertEqual(self.journal.read_bytes(),raw)
+            self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[]);self.absent_release(record['token'])
+            self.assertLess(elapsed,8.)
+            print('COMMITTED_'+('PREPARE' if prepared else 'RETIREMENT'),json.dumps({'history':count,'scans':scans,'seconds':round(elapsed,4)}),flush=True)
+            self.fresh_transport()
         self.assertEqual(self.service(),('DISPATCH 16',''));self.assertEqual(self.enqueued,['16'])
         self.assertEqual(self.registry_bytes('16'),{k:v for k,v in before[0].items() if k!='16.json'})
         self.assertEqual(self.index.read_bytes(),before[1]);self.assertEqual(park.read()['16']['phase'],'dispatched')
@@ -89,6 +97,8 @@ class CommittedRegistration(unittest.TestCase):
 
     def test_after_index_sync_interruption_only_retires_complete_journal(self):
         self.interrupt('after-index');before=self.untouched()
+        self.assertEqual(self.service(),('','DISPATCH WAIT retirement-prepared partial-reconciliation'))
+        self.assertEqual(self.untouched(),before);self.assertTrue(self.journal.exists());self.assertTrue(park.JOURNAL.exists())
         self.assertEqual(self.service(),('','DISPATCH WAIT committed-registration-recovered'))
         self.assertFalse(self.journal.exists());self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[])
 
@@ -103,6 +113,8 @@ class CommittedRegistration(unittest.TestCase):
             park.reconcile_registration(self.request)
         record=park.read()['16'];self.assertEqual(record['created'],json.loads(raw)['created'])
         before=self.untouched()
+        self.assertEqual(self.service(),('','DISPATCH WAIT retirement-prepared partial-reconciliation'))
+        self.assertEqual(self.untouched(),before);self.assertTrue(self.journal.exists())
         self.assertEqual(self.service(),('','DISPATCH WAIT committed-registration-recovered'))
         self.assertEqual(self.untouched(),before);self.assertEqual(self.enqueued,[])
         self.assertFalse(self.journal.exists());self.assertFalse(park.JOURNAL.exists())
@@ -128,6 +140,7 @@ class CommittedRegistration(unittest.TestCase):
 
     def test_original_unlink_sync_failure_marker_only_resumes_once(self):
         record=self.committed(2);before=self.untouched();normal=park.sync_state
+        self.assertEqual(self.service(),('','DISPATCH WAIT retirement-prepared partial-reconciliation'))
         def stopped():
             if not self.journal.exists():raise OSError('original absence durability unknown')
             return normal()
@@ -147,6 +160,20 @@ class CommittedRegistration(unittest.TestCase):
                     self.transport.submit('unit','synthetic new',['/bin/true'],512,15.0,request,env=self.payload.env)
         finally:os.chdir(previous)
         self.assertEqual(self.calls.count('add'),1);self.assertEqual(self.untouched(),before)
+        # Marker-only corruption of the original byte/hash/intent witness
+        # must not silently qualify, even with syntactically valid hex.
+        saved=park.JOURNAL.read_bytes();value=json.loads(saved)
+        raw=base64.b64decode(value['journal_bytes'],validate=True)
+        self.assertNotIn(self.request.encode(),raw);self.assertNotIn(b'synthetic-only',raw)
+        invalids=({'journal_sha256':'1'*64}, {'journal_bytes':'%%%%'},
+                  {'journal_bytes':base64.b64encode(raw+b' ').decode('ascii')},
+                  {'intent':{**value['intent'],'created':value['intent']['created']-1}},
+                  {'journal_bytes':base64.b64encode(b'{}').decode('ascii'),'journal_sha256':hashlib.sha256(b'{}').hexdigest()})
+        for changed in invalids:
+            self.put(park.JOURNAL,{**value,**changed})
+            self.assertEqual(self.service(),('','DISPATCH HOLD authority partial-reconciliation'))
+            self.assertFalse(self.journal.exists());self.assertEqual(self.untouched(),before)
+        park.JOURNAL.write_bytes(saved);park.JOURNAL.chmod(0o600)
         self.fresh_transport()
         self.assertEqual(self.service(),('','DISPATCH WAIT committed-registration-recovered'))
         self.assertEqual(self.untouched(),before);self.assertFalse(park.JOURNAL.exists())
@@ -155,6 +182,7 @@ class CommittedRegistration(unittest.TestCase):
 
     def test_final_marker_sync_uncertainty_reappeared_after_release_holds(self):
         record=self.committed(2);before=self.untouched();normal=park.sync_state;markers=[]
+        self.assertEqual(self.service(),('','DISPATCH WAIT retirement-prepared partial-reconciliation'))
         def stopped():
             if not self.journal.exists() and park.JOURNAL.exists():markers.append(park.JOURNAL.read_bytes())
             if not self.journal.exists() and not park.JOURNAL.exists():raise OSError('final marker sync')
@@ -211,6 +239,7 @@ class CommittedRegistration(unittest.TestCase):
 
     def test_retirement_deadline_after_unlink_preserves_fence(self):
         record=self.committed(2);before=self.untouched();normal=park.sync_state;fail=[]
+        self.assertEqual(self.service(),('','DISPATCH WAIT retirement-prepared partial-reconciliation'))
         def expire():
             if not self.journal.exists():
                 fail.append(True);raise park.TickExpired('fixture after unlink')
@@ -249,6 +278,11 @@ class CommittedRegistration(unittest.TestCase):
         summary=park.pending_registration_summary()
         self.assertEqual((summary['state'],summary['native_id']),('PENDING_UNVERIFIED',None))
         self.assertEqual(self.enqueued,[])
+        self.journal.unlink()
+        self.put(park.JOURNAL,{'phase':'reconciling','ids':['16'],'time':time.time()})
+        self.assertIsNone(park.pending_registration_summary())
+        self.put(park.JOURNAL,{'phase':'invalid fixture'})
+        self.assertEqual(park.pending_registration_summary(),{'state':'PENDING_UNVERIFIED','age_seconds':None,'native_id':None})
 
     def test_uninstalled_source_fixture_cannot_retire_without_index_authority(self):
         record=self.committed(2);before=self.untouched();raw=self.journal.read_bytes()
