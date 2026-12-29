@@ -100,8 +100,14 @@ def scale_seed(root,generation,dependency,partial=False):
                 while "Done" not in t.raw()["tasks"][ident]["status"] and time.monotonic()<end:time.sleep(.05)
                 actual=t.raw()["tasks"][ident]
                 need(actual["status"]["Done"]["result"]=="DependencyFailed" and actual["created_at"]==native.created_at
-                     and not (work/"forbidden").exists() and not (t.history/(token+".invoked")).exists()
-                     and not (t.history/(token+".claimed")).exists() and not rt.lease_names())
+                     and not (work/"forbidden").exists() and (t.history/(token+".release")).is_file()
+                     and not any(os.path.lexists(t.history/(token+suffix)) for suffix in
+                                 (".invoked",".attempt-observed",".entered",".claimed"))
+                     and not rt.lease_names())
+                for name in ("resource-waiting","resource-outcomes"):
+                    directory=rt.S/name
+                    if os.path.lexists(directory):
+                        need(not any(p.name.startswith((token+".",token+"-")) for p in directory.iterdir()))
             else:
                 need(t.raw()["tasks"][ident]==row);t.assert_unreleased_registration(token)
             t.ctx=t.payload=None
