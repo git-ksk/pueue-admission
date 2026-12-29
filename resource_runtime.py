@@ -169,6 +169,18 @@ def state(*,env=None,timeout=10):
     if not isinstance(result,dict) or not isinstance(result.get('tasks'),dict):
         raise Deferred('invalid native queue snapshot')
     return result
+def state_locked(gate):
+    # Reuse the existing protected scope for ONE Gate-held worker read.
+    # The view closes before returning, including on any observation error.
+    transport=SOURCE_DELIVERY;scope=getattr(transport,'dispatch_read_scope',None)
+    if scope is None:
+        if INSTALLED and transport is not None:raise Deferred('protected queue observation unavailable')
+        return state()
+    if gate is None or getattr(gate,'fd',None) is None:raise Deferred('protected queue observation unavailable')
+    try:
+        with scope(gate):return state()
+    except (RuntimeError,OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
+        raise Deferred('protected queue observation unavailable') from None
 def active(t):return any(x in t['status'] for x in ('Running','Paused'))
 def valid(s):return all(s.get('groups',{}).get(g,{}).get('parallel_tasks')==1 for g in GROUPS)
 def words(t):

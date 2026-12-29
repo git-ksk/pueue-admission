@@ -1208,20 +1208,25 @@ class NativeDelivery:
     def diagnostics_authorized(self,capture):
         return type(capture) is ProtectedCapture and capture.vault.bound==self.bound and capture.vault.attempt==self.attempt
 
-    def project(self):
+    def project(self,*,gate=None):
         import resource_waiting as waiting
+        if gate is not None and getattr(gate,"fd",None) is None:raise reject()
         raw=self.raw();fresh,row=self.native(raw,self.bound.token,self.ctx,"Running")
         if fresh!=self.bound.native or waiting.native_attempt(row["status"])!=self.attempt:raise reject()
-        snap=self.snapshot(raw)
+        if gate is None:snap=self.snapshot(raw)
+        else:
+            # Only this one authenticated snapshot uses the existing view.
+            # Drop it before primary, worker or claim authority checks.
+            with self.dispatch_read_scope(gate):snap=self.snapshot(raw)
         self.verify_primary(self.bound,self.prepared,snap)
         return snap["tasks"][fresh.task_id]
 
-    def _claim_checks(self):
-        # Worker claim remains uncached, including the fresh identity,
+    def _claim_checks(self,*,gate=None):
+        # Claim authority remains uncached, including the fresh identity,
         # current generation and exact ref/commitment in lane.consume.
         if getattr(self,"_dispatch_custody",None) is not None:raise reject()
         self.rt.ensure_current_config()
-        row=self.project()
+        row=self.project(gate=gate)
         self.verify_worker_environment(row)
         if self.bound.context!=self.ctx or self.policy_digest()!=self.ctx.policy:raise reject()
         if self.ctx.route=="park":
@@ -1231,20 +1236,20 @@ class NativeDelivery:
         self.validate_payload(self.prepared,self.ctx)
         return self.lane()
 
-    def claim(self):
-        lane=self._claim_checks()
+    def claim(self,*,gate=None):
+        lane=self._claim_checks(gate=gate)
         with self.authorize("claim",self.bound,self.attempt):
             actual=lane.consume(self.bound,self.prepared,self.attempt)
         if actual!=self.payload or os.fsencode(os.getcwd())!=actual.cwd:raise reject()
         self.after_claim()
         self._owned_claim=(self.bound,self.attempt,self.prepared)
 
-    def recheck_claim(self):
+    def recheck_claim(self,*,gate=None):
         # Verify the same already-consumed attempt without authorizing or
         # consuming again. Current native/worker/config authority and the
         # authenticated envelope plus private one-time fence must all agree.
         if getattr(self,"_owned_claim",None)!=(self.bound,self.attempt,self.prepared):raise reject()
-        lane=self._claim_checks()
+        lane=self._claim_checks(gate=gate)
         self.endpoint.verify()
         if not self.approval_valid(lane,self.ctx):raise reject()
         lane.verify_entered(self.bound,self.attempt)

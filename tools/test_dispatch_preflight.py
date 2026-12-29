@@ -102,6 +102,126 @@ class DispatchPreflight(unittest.TestCase):
                 "full_snapshots":len(scans),"scans":counts,"enqueue":1}),flush=True)
         self.assertNotIn("add",self.calls)
 
+    def running_worker(self,begin,count):
+        import resource_waiting as waiting
+        ident,token=self.parked(begin,count,"dispatched")
+        row=self.queue["tasks"][ident];stamp=row["created_at"]
+        row["status"]={"Running":{"enqueued_at":stamp,"start":stamp}}
+        t=self.transport
+        t.bound,t.prepared=t.inspect_row(ident,row)
+        t.ctx=t.bound.context;t.payload=t.prepared
+        t.attempt=waiting.native_attempt(row["status"])
+        self.assertIsNotNone(t.attempt)
+        return ident,token,t
+
+    def test_worker_four_fresh_observations_at_38_and_100_rows(self):
+        for count,begin in ((38,0),(100,38)):
+            if begin:self.queue["tasks"][str(1000+begin-1)]["status"]={"Done":{}}
+            ident,token,t=self.running_worker(begin,count)
+            raw_before=json.dumps(self.queue,sort_keys=True)
+            registry=self.registry_bytes();index=self.index.read_bytes()
+            views=[];original=t._scoped_snapshot
+            def observed(*args,**kwargs):
+                view=t._dispatch_custody
+                self.assertTrue(view.active);views.append(view)
+                return original(*args,**kwargs)
+            with rt.Gate(wait=1) as gate,patch.object(t,"_scoped_snapshot",side_effect=observed):
+                values=[]
+                for _ in range(3):
+                    snapshot,scans,seconds=self.counted(lambda:rt.state_locked(gate))
+                    self.assertEqual(scans,{"manager":2,"generation":2})
+                    self.assertIsNone(t._dispatch_custody)
+                    values.append(snapshot)
+                projected,scans,seconds=self.counted(lambda:t.project(gate=gate))
+                self.assertLessEqual(scans.get("manager",0),6)
+                self.assertLessEqual(scans.get("generation",0),6)
+            self.assertEqual(len(views),4)
+            self.assertEqual(len({id(view) for view in views}),4)
+            self.assertTrue(all(not view.active and view.provider is None and not view._refs
+                                and view._identity is None and view._current is None for view in views))
+            self.assertEqual(values,[values[0]]*3)
+            self.assertEqual(projected,values[0]["tasks"][ident])
+            self.assertEqual(set(values[0]["tasks"]),set(self.queue["tasks"]))
+            # Full authenticated projection parity against the independently
+            # established exact registry fingerprints and raw native identity.
+            lane=t.lane();records=park.read()
+            for i,row in values[0]["tasks"].items():
+                self.assertEqual(lane.fingerprint(row),records[i]["fingerprint"])
+                self.assertEqual(row["status"],self.queue["tasks"][i]["status"])
+                self.assertEqual(row["created_at"],self.queue["tasks"][i]["created_at"])
+                self.assertEqual(row["path"],os.fsdecode(self.payload.cwd))
+            self.assertEqual(json.dumps(self.queue,sort_keys=True),raw_before)
+            self.assertEqual(self.registry_bytes(),registry);self.assertEqual(self.index.read_bytes(),index)
+            self.assertFalse((self.history/(token+".claimed")).exists())
+            self.assertIsNone(t._dispatch_custody)
+            print("WORKER_OBSERVATION_SCALE "+json.dumps({"rows":count,"fresh_views":len(views),
+                "project_scans":scans,"project_seconds":round(seconds,4)}),flush=True)
+        self.assertNotIn("add",self.calls);self.assertNotIn("enqueue",self.calls)
+
+    def test_worker_scope_closed_before_claim_and_faults_fail_before_claim(self):
+        ident,token,t=self.running_worker(0,3)
+        row=self.queue["tasks"][ident];stamp=row["created_at"]
+        old_status=row["status"]
+        # Fresh observations must not reuse a previous projection if the
+        # native attempt changes; claim still rejects the old attempt.
+        with rt.Gate(wait=1) as gate,patch.object(ManagedLane,"consume") as consume:
+            self.assertEqual(rt.state_locked(gate)["tasks"][ident]["status"],old_status)
+            row["status"]={"Running":{"enqueued_at":stamp,"start":"2026-12-26T09:00:00Z"}}
+            self.assertEqual(rt.state_locked(gate)["tasks"][ident]["status"],row["status"])
+            with self.assertRaises(PayloadUnavailable):t.claim(gate=gate)
+            consume.assert_not_called()
+        row["status"]=old_status
+        registry=self.registry_bytes();index=self.index.read_bytes()
+        with rt.Gate(wait=1) as gate,patch.object(ManagedLane,"consume") as consume:
+            original=t._snapshot
+            def drift(*args,**kwargs):
+                value=original(*args,**kwargs);self.provider.locked=True;return value
+            try:
+                with patch.object(t,"_snapshot",side_effect=drift),self.assertRaises(PayloadUnavailable):
+                    t.claim(gate=gate)
+                self.assertIsNone(t._dispatch_custody);consume.assert_not_called()
+            finally:self.provider.locked=False
+            # Reject a changed metadata pin as well, independently of custody.
+            metadata=t._snapshot_metadata_pin;observations=[]
+            def changed():
+                value=metadata();observations.append(1)
+                return value if len(observations)==1 else (value,"fixture drift")
+            with patch.object(t,"_snapshot_metadata_pin",side_effect=changed),self.assertRaises(PayloadUnavailable):
+                t.claim(gate=gate)
+            self.assertIsNone(t._dispatch_custody);consume.assert_not_called()
+            gate.close()
+            with self.assertRaises(PayloadUnavailable):t.claim(gate=gate)
+            with self.assertRaises(rt.Deferred):rt.state_locked(gate)
+            consume.assert_not_called()
+        self.assertFalse((self.history/(token+".claimed")).exists())
+        self.assertEqual(self.registry_bytes(),registry);self.assertEqual(self.index.read_bytes(),index)
+
+        # Exercise the actual claim checks up to the isolated consume boundary;
+        # no cached lane/key view may survive into authorization or consumption.
+        previous=os.getcwd()
+        try:
+            os.chdir(self.work)
+            with rt.Gate(wait=1) as gate:
+                def before_consume(lane,bound,payload,attempt):
+                    self.assertIsNone(t._dispatch_custody)
+                    self.assertIs(lane.custody,self.provider)
+                    self.assertEqual((bound,payload,attempt),(t.bound,t.prepared,t.attempt))
+                    self.assertEqual(t.permit,("claim",bound,attempt))
+                    return payload
+                verify=t.verify_primary;authorized=park.worker_authorized
+                def fresh_primary(*args):
+                    self.assertIsNone(t._dispatch_custody);return verify(*args)
+                def fresh_park(*args):
+                    self.assertIsNone(t._dispatch_custody);return authorized(*args)
+                with patch.object(t,"verify_primary",side_effect=fresh_primary), \
+                     patch.object(park,"worker_authorized",side_effect=fresh_park), \
+                     patch.object(ManagedLane,"consume",autospec=True,side_effect=before_consume) as consume:
+                    t.claim(gate=gate)
+                    consume.assert_called_once()
+                self.assertIsNone(t._dispatch_custody);self.assertIsNone(t.permit)
+        finally:os.chdir(previous)
+        self.assertFalse((self.history/(token+".claimed")).exists())
+
     def test_two_independent_recovery_samples_then_same_native_id_next_tick(self):
         ident,token=self.parked(0,3,"dispatching")
         before=self.registry_bytes(ident);index=self.index.read_bytes()
