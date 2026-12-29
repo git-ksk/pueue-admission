@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import sys
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -211,6 +212,63 @@ elif sys.argv[1:2]==["deploy"]:
             with patch.object(route,"command_for",side_effect=plan):
                 self.assertEqual(self.call("guard","check")[0],75)
             self.assertFalse(self.log.exists())
+
+    def test_protected_observer_fixed_failure_reasons_and_same_id_readback(self):
+        cases=(
+            (subprocess.TimeoutExpired(["private-command"],10,output=b"private body",stderr=b"private stderr"),"OBSERVER_TIMEOUT"),
+            (OSError("private transport error"),"OBSERVER_UNAVAILABLE"),
+            (subprocess.CompletedProcess(["private-command"],1,b"private body",b"private stderr"),"OBSERVER_UNAVAILABLE"),
+            (subprocess.CompletedProcess(["private-command"],0,b"not-json-private",b"private stderr"),"INVALID_RECEIPT"),
+            (subprocess.CompletedProcess(["private-command"],0,b'{"payload_observation":{"task_id":"999"}}',b"private stderr"),"INVALID_RECEIPT"),
+            (subprocess.CompletedProcess(["private-command"],0,b'{"payload_observation":{"task_id":"7","pueue_state":"Done","payload_state":"UNKNOWN","cleanup_fence":"UNKNOWN"}}',b"private stderr"),"INVALID_RECEIPT"),
+        )
+        for response,reason in cases:
+            with self.subTest(reason=reason):
+                kwargs=({"side_effect":response} if isinstance(response,Exception) else {"return_value":response})
+                with patch.object(route.subprocess,"run",**kwargs) as invoke:
+                    code,out,err=self.call("observe","protected","status","7")
+                    self.assertEqual((code,out,err),(75,"","HOLD: observation "+reason+"\n"))
+                    self.assertEqual(invoke.call_count,1)
+                    self.assertLessEqual(invoke.call_args.kwargs["timeout"],10)
+                # No alternative route/replay; original task later resolves.
+                code,out,err=self.call("observe","protected","status","7")
+                self.assertEqual(code,0);self.assertEqual(json.loads(out)["task_id"],"7")
+                self.assertEqual(err,"")
+        self.selector.unlink()
+        code,out,err=self.call("observe","protected","status","7")
+        self.assertEqual((code,out,err),(75,"","HOLD: observation ROUTE_UNAVAILABLE\n"))
+
+    def test_receipt_native_phase_and_exit_evidence_must_agree(self):
+        def result(state,wrapper,code):
+            data={"task_id":"7","pueue_state":state,"wrapper_result":wrapper,
+                  "payload_state":"UNKNOWN" if code is None else "EXIT_OBSERVED",
+                  "payload_exit_code":code,"cleanup_fence":"UNKNOWN"}
+            return subprocess.CompletedProcess([],0,json.dumps({"payload_observation":data}).encode(),b"private")
+        for state,wrapper,code in (("Queued","Success",0),("Stashed",None,0),
+                                   ("Running","Success",None),("Paused",{"Failed":75},7)):
+            with self.subTest(state=state),patch.object(route.subprocess,"run",return_value=result(state,wrapper,code)):
+                self.assertEqual(self.call("observe","protected","status","7"),
+                                 (75,"","HOLD: observation INVALID_RECEIPT\n"))
+        for state,wrapper,code in (("Running",None,0),("Paused",None,7),
+                                  ("Done",None,None),("Done",{"Failed":75},0),
+                                  ("Queued",None,None),("Stashed",None,None)):
+            with self.subTest(state=state),patch.object(route.subprocess,"run",return_value=result(state,wrapper,code)):
+                rc,out,err=self.call("observe","protected","status","7")
+                self.assertEqual((rc,err),(0,""))
+                self.assertEqual((json.loads(out)["native_state"],json.loads(out)["payload_exit_code"]),(state,code))
+
+    def test_wait_budget_caps_observation_and_returns_fixed_timeout(self):
+        child=subprocess.CompletedProcess([],0,json.dumps({"payload_observation":{
+            "task_id":"7","pueue_state":"Running","wrapper_result":None,
+            "payload_state":"UNKNOWN","payload_exit_code":None,"cleanup_fence":"UNKNOWN"}}).encode(),b"")
+        # Deadline 25 seconds: a late first observation can consume at most
+        # the remaining second, and a timed-out wait never repeats itself.
+        with patch.object(route.time,"monotonic",side_effect=[0,24,25]), \
+             patch.object(route.subprocess,"run",return_value=child) as invoke:
+            code,out,err=self.call("observe","protected","wait","7")
+        self.assertEqual((code,out,err),(75,"","HOLD: observation OBSERVER_TIMEOUT\n"))
+        self.assertEqual(invoke.call_count,1)
+        self.assertEqual(invoke.call_args.kwargs["timeout"],1)
 
     def test_numeric_collision_requires_explicit_epoch_and_fixed_summary(self):
         code,out,_=self.call("observe","legacy","status","7");self.assertEqual(code,0)

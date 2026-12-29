@@ -177,7 +177,8 @@ class Release(unittest.TestCase):
             index = state / "resource-registration-index.json"
             with patch.object(rt, "INSTALLED", True), patch.object(park, "ROOT", root), patch.object(park, "INDEX", index):
                 self.assertEqual(park.read(), {})
-                record = {"id": "1", "phase": "parked", "created": 1, "request_id": "unique"}
+                record = {"id": "1", "phase": "parked", "created": 1, "request_id": "unique",
+                          "request_hash": "b"*64, "token": "a"*32, "fingerprint": "c"*64}
                 park.save("1", record)
                 rt.write_lease(index, park.registration_index({"1": record}))
                 self.assertEqual(park.read()["1"], record)

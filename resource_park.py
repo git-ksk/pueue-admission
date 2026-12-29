@@ -10,9 +10,74 @@ REGISTRATION=rt.S/'resource-park-registration.json'
 ROOT=rt.S/'resource-parked'; JOURNAL=rt.S/'resource-park-reconcile.json'; FREEZE=rt.S/'resource-park-dispatch-frozen'; P=rt.P
 ENV={k:v for k,v in os.environ.items() if k in ('HOME','USER','LOGNAME','PATH','SHELL','TMPDIR','LANG','LC_ALL','LC_CTYPE','TERM')}
 INDEX=rt.S/'resource-registration-index.json'
+# Match the existing install/legacy migration index budget. A larger already
+# accepted history is readable only against its exact validated registry.
+REGISTRATION_INDEX_LIMIT=4*1024*1024
+_INDEX_ID=re.compile(r'(?:0|[1-9][0-9]{0,19})',re.ASCII)
+_INDEX_TOKEN=re.compile(r'[0-9a-f]{32}',re.ASCII)
+_INDEX_HASH=re.compile(r'[0-9a-f]{64}',re.ASCII)
+_INDEX_REQUEST=re.compile(r'[A-Za-z0-9._-]{1,128}',re.ASCII)
+# CPython JSON's longest finite binary64 spelling (incl. sign and exponent).
+_MAX_CREATED_JSON_BYTES=24
 def registration_index(records):
  # Phase changes must not erase an accepted identity.
  return {i:[r.get(k) for k in ('token','fingerprint','request_id','request_hash','created')] for i,r in records.items()}
+
+def _index_matches(pattern,value):
+ return type(value) is str and pattern.fullmatch(value) is not None
+
+def _validate_index(index):
+ # Validate before deriving a historical read bound. No arbitrary extension
+ # from the index's own untrusted file size, and no numeric bool equivalence.
+ if type(index) is not dict:raise rt.Deferred('invalid registration index')
+ for ident,entry in index.items():
+  if (not _index_matches(_INDEX_ID,ident) or type(entry) is not list or len(entry)!=5
+      or not _index_matches(_INDEX_TOKEN,entry[0]) or not _index_matches(_INDEX_HASH,entry[1])
+      or not ((entry[2] is None and entry[3] is None) or
+              (_index_matches(_INDEX_REQUEST,entry[2]) and _index_matches(_INDEX_HASH,entry[3])))
+      or type(entry[4]) not in (int,float) or entry[4]<=0):
+   raise rt.Deferred('invalid registration index entry')
+  try:finite=math.isfinite(entry[4])
+  except OverflowError:finite=False
+  if not finite:raise rt.Deferred('invalid registration index creation')
+ return index
+
+def _index_size(index):
+ # Same JSON encoder/default spacing as rt.write_lease; ordering does not
+ # affect byte length. Validated text fields consist entirely of ASCII.
+ return len(json.dumps(index,ensure_ascii=True,allow_nan=False).encode('ascii'))
+
+def _exact_index(a,b):
+ return a==b and all(type(a[i][4]) is type(b[i][4]) for i in b)
+
+def _read_index(expected,*,recovery=False):
+ from resource_package import private_file,strict_json
+ # Never use the observed file's length as authority. Only previously
+ # validated registry entries can extend the finite read budget, including
+ # during recovery when the published index may omit the candidate record.
+ limit=REGISTRATION_INDEX_LIMIT
+ if INDEX.lstat().st_size>limit:limit=max(limit,_index_size(expected))
+ try:
+  return _validate_index(strict_json(private_file(INDEX,limit,mode=0o600 if recovery else None)))
+ except (OSError,ValueError,TypeError,RecursionError):
+  raise rt.Deferred('registration index unavailable') from None
+
+def _check_index_capacity(records,request_id):
+ index=_validate_index(registration_index(records))
+ if request_id is not None and not _index_matches(_INDEX_REQUEST,request_id):
+  raise rt.Deferred('invalid registration request identity')
+ # Independent member contribution, not a fake key inserted into the old
+ # dict (a collision could hide the size increment). A native ID has at most
+ # 20 ASCII digits; the actual request ID length is already known.
+ # -1.7976931348623157e+308 is the conservative finite float example.
+ maximum={'9'*20:['f'*32,'f'*64,request_id,'f'*64 if request_id is not None else None,
+                  -1.7976931348623157e+308]}
+ member=_index_size(maximum)-2
+ # The example occupies 24 bytes on CPython; do not rely on a shorter
+ # implementation spelling if the encoder changes.
+ member+=max(0,_MAX_CREATED_JSON_BYTES-len(json.dumps(maximum['9'*20][4])))
+ if _index_size(index)+member+(2 if index else 0)>REGISTRATION_INDEX_LIMIT:
+  raise rt.Deferred('registration index capacity reached; no task registered')
 
 def root():
  if not rt.INSTALLED:ROOT.mkdir(mode=0o700,exist_ok=True)
@@ -32,17 +97,23 @@ def _read_records(private=None):
   if not p.stem.isdigit():raise rt.Deferred('invalid parked registry name')
   s=p.lstat()
   if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_nlink!=1 or s.st_mode&0o077:raise rt.Deferred('unsafe parked registry record')
-  r=json.loads(p.read_text()) if private is None else private(p)
-  if r.get('id')!=p.stem or r.get('phase') not in ('parked','dispatching','dispatched','held','revoked') or not isinstance(r.get('created'),(int,float)) or not math.isfinite(r['created']):raise rt.Deferred('invalid parked record')
+  if private is not None:r=private(p)
+  elif rt.INSTALLED:
+   from resource_package import strict_json
+   try:r=strict_json(p.read_text())
+   except (ValueError,TypeError,RecursionError):raise rt.Deferred('invalid parked record') from None
+  else:r=json.loads(p.read_text())
+  if type(r) is not dict or r.get('id')!=p.stem or r.get('phase') not in ('parked','dispatching','dispatched','held','revoked') or not isinstance(r.get('created'),(int,float)):raise rt.Deferred('invalid parked record')
+  try:finite=math.isfinite(r['created'])
+  except OverflowError:finite=False
+  if not finite:raise rt.Deferred('invalid parked record')
   records[p.stem]=r
  return records
 def read():
  records=_read_records()
  if rt.INSTALLED:
-  st=INDEX.lstat()
-  if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
-   raise rt.Deferred('unsafe registration index')
-  if json.loads(INDEX.read_text())!=registration_index(records):
+  expected=_validate_index(registration_index(records))
+  if not _exact_index(_read_index(expected),expected):
    raise rt.Deferred('registration history changed; reconcile offline')
  return records
 def register(kind,label,disk,floor,cmd):
@@ -95,6 +166,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  transport=rt.SOURCE_DELIVERY
  protected=transport is not None and hasattr(transport,'preflight_token') and getattr(transport,'ctx',None) is not None
  if rt.INSTALLED and not protected:raise rt.Deferred('protected submission required')
+ if rt.INSTALLED:_check_index_capacity(records,request_id)
  token=transport.new_token() if protected else uuid.uuid4().hex
  if protected:transport.preflight_token(token)
  elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
@@ -116,16 +188,22 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
    i=rt.SOURCE_DELIVERY.add_parked(token,kind,label,disk,floor,cmd,cwd,argv)
   else:
    i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
-  if not i.isdigit() or i in records:raise rt.Deferred('ambiguous parked registration')
+  if not i.isdigit() or i in records or (rt.INSTALLED and not _index_matches(_INDEX_ID,i)):raise rt.Deferred('ambiguous parked registration')
   if stage is not None:stage('post-bind-snapshot')
   t=rt.state()['tasks'][i];rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':dispatch.fingerprint(t),'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
   if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t):raise rt.Deferred('parked identity mismatch')
   if request_id is not None:rec.update(request_id=request_id,request_hash=request_hash(kind,label,disk,floor,cmd,cwd))
+  if rt.INSTALLED:
+   index=_validate_index(registration_index({**records,i:rec}))
+   # If this contradicts the proven prospective bound, never publish a
+   # record/index or retire the journal after an ambiguous external add.
+   if _index_size(index)>REGISTRATION_INDEX_LIMIT:
+    raise rt.Deferred('registration index size exceeds reserved capacity')
   if stage is not None:stage('registry-commit')
   save(i,rec)
   if rt.INSTALLED:
    if stage is not None:stage('index-commit')
-   rt.write_lease(INDEX,registration_index({**records,i:rec}))
+   rt.write_lease(INDEX,index)
    sync_state()
   if protected:
    if stage is not None:stage('commit-confirmation')
@@ -169,7 +247,8 @@ def reconcile_registration(request_id):
               for k in ('payload_hash','request_id'))):
     raise rt.Deferred('invalid registration intent')
    records=_read_records(private)
-   index=private(INDEX)
+   expected_index=_validate_index(registration_index(records))
+   index=_read_index(expected_index,recovery=True)
    with transport.dispatch_read_scope(gate):
     i,rec,raw=transport.registration_recovery_proof(intent,request_id,records)
     # Only the candidate's own write may be missing from the index.
@@ -186,8 +265,10 @@ def reconcile_registration(request_id):
     others={k:v for k,v in records.items() if k!=i}
     candidate={**others,i:rec}
     def exact(a,b):return json.dumps(a,sort_keys=True,allow_nan=False)==json.dumps(b,sort_keys=True,allow_nan=False)
-    if (not exact(index,registration_index(others)) and
-        (previous is None or not exact(index,registration_index(candidate)))):
+    previous_index=_validate_index(registration_index(others))
+    candidate_index=_validate_index(registration_index(candidate))
+    if (not _exact_index(index,previous_index) and
+        (previous is None or not _exact_index(index,candidate_index))):
      raise rt.Deferred('registration index changed')
     if sum(r['phase']=='parked' for r in others.values())>=MAX_PARKED:
      raise rt.Deferred('parked capacity reached')
@@ -205,9 +286,9 @@ def reconcile_registration(request_id):
     if previous is None:save(i,rec)
     # Existing record may reflect an interrupted directory fsync.
     rt.sync_directory(ROOT)
-    if not exact(index,registration_index(candidate)):rt.write_lease(INDEX,registration_index(candidate))
+    if not _exact_index(index,candidate_index):rt.write_lease(INDEX,candidate_index)
     sync_state()
-    if not exact(_read_records(private),candidate) or not exact(private(INDEX),registration_index(candidate)):
+    if not exact(_read_records(private),candidate) or not _exact_index(_read_index(candidate_index,recovery=True),candidate_index):
      raise rt.Deferred('registration recovery verification failed')
     transport._reconfirm_dispatch()
     unchanged()

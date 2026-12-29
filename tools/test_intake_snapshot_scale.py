@@ -6,6 +6,9 @@ import io
 import json
 import os
 import shlex
+import runpy
+import sys
+from pathlib import Path
 import time
 import unittest
 from unittest.mock import patch
@@ -118,6 +121,71 @@ class ScaleTests(unittest.TestCase):
             "pgid":101,"supervisor_birth":"fixture","leader_birth":"fixture",
             "observed":{"102":"fixture"},"known_groups":[102]})
         return path
+
+    def test_protected_task_observation_two_done_receipts_at_small_and_large_history(self):
+        import resource_waiting as waiting
+        status=runpy.run_path(str(Path(__file__).resolve().parents[1]/"resource-status"))
+        self.seed(0,2)
+        # Native state and durable signed attempt/exit evidence are distinct:
+        # normal child exit0 and wrapper75 / child7, without executing work.
+        for ident,payload_exit,wrapper_exit in (("1000",0,0),("1001",7,75)):
+            row=self.queue["tasks"][ident];stamp=row["created_at"]
+            row["status"]={"Running":{"enqueued_at":stamp,"start":stamp}}
+            token="%032x"%(int(ident)-999)
+            receipt=waiting.identity(ident,row,"unit",token)
+            waiting.mark(receipt,"launch-boundary",None)
+            attempt=waiting.begin_outcome(self.state,receipt,"fixture-birth",slot="v2-"+token,
+                                          task=ident,created=stamp)
+            waiting.record_payload_exit(self.state,attempt,12345,payload_exit)
+            waiting.mark(receipt,"terminal",None,result=wrapper_exit)
+            row["status"]={"Done":{"enqueued_at":stamp,"start":stamp,"end":stamp,
+                                  "result":"Success" if not wrapper_exit else {"Failed":wrapper_exit}}}
+        # Actual producer lock creation, then use only the existing read-only
+        # observation path. No native adds and no payload runs in this fixture.
+        with rt.Gate():pass
+        def observe(ident):
+            with patch.object(sys,"argv",["resource-status","--json","--task",ident]),redirect_stdout(io.StringIO()) as output:
+                code=status["main"]()
+            return code,json.loads(output.getvalue())
+        for count,before in ((2,2),(100,2)):
+            self.seed(before,count)
+            native_before=json.dumps(self.queue,sort_keys=True)
+            registry_before=park.read()
+            call_offset=len(self.calls)
+            for ident,payload_exit,wrapper in (("1000",0,"Success"),("1001",7,{"Failed":75})):
+                (code,body),scans,elapsed=self.counted(lambda:observe(ident))
+                self.assertEqual(code,0)
+                self.assertEqual(body["payload_observation"],{"task_id":ident,"pueue_state":"Done",
+                    "wrapper_result":wrapper,"payload_state":"EXIT_OBSERVED","payload_exit_code":payload_exit,
+                    "cleanup_fence":"NO_FENCE_OBSERVED"})
+                self.assertEqual(scans,{"manager":2,"generation":2})
+                self.assertLess(elapsed,10.)
+                self.assertIsNone(self.transport._dispatch_custody)
+                # The shared observation lock and view have been dropped.
+                with rt.Gate():pass
+                print("PROTECTED_TASK_STATUS",json.dumps({"history":count,"seconds":round(elapsed,4),
+                    "scans":scans}),flush=True)
+            self.assertEqual(self.calls[call_offset:],["status","status"])
+            self.assertEqual(json.dumps(self.queue,sort_keys=True),native_before)
+            self.assertEqual(park.read(),registry_before)
+        # Missing/contended existing start lock cannot create a lock or
+        # silently fall back to the expensive/unauthenticated observation.
+        rt.START.unlink()
+        code,body=observe("1000")
+        self.assertEqual(code,1);self.assertEqual(body["payload_observation"]["payload_state"],"UNKNOWN")
+        self.assertFalse(rt.START.exists())
+        with rt.Gate():
+            code,body=observe("1000")
+            self.assertEqual(code,1);self.assertEqual(body["payload_observation"]["payload_state"],"UNKNOWN")
+        rt.START.chmod(0o644)
+        try:
+            code,body=observe("1000")
+            self.assertEqual(code,1);self.assertEqual(body["payload_observation"]["payload_state"],"UNKNOWN")
+        finally:rt.START.chmod(0o600)
+        code,body=observe("1000")
+        self.assertEqual(code,0);self.assertEqual(body["payload_observation"]["payload_exit_code"],0)
+        self.assertIsNone(self.transport._dispatch_custody)
+        self.assertNotIn("add",self.calls)
 
     def test_recovery_scaling_two_fresh_scopes(self):
         # Authenticated synthetic histories, no real native queue or payload.

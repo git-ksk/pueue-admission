@@ -18,6 +18,15 @@ COOPERATIVE_FDS = (b"RESOURCE_COOPERATIVE_STOP_FD", b"RESOURCE_COOPERATIVE_READY
 COOPERATIVE_GRACE = 2
 LIMIT = 512 * 1024
 START_WAIT = 5
+# Protocol 2 never borrows time from a preceding phase. Both processes share
+# the host's monotonic clock; no wall-clock or durable schema changes.
+COOPERATIVE_PHASE_NS = START_WAIT * 1_000_000_000
+COOPERATIVE_TOTAL_NS = 4 * COOPERATIVE_PHASE_NS
+COOPERATIVE_PHASES = (
+    "control-transfer-timeout", "guardian-preflight-timeout",
+    "worker-readiness-timeout", "durable-proof-timeout",
+)
+_COOPERATIVE_STATUS = {89+i: reason for i,reason in enumerate(COOPERATIVE_PHASES)}
 TERM_WAIT = 2
 KILL_WAIT = 2
 FAIL_STAGES = {80:"packet",81:"configuration",82:"intent",83:"parent",84:"spawn",85:"start-proof",86:"early-exit",87:"control",88:"terminal-proof"}
@@ -158,11 +167,12 @@ def _decode(data):
     return value
 
 
-def _packet(state, attempt, helper, env, config_digest, admitted_leases):
+def _packet(state, attempt, helper, env, config_digest, admitted_leases, *, startup=None):
     raw = json.dumps({"state": str(state), "attempt": attempt,
                       "config": config_digest, "admitted": sorted(admitted_leases),
                       "argv": [_encode(a) for a in helper],
-                      "env": [[_encode(k), _encode(v)] for k,v in env.items()]},
+                      "env": [[_encode(k), _encode(v)] for k,v in env.items()],
+                      **({"startup_ns":startup} if startup is not None else {})},
                      ensure_ascii=True, separators=(",", ":")).encode("ascii")
     if not 0 < len(raw) <= LIMIT:
         raise ValueError("owned helper control too large")
@@ -196,12 +206,104 @@ def _read_exact(fd, count, *, end=None):
     return bytes(data)
 
 
-def _read_packet(fd):
+class StartupDeadline(ValueError):
+    """A fixed public phase reason, never derived from a helper response."""
+
+    def __init__(self, phase):
+        self.phase=phase
+        super().__init__(COOPERATIVE_PHASES[phase])
+
+
+def _remaining(deadline,phase):
+    remaining=deadline-time.monotonic_ns()
+    if remaining<=0:raise StartupDeadline(phase)
+    return remaining / 1_000_000_000
+
+
+def _next_phase(total):
+    return min(time.monotonic_ns()+COOPERATIVE_PHASE_NS,total)
+
+
+def _preflight_upper(startup,total):
+    # The sender may finish writing before the guardian finishes decoding.
+    # Until W arrives the parent knows only the shared transfer+preflight
+    # upper bound, not the guardian's exact post-transfer phase start.
+    return min(startup+2*COOPERATIVE_PHASE_NS,total)
+
+
+def _stage_select(fd,deadline,phase,*,write=False,cancel_fd=None):
+    readers=[] if write else [fd]
+    if cancel_fd is not None:readers.append(cancel_fd)
+    readers,writers,_=select.select(readers,[fd] if write else [],[],_remaining(deadline,phase))
+    _remaining(deadline,phase)
+    if cancel_fd is not None and cancel_fd in readers:
+        raise ValueError("cooperative control closed before readiness")
+    if fd not in (writers if write else readers):raise StartupDeadline(phase)
+
+
+def _stage_read(fd,count,deadline,phase,*,eof=False,cancel_fd=None):
+    os.set_blocking(fd,False)
+    data=bytearray()
+    while len(data)<count:
+        _stage_select(fd,deadline,phase,cancel_fd=cancel_fd)
+        try:raw=os.read(fd,count-len(data))
+        except BlockingIOError:continue
+        _remaining(deadline,phase)
+        if not raw:
+            if eof and not data:return b""
+            raise ValueError("owned helper startup channel closed")
+        data.extend(raw)
+    return bytes(data)
+
+
+def _stage_write(fd,data,deadline,phase,*,cancel_fd=None):
+    os.set_blocking(fd,False)
+    view=memoryview(data)
+    while view:
+        _stage_select(fd,deadline,phase,write=True,cancel_fd=cancel_fd)
+        try:count=os.write(fd,view)
+        except BlockingIOError:continue
+        _remaining(deadline,phase)
+        if count<=0:raise ValueError("owned helper startup channel unavailable")
+        view=view[count:]
+
+
+def _receive_phase(fd,marker,deadline,phase,total):
+    # W and P carry the guardian's next absolute deadline so the supervisor
+    # cannot extend the proof window by reading its notification late.
+    wire=_stage_read(fd,9,deadline,phase)
+    status,next_deadline=struct.unpack(">cQ",wire)
+    if status!=marker or next_deadline>_next_phase(total):
+        raise ValueError("cooperative startup phase unavailable")
+    _remaining(next_deadline,phase+1)
+    return next_deadline
+
+
+def _await_cooperative(fd,preflight,total,readback):
+    worker=_receive_phase(fd,b"W",preflight,1,total)
+    proof=_receive_phase(fd,b"P",worker,2,total)
+    if _stage_read(fd,1,proof,3)!=b"R" or _stage_read(fd,1,proof,3,eof=True)!=b"":
+        raise ValueError("owned helper ready proof unavailable")
+    record=readback()
+    _remaining(proof,3)
+    return record
+
+
+def _read_packet(fd,protocol=PROTOCOL):
     import resource_waiting as waiting
-    count=struct.unpack(">I",_read_exact(fd,4))[0]
+    if protocol==COOPERATIVE_PROTOCOL:
+        # The fresh authorization check in the parent is separate from the
+        # transfer budget. Before seeing its timestamp, bound each read as in
+        # protocol 1, then require the exact sender's transfer deadline.
+        read=lambda n:_stage_read(fd,n,time.monotonic_ns()+COOPERATIVE_PHASE_NS,0)
+    else:
+        read=lambda n:_read_exact(fd,n)
+    count=struct.unpack(">I",read(4))[0]
     if not 0<count<=LIMIT:raise ValueError("owned helper control invalid")
-    data=waiting._strict_json(_read_exact(fd,count))
-    if type(data) is not dict or set(data)!={"state","attempt","argv","env","config","admitted"}:
+    data=waiting._strict_json(read(count))
+    keys={"state","attempt","argv","env","config","admitted"}
+    if protocol==COOPERATIVE_PROTOCOL:keys.add("startup_ns")
+    if type(data) is not dict or set(data)!=keys:
         raise ValueError("owned helper control invalid")
     state=Path(data["state"])
     argv=list(map(_decode,data["argv"]))
@@ -219,7 +321,12 @@ def _read_packet(fd):
                 r"resource-(?:heavy|extra|v2-[0-9a-f]{32})-lease\.json",n) for n in names)
             or names!=sorted(set(names))):
         raise ValueError("owned helper control invalid")
-    return state,data["attempt"],argv,env,config,set(names)
+    startup=data.get("startup_ns")
+    if protocol==COOPERATIVE_PROTOCOL:
+        if type(startup) is not int or not 0<startup<=time.monotonic_ns():
+            raise ValueError("owned helper startup budget unavailable")
+        _remaining(startup+COOPERATIVE_PHASE_NS,0)
+    return state,data["attempt"],argv,env,config,set(names),startup
 
 
 class Guardian:
@@ -229,16 +336,22 @@ class Guardian:
         self.attempt=attempt
         self.writer=None
         self.process=None
+        self.startup_failure=None
 
     def launch(self,helper,env,config_digest,admitted_leases,before_enable):
         # Only the guardian gets the control reader and ready writer. The
         # readiness acknowledgement follows the durable, single-link proof;
         # observing a link created before fsync is not sufficient.
-        packet=_packet(self.state,self.attempt,helper,env,config_digest,admitted_leases)
+        cooperative=self.protocol==COOPERATIVE_PROTOCOL
+        if not cooperative:
+            packet=_packet(self.state,self.attempt,helper,env,config_digest,admitted_leases)
         reader,writer=os.pipe();ready_reader,ready_writer=os.pipe()
         self.writer=writer
         try:
             try:
+                # Protocol 2 starts its guardian only after the separate
+                # native-attempt check, not while the transfer pipe is idle.
+                if cooperative:before_enable()
                 self.process=subprocess.Popen([sys.executable,"-I","-B",str(Path(__file__).resolve()),str(reader),str(ready_writer),str(self.protocol)],
                     pass_fds=(reader,ready_writer),start_new_session=True,stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
@@ -247,13 +360,25 @@ class Guardian:
                 os.close(reader);os.close(ready_writer)
             # No packet authorizing helper spawn until the exact already
             # claimed native attempt has passed a fresh read-only check.
-            before_enable()
-            _send(writer,packet)
-            if _read_exact(ready_reader,1)!=b"R":raise ValueError("owned helper ready proof unavailable")
-            record=started(self.state,self.attempt,self.protocol)
+            if not cooperative:before_enable()
+            if cooperative:
+                startup=time.monotonic_ns()
+                total=startup+COOPERATIVE_TOTAL_NS
+                packet=_packet(self.state,self.attempt,helper,env,config_digest,admitted_leases,startup=startup)
+                _stage_write(writer,packet,startup+COOPERATIVE_PHASE_NS,0)
+                record=_await_cooperative(ready_reader,_preflight_upper(startup,total),total,
+                                          lambda:started(self.state,self.attempt,self.protocol))
+            else:
+                _send(writer,packet)
+                if _read_exact(ready_reader,1)!=b"R":raise ValueError("owned helper ready proof unavailable")
+                record=started(self.state,self.attempt,self.protocol)
             if record["guardian_pid"]!=self.process.pid:
                 raise ValueError("owned helper guardian identity mismatch")
             return record
+        except StartupDeadline as exc:
+            self.startup_failure=COOPERATIVE_PHASES[exc.phase]
+            self.close()
+            raise
         except BaseException:
             self.close()
             raise
@@ -276,7 +401,7 @@ class Guardian:
 
     def failure_stage(self):
         code=None if self.process is None else self.process.poll()
-        return FAIL_STAGES.get(code,"main-release-or-unconfirmed")
+        return self.startup_failure or _COOPERATIVE_STATUS.get(code) or FAIL_STAGES.get(code,"main-release-or-unconfirmed")
 
     def close(self):
         if self.writer is not None:
@@ -341,14 +466,18 @@ def unexpected_scope(record,rows):
     return any(pid not in ids and (row[0] in ids or row[1] in ids) for pid,row in rows.items())
 
 
-def _cooperative_report(fd):
-    deadline=time.monotonic()+START_WAIT
-    report=_read_exact(fd,4,end=deadline)
-    remaining=deadline-time.monotonic()
-    if remaining<=0 or not select.select([fd],[],[],remaining)[0]:
-        raise ValueError("cooperative readiness EOF missing")
-    if os.read(fd,1)!=b"":raise ValueError("conflicting cooperative readiness")
+def _cooperative_report(fd,deadline,control):
+    report=_stage_read(fd,4,deadline,2,cancel_fd=control)
+    if _stage_read(fd,1,deadline,2,eof=True,cancel_fd=control)!=b"":
+        raise ValueError("conflicting cooperative readiness")
     return report
+
+
+def _cooperative_guard(fd,interrupted,deadline,phase):
+    _remaining(deadline,phase)
+    if interrupted[0] or select.select([fd],[],[],0)[0]:
+        raise ValueError("cooperative control closed before readiness")
+    _remaining(deadline,phase)
 
 
 def guardian_main(fd,ready,protocol=PROTOCOL):
@@ -358,10 +487,15 @@ def guardian_main(fd,ready,protocol=PROTOCOL):
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
         signal.signal(sig,lambda *_:interrupted.__setitem__(0,True))
     child=None;stage=80;worker_fds=[];stop_writer=None;worker_ready=None;ack_writer=None
+    cooperative=protocol==COOPERATIVE_PROTOCOL
     try:
         if not stat.S_ISFIFO(os.fstat(fd).st_mode) or not stat.S_ISFIFO(os.fstat(ready).st_mode):
             raise ValueError("owned helper control invalid")
-        state,attempt,argv,env,config,admitted=_read_packet(fd)
+        state,attempt,argv,env,config,admitted,startup=_read_packet(fd,protocol)
+        if cooperative:
+            total=startup+COOPERATIVE_TOTAL_NS
+            preflight=_next_phase(_preflight_upper(startup,total))
+            _cooperative_guard(fd,interrupted,preflight,1)
         stage=81
         if state!=rt.S or config!=rt.CONFIG.identity_digest:raise ValueError("owned helper configuration changed")
         stage=82
@@ -372,7 +506,9 @@ def guardian_main(fd,ready,protocol=PROTOCOL):
         # Gate belongs solely to the supervisor. Only the shared short
         # launch serial is acquired here, immediately around direct spawn.
         # Readiness/persistence and stopping never hold this lock.
-        with rt.launch_serial():
+        serial=rt.launch_serial(wait=min(2,_remaining(preflight,1))) if cooperative else rt.launch_serial()
+        with serial:
+            if cooperative:_cooperative_guard(fd,interrupted,preflight,1)
             stage=81;rt.ensure_current_config()
             stage=82
             lr=waiting._read(lease,waiting.LEASE_LIMIT)
@@ -402,31 +538,43 @@ def guardian_main(fd,ready,protocol=PROTOCOL):
                 # are inherited by the helper, payload, or other processes.
                 env={**env,**{k:os.fsencode(str(v)) for k,v in zip(COOPERATIVE_FDS,worker_fds)}}
                 options["pass_fds"]=tuple(worker_fds)
+            if cooperative:_cooperative_guard(fd,interrupted,preflight,1)
             child=subprocess.Popen(argv,env=env,start_new_session=True,stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**options)
             for w in worker_fds:os.close(w)
             worker_fds.clear()
         stage=85
+        if cooperative:_cooperative_guard(fd,interrupted,preflight,1)
         observed=rt.proc_table().get(child.pid)
         if not observed or observed[0]!=os.getpid() or observed[1]!=child.pid:
             raise ValueError("owned helper child identity unavailable")
         if child.poll() is not None:stage=86;raise ValueError("owned helper exited before readiness")
         record.update(guardian_pid=os.getpid(),guardian_birth=own[2],child_pid=child.pid,
                       child_birth=observed[2],child_pgid=child.pid)
-        if protocol==COOPERATIVE_PROTOCOL:
-            report=_cooperative_report(worker_ready)
+        if cooperative:
+            _cooperative_guard(fd,interrupted,preflight,1)
+            worker=_next_phase(total)
+            _stage_write(ready,struct.pack(">cQ",b"W",worker),preflight,1,cancel_fd=fd)
+            report=_cooperative_report(worker_ready,worker,fd)
             os.close(worker_ready);worker_ready=None
-            if interrupted[0] or select.select([fd],[],[],0)[0]:
-                raise ValueError("cooperative control closed before readiness")
+            _cooperative_guard(fd,interrupted,worker,2)
+            proof=_next_phase(total)
+            _stage_write(ready,struct.pack(">cQ",b"P",proof),worker,2,cancel_fd=fd)
             record.update(_worker_record(child,report,rt.proc_table(),attempt["owner_pid"],os.getpid(),observed[2]))
+            _cooperative_guard(fd,interrupted,proof,3)
         waiting._publish_new(start,record)
+        if cooperative:_cooperative_guard(fd,interrupted,proof,3)
         if child.poll() is not None:stage=86;raise ValueError("owned helper exited before readiness")
-        if protocol==COOPERATIVE_PROTOCOL:
+        if cooperative:
             # Proof is durable before ACK; absent arm proof never permits recovery.
-            if os.write(ack_writer,b"A")!=1:raise ValueError("cooperative acknowledgement unavailable")
+            _stage_write(ack_writer,b"A",proof,3,cancel_fd=fd)
             os.close(ack_writer);ack_writer=None
+            _cooperative_guard(fd,interrupted,proof,3)
             waiting._publish_new(_armed_file(state,attempt),record)
-        if os.write(ready,b"R")!=1:raise ValueError("owned helper readiness unavailable")
+            _cooperative_guard(fd,interrupted,proof,3)
+            if child.poll() is not None:stage=86;raise ValueError("owned helper exited before readiness")
+            _stage_write(ready,b"R",proof,3,cancel_fd=fd)
+        elif os.write(ready,b"R")!=1:raise ValueError("owned helper readiness unavailable")
         os.close(ready);ready=None
         stage=87
         while True:
@@ -450,7 +598,8 @@ def guardian_main(fd,ready,protocol=PROTOCOL):
         # recovery, not this guardian, independently establish worker absence.
         waiting._publish_new(done,{**record,"exit_code":code,"stop_reason":reason})
         return 0
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc,StartupDeadline):stage=89+exc.phase
         # Preserve uncertainty: never manufacture a terminal receipt if
         # ready/stop identity or persistence failed. Only a static phase
         # code can reach the parent; no exception text or secret metadata.

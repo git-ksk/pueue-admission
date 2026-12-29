@@ -157,7 +157,24 @@ The cooperating launcher passes only these endpoints to exactly one worker and
 closes its own copies; the worker must not fork or pass them further. The worker
 writes its PID as an unsigned four-byte big-endian integer, then closes the ready
 descriptor. An open writer or additional bytes within the bounded readiness
-deadline is HOLD. Before proceeding it waits for either acknowledgement `A` or
+deadline is HOLD. Protocol 2 has four bounded startup phases on the same
+monotonic clock: control packet transfer, guardian preflight and direct
+launcher birth, the worker's exact four-byte report and EOF, and identity
+validation plus durable start/arm proof and supervisor readback. Each phase
+has five seconds, with a hard 20-second total from the start of control
+transfer. The supervisor waits for the preflight marker up to the shared
+10-second transfer-plus-preflight bound because packet sending and decoding
+can finish at different times. The guardian still has only five seconds
+from verified transfer, capped by that same bound. Neither preflight nor
+persistence consumes the worker's five seconds. The authorization check
+before starting the guardian is separate.
+The private guardian acknowledgements for the intermediate phases do not
+authorize the payload. A deadline reached before **or during** an operation
+prevents launch even if its result becomes available later; slow storage is
+not interrupted or treated as absent. The reported timeout phase is a fixed
+reason, not an exception message or helper output. Protocol 1 is unchanged.
+
+Before proceeding the worker waits for either acknowledgement `A` or
 shutdown EOF; it exits safely if shutdown/acknowledgement fails. No operational
 work is authorized by readiness alone. The guardian verifies the launcher is
 still its own direct unreaped child, verifies the reported worker's current

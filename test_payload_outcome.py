@@ -258,6 +258,7 @@ sys.exit(result)
             "stop,ready,ack=map(int,sys.argv[1:4]); "
             "pid=1 if sys.argv[4]=='fake' else os.getpid(); "
             "wire=struct.pack('>I',pid); "
+            "(__import__('time').sleep(.25) if sys.argv[4]=='slow-ready' else None); "
             "os.write(ready,wire+wire if sys.argv[4]=='conflict' else wire); "
             "(__import__('time').sleep(.2) if sys.argv[4]=='delayed' else None); "
             "(os.write(ready,wire) if sys.argv[4]=='delayed' else None); "
@@ -288,6 +289,14 @@ sys.exit(result)
         self.assertEqual((proof["exit_code"],proof["stop_reason"]),(0,"eof"))
         self.assertEqual(proof["worker_pid"],proof["worker_pgid"])
         self.assertFalse(any(pid in rt.proc_table() for pid in (proof["worker_pid"],proof["child_pid"],proof["guardian_pid"])))
+        self.assertFalse(rt.lease_path(self.slot).exists())
+
+    def test_cooperative_intentionally_delayed_readiness_launches_payload_once(self):
+        marker=self._owned_helper_namespace()
+        cmd=self._cooperative_command(marker,"slow-ready")
+        cmd[-2]="import sys; open(sys.argv[1],'ab').write(b'once')"
+        self.assertEqual(self._run_cooperative(cmd),0)
+        self.assertEqual((self.root/"cooperative-main").read_bytes(),b"once")
         self.assertFalse(rt.lease_path(self.slot).exists())
 
     def test_cooperative_guardian_death_closes_sole_writer(self):

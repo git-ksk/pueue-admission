@@ -66,6 +66,17 @@ and registry exactly once. Missing or mismatched history blocks intake.
 Preserve both with the entire private namespace. Never restore stale
 snapshots over a newer daemon or reuse IDs after losing state.
 
+New v0.1.3 keyed registrations are bounded by a 4 MiB serialized identity
+index budget (in addition to the parked-job limit). The prospective entry,
+including the maximum native ID size, is reserved before native add. Exact
+existing request acknowledgements precede this capacity check. Existing
+larger histories can be read or an already-accepted registration can be
+explicitly reconciled only when the validated registry gives an exact,
+finite bound; no history is removed, truncated or replayed. A new task
+cannot be accepted at that capacity. Larger histories outside the legacy
+migration reader's 4 MiB budget remain an offline migration HOLD; do not
+delete evidence to make them fit.
+
 Use a new non-secret stable ID per logical operation. Save it before
 calling. A numeric response identifies the accepted native task. Retry
 only an identical keyed call after timeout or lost acknowledgement.
@@ -257,6 +268,19 @@ were independently verified. Negative values represent signal termination.
 `UNKNOWN` means no valid matching evidence (including old versions,
 pre-launch deferral, an unreaped child, unavailable/corrupt evidence or
 interrupted publication); do not infer success from a native queue result.
+
+
+Through the protected migration facade, `observe protected status|log|wait <id>`
+returns the same fixed successful summary. A failed observation returns 75
+with a fixed reason: `ROUTE_UNAVAILABLE` (selector/authority or invocation),
+`OBSERVER_TIMEOUT` (capture or 25-second wait budget),
+`OBSERVER_UNAVAILABLE` (selected observer failed), or `INVALID_RECEIPT`
+(malformed/nonmatching success response). No raw child output or error is
+printed. These failures describe the read, not the task; observe the original
+task ID again rather than replaying it. Each capture remains at most 10 seconds.
+Explicit protected task reads use a short, shared lock on the existing
+start-gate inode and one verified snapshot; they never create a lock or
+grant admission authority. Ordinary global status is unchanged.
 
 A payload can report 0 while the wrapper/Pueue task indicates failure (75)
 and its cleanup fence is still present. Do not rerun it on that basis.

@@ -1,5 +1,5 @@
 """Local cooperative admission and supervised job lifetime. No project dependency."""
-import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat,sys
+import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat,sys,uuid
 import resource_config as rc
 from resource_platform import MacOSPlatform, ProbeError
 
@@ -27,6 +27,7 @@ START=S/'resource-start.lock'; HEAVY=S/'resource-heavy-slot.lock'; EXTRA=S/'reso
 GROUPS=('heavy','default','opportunistic')
 class Deferred(Exception):pass
 class LockBusy(Deferred):pass
+class AtomicStateWriteHeld(OSError):pass
 
 # Explicit activation: source fixture or owner-selected installed endpoint.
 SOURCE_DELIVERY=None
@@ -247,11 +248,90 @@ def primary(s,k,created,cwd):
 def refuse(msg):
     print('RESULT DEFERRED: '+str(msg),flush=True);return 75
 def lease_path(slot):return S/('resource-'+slot+'-lease.json')
+def _state_file_id(st):
+    return st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink
+
+def _state_file_version(st):
+    return (*_state_file_id(st),st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+def _state_file_safe(st):
+    return (stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid()
+            and st.st_nlink==1 and stat.S_IMODE(st.st_mode) in (0o400,0o600))
+
 def write_lease(path,obj):
-    tmp=path.with_suffix('.tmp')
-    fd=os.open(tmp,os.O_CREAT|os.O_TRUNC|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,'w') as f:json.dump(obj,f);f.flush();os.fsync(f.fileno())
-    os.replace(tmp,path)
+    """Publish owner state atomically; never truncate or adopt a stale temp."""
+    path=pathlib.Path(path)
+    parent=fd=None;temp=None;owned=None;published=False
+    try:
+        parent=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        st=os.fstat(parent)
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid()
+                or st.st_mode&0o022):
+            raise AtomicStateWriteHeld('atomic state directory unavailable')
+        directory=(st.st_dev,st.st_ino,st.st_uid,st.st_mode)
+        def check_directory():
+            st=path.parent.lstat()
+            if (st.st_dev,st.st_ino,st.st_uid,st.st_mode)!=directory:
+                raise AtomicStateWriteHeld('atomic state directory changed')
+        def named(name):
+            return os.stat(name,dir_fd=parent,follow_symlinks=False)
+        def destination():
+            try:current=named(path.name)
+            except FileNotFoundError:return None
+            if not _state_file_safe(current):
+                raise AtomicStateWriteHeld('atomic state destination unavailable')
+            return _state_file_version(current)
+        check_directory();old=destination()
+        temp='.resource-state-write-'+uuid.uuid4().hex+'.tmp'
+        # The existing filename (including historical fixed .tmp files) is
+        # never adopted. A collision fails instead of selecting or truncating
+        # an unknown inode.
+        fd=os.open(temp,os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_WRONLY,
+                   0o600,dir_fd=parent)
+        st=os.fstat(fd)
+        if not _state_file_safe(st) or stat.S_IMODE(st.st_mode)!=0o600:
+            raise AtomicStateWriteHeld('atomic state temporary unavailable')
+        owned=_state_file_id(st)
+        if _state_file_id(named(temp))!=owned:
+            raise AtomicStateWriteHeld('atomic state temporary changed')
+        with os.fdopen(fd,'w',closefd=False) as stream:
+            json.dump(obj,stream);stream.flush();os.fsync(stream.fileno())
+            st=os.fstat(stream.fileno())
+            if (_state_file_id(st)!=owned or _state_file_version(named(temp))!=_state_file_version(st)):
+                raise AtomicStateWriteHeld('atomic state temporary changed')
+            check_directory()
+            if destination()!=old:
+                raise AtomicStateWriteHeld('atomic state destination changed')
+            # All publication is relative to the same held directory.
+            # Cooperating writers retain their existing serialization gates.
+            os.replace(temp,path.name,src_dir_fd=parent,dst_dir_fd=parent)
+            published=True
+            os.fsync(parent)
+            current=named(path.name)
+            # Rename may update ctime; preserve inode, mode, size and mtime.
+            if (_state_file_id(current)!=owned or current.st_size!=st.st_size
+                    or current.st_mtime_ns!=st.st_mtime_ns):
+                raise AtomicStateWriteHeld('atomic state publication uncertain')
+            check_directory()
+    except (OSError,ValueError,TypeError,RecursionError,KeyboardInterrupt):
+        # A failure after replace may be a committed record with uncertain
+        # durability; never restore an old image or report successful commit.
+        raise AtomicStateWriteHeld('atomic state write unavailable; inspect before retry') from None
+    finally:
+        if parent is not None and owned is not None and not published:
+            # Only this call's exact newly-created inode is eligible for
+            # cleanup. Do not remove a replacement, hardlink or stale entry.
+            try:
+                if _state_file_id(os.stat(temp,dir_fd=parent,follow_symlinks=False))==owned:
+                    os.unlink(temp,dir_fd=parent)
+                    # An unlinked unique temporary need not be durable: if
+                    # resurrected on reboot it is never adopted as a record.
+                    # Do not add a blocking sync after a failed/timed-out write.
+            except OSError:pass
+        for handle in (fd,parent):
+            if handle is not None:
+                try:os.close(handle)
+                except OSError:pass
 def sync_directory(path):
     fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:os.fsync(fd)
@@ -644,8 +724,11 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         rc=child.returncode
         print('RESULT '+('COMPLETED' if rc==0 else 'FAILED')+' child_exit='+str(rc),flush=True)
         return rc if rc>=0 else 128-rc
-    except BaseException:
+    except BaseException as exc:
         if child is None:
+            if isinstance(exc,AtomicStateWriteHeld):
+                print('RESULT INTERRUPTED: state write uncertain; lease retained if present',flush=True)
+                return 75
             if helper_intent:
                 # Guardian may have been spawned; retain the durable starting
                 # fence and intent even if the subsequent payload never began.
