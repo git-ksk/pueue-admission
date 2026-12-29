@@ -206,12 +206,14 @@ class ProtocolTwoDeadlines(unittest.TestCase):
                    supervisor=101,supervisor_birth="parent",owned_helper_protocol=2,health_protocol=1)
         rows={101:(1,101,"parent","S"),102:(101,102,"guardian","S"),
               103:(102,103,"launcher","S"),104:(103,104,"worker","S")}
-        launched=[];published=[];sent=[];closed=[];stopped=[]
+        launched=[];published=[];sent=[];closed=[];stopped=[];spawned=[]
+        devnull=helper.subprocess.DEVNULL
         child=SimpleNamespace(pid=103,poll=lambda:0 if b"R" in sent else None)
         def finalize(*_):
             clock.now+=preflight
             return rows
-        def spawn(*_,**__):
+        def spawn(*args,**kwargs):
+            spawned.append((args,kwargs))
             launched.append(child)
             return child
         def report(fd,deadline,control):
@@ -237,7 +239,7 @@ class ProtocolTwoDeadlines(unittest.TestCase):
                                 close=closed.append,fsencode=lambda x:x.encode())
         with patch.dict(sys.modules,resource_runtime=fake_rt,resource_waiting=fake_wait), \
              patch.multiple(helper,time=SimpleNamespace(monotonic_ns=clock.read),os=fake_os,
-                            select=SimpleNamespace(select=readable),subprocess=SimpleNamespace(Popen=spawn),
+                            select=SimpleNamespace(select=readable),subprocess=SimpleNamespace(Popen=spawn,DEVNULL=devnull),
                             signal=SimpleNamespace(signal=lambda *_:None,SIGTERM=1,SIGINT=2,SIGHUP=3)), \
              patch.object(helper,"_read_packet",return_value=(state,attempt,[b"fixture"],{},"fixture",set(),NS)), \
              patch.object(helper,"_intent",return_value=base.copy()), \
@@ -247,6 +249,13 @@ class ProtocolTwoDeadlines(unittest.TestCase):
              patch.object(helper,"_stage_write",side_effect=emit), \
              patch.object(helper,"_terminate",side_effect=stopped.append):
             rc=helper.guardian_main(6,7,helper.COOPERATIVE_PROTOCOL)
+        for args,kwargs in spawned:
+            self.assertEqual(args,([b"fixture"],))
+            self.assertEqual(kwargs,{
+                "env":dict(zip(helper.COOPERATIVE_FDS,(b"30",b"33",b"34"))),
+                "start_new_session":True,"stdin":devnull,"stdout":devnull,
+                "stderr":devnull,"pass_fds":(30,33,34),
+            })
         self.assertTrue(all(item is child for item in stopped))
         self.assertEqual(len(stopped),bool(launched and rc))
         self.assertIn(6,closed);self.assertIn(7,closed)
