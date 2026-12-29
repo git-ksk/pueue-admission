@@ -1243,6 +1243,9 @@ class SourceFixture:
 # resource sample/fault injection are test-specific.
 from resource_delivery import NativeDelivery,ConfiguredEndpoint
 
+# Exact physical Guard floor for the tiny, harmless legacy heavy/review
+# source fixtures. The package never ships this fixture; v2 park retains 15.
+LEGACY_PHYSICAL_FLOOR_GIB=10
 LEGACY_PRIMARY_CODE="from pathlib import Path;import time;Path('primary-started').write_text('started');end=time.monotonic()+55\nwhile not Path('primary-release').exists() and time.monotonic()<end:time.sleep(.05)"
 
 
@@ -1290,7 +1293,8 @@ class ProtectedFixtureEndpoint(ConfiguredEndpoint):
     def raw_worker_allowed(self,args,cmd):
         self.legacy_cwd(Path.cwd())
         raw=json.loads(self.call(["status","--json"]))
-        if (not args.token or not _TOKEN.fullmatch(args.token) or args.min_free_gib!=15.0
+        fixture_floor=LEGACY_PHYSICAL_FLOOR_GIB if args.kind in ("heavy-run","review-run") else 15.0
+        if (not args.token or not _TOKEN.fullmatch(args.token) or args.min_free_gib!=fixture_floor
                 or args.request_id or args.alongside or args.memory_mib is not None or args.reason):raise reject()
         matches=[]
         for ident,row in raw["tasks"].items():

@@ -18,7 +18,9 @@ PY=sys.executable
 class UpgradeFixture(Fixture):
     def direct(self,key,mode,*,fault=False,expected=0):
         work=self.root/("work-"+mode)
-        args=["unit","--label","compatible-fixture","--request-id",key,"--disk-mib","128","--min-free-gib","15",
+        # Tiny synthetic marker append; use the real default 10 GiB
+        # policy floor, preserving the independent 128 MiB reservation.
+        args=["unit","--label","compatible-fixture","--request-id",key,"--disk-mib","128","--min-free-gib","10",
               "--","/bin/sh","-c","printf 'run\\n' >> executions"]
         command=[str(self.manager/".local/bin/resource-submit"),*args]
         if fault:

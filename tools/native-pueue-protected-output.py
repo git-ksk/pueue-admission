@@ -267,13 +267,11 @@ def parallel(q):
     H["setup"](q);enable(q)
     worker=H["legacy_wrappers"](q)
     legacy=q.root/"legacy-work";legacy.mkdir(mode=0o700)
-    primary=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib","15","--",
+    H["legacy_guard_preflight"](q,legacy)
+    primary=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib",str(H["LEGACY_PHYSICAL_FLOOR_GIB"]),"--",
                   PYTHON,"-B","-c",H["LEGACY_PRIMARY_CODE"],
                   options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(legacy)))
-    row=q.status(primary,"Running")
-    lease=q.root/"home/.local/state/resource-heavy-lease.json"
-    Q["wait_for"](lambda:True if (legacy/"primary-started").exists() and lease.exists()
-                   and json.loads(lease.read_text())["phase"]=="running" else None,"raw primary not started")
+    row,_=H["await_legacy_primary"](q,primary,legacy)
     child=H["generic"](q,"parallel",flags=("--alongside",primary,"--memory-mib","128","--reason",H["REASON"]),
                        parallel=True,diagnostics=True)
     token,_=finish(q,child,"parallel")
