@@ -650,8 +650,9 @@ preserves historical coverage. Observation routes expose safe fields and
 scoped HMAC digests only; inability to authenticate protected records
 holds or reports unavailable, rather than interpreting their rows as raw
 jobs. A failed recent telemetry collection cannot mark those jobs Missing
-or commit a misleading new sample; existing independent capacity/retention
-pruning is a separate transaction and is not a promise of immutable history.
+or commit a misleading new sample. The original POC pruned in an independent
+transaction; current telemetry commits retention pruning and the full sample
+together so a failed collection also preserves the prior committed snapshot.
 Actual queued/running/done diagnostic viewer authorization remains a later
 retention/inspection gate. Actual reference-only test input remains an owner-private file and
 is explicitly excluded from synthetic leakage scanning; native state,

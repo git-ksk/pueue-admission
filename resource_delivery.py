@@ -607,7 +607,7 @@ class NativeDelivery:
             self.validate_payload(payload,bound.context)
         return bound,payload
 
-    def _snapshot(self,raw,lane=None,*,evidence=None):
+    def _snapshot(self,raw,lane=None,*,evidence=None,metrics=None):
         rows={}
         self.token_inventory(raw)
         known={}
@@ -639,6 +639,11 @@ class NativeDelivery:
                 if lane is None:raise reject()
                 value=rows[ident]
                 evidence[ident]=(bound,lane.fingerprint(value),lane.request_digest(bound.context),_dispatch_digest(value))
+            if metrics is not None:
+                if lane is None:raise reject()
+                value=rows[ident]
+                metrics[ident]=(bound.native.created_at,bound.token,_dispatch_digest(value),
+                                lane.telemetry_digests(value,list(map(os.fsdecode,payload.argv))))
         return {**raw,"tasks":rows}
 
     def _snapshot_metadata_pin(self):
@@ -671,12 +676,13 @@ class NativeDelivery:
         self._reconfirm_dispatch()
         pin=self._snapshot_metadata_pin()
         has_history=bool(pin[0][1] or pin[1][1] or pin[2][1])
+        options={} if evidence is None or "metrics" not in evidence else {"metrics":evidence["metrics"]}
         if not has_history:
-            result=self._snapshot(raw,evidence=None if evidence is None else evidence["rows"])
+            result=self._snapshot(raw,evidence=None if evidence is None else evidence["rows"],**options)
         else:
             lane=self.lane()
             with lane.snapshot_generation():
-                result=self._snapshot(raw,lane,evidence=None if evidence is None else evidence["rows"])
+                result=self._snapshot(raw,lane,evidence=None if evidence is None else evidence["rows"],**options)
         # Reauthenticate global manager proof after the pass, and compare exact
         # relevant directory/file identities. Custody/key drift must not escape.
         if has_history:self.lane()._current()
@@ -722,6 +728,35 @@ class NativeDelivery:
                     or _dispatch_digest(row)!=witness):raise reject()
             return digest
         return state,fingerprint
+
+    def capture_telemetry(self,gate,deadline,classify):
+        # Same verified lane as the projection, not per-row reauthentication.
+        def raw_with_budget():
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise reject()
+            return self.raw(timeout=remaining)
+        with self.dispatch_read_scope(gate):
+            evidence={"rows":None,"metrics":{}}
+            state=self._scoped_snapshot(raw_with_budget(),evidence=evidence)
+            metrics=evidence["metrics"]
+            if metrics.keys()!={i for i,row in state["tasks"].items() if row.get("_protected_delivery")}:
+                raise reject()
+            def lookup(row,argv):
+                ident=str(row.get("id"))
+                if state["tasks"].get(ident) is not row or ident not in metrics:raise reject()
+                created,token,witness,digests=metrics[ident]
+                if (row.get("created_at")!=created or row.get("_protected_delivery")!=token
+                        or _dispatch_digest(row)!=witness):raise reject()
+                words=shlex.split(row["command"])
+                if argv!=words[words.index("--")+1:]:raise reject()
+                return digests
+            # The caller's existing parser returns sanitized facts only.
+            # Neither a projection nor a digest/custody callback escapes.
+            projected=classify(state,lookup=lookup)
+            if _dispatch_digest(raw_with_budget())!=evidence["raw"] or self._snapshot_metadata_pin()!=evidence["metadata"]:
+                raise reject()
+            self._reconfirm_dispatch()
+        return projected
 
     def _recheck_dispatch_keys(self,witness):
         def material(value):

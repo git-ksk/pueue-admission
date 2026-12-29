@@ -1,5 +1,7 @@
 """Local cooperative admission and supervised job lifetime. No project dependency."""
 import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat,sys,uuid
+import threading
+from types import SimpleNamespace
 import resource_config as rc
 from resource_platform import MacOSPlatform, ProbeError
 
@@ -149,6 +151,78 @@ def config_options_current(opts):
     if count!=1:return False
     i=opts.index('--config-digest')
     return i+1<len(opts) and opts[i+1]==config_digest()
+
+def observation_identity(st):
+ return (st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+@contextlib.contextmanager
+def observation_gate(*,clock=time):
+ # Shared observation only. Never create a lock, acquire admission authority,
+ # or wait indefinitely. Bind the existing lock and state-directory identity.
+ parent=os.open(S,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+ fd=None
+ gate=None
+ try:
+  root=os.fstat(parent)
+  root_id=lambda st:(st.st_dev,st.st_ino,st.st_uid,st.st_mode)
+  if (START.parent!=S or root.st_uid!=os.getuid() or
+      stat.S_IMODE(root.st_mode)!=0o700 or root_id(root)!=root_id(S.lstat())):
+   raise Deferred("protected observation unavailable")
+  fd=os.open(START.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
+  st=os.fstat(fd);pin=observation_identity(st)
+  if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or
+      stat.S_IMODE(st.st_mode)!=0o600 or st.st_size!=0):
+   raise Deferred("protected observation unavailable")
+  deadline=clock.monotonic()+.25
+  while True:
+   try:
+    fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB);break
+   except BlockingIOError:
+    remaining=deadline-clock.monotonic()
+    if remaining<=0:raise Deferred("protected observation unavailable") from None
+    clock.sleep(min(.025,remaining))
+  def stable():
+   if (root_id(os.fstat(parent))!=root_id(root) or root_id(S.lstat())!=root_id(root) or
+       observation_identity(os.fstat(fd))!=pin or
+       observation_identity(os.stat(START.name,dir_fd=parent,follow_symlinks=False))!=pin):
+    raise Deferred("protected observation unavailable")
+  stable()
+  gate=SimpleNamespace(fd=fd)
+  yield gate
+  stable()
+ finally:
+  if gate is not None:gate.fd=None
+  if fd is not None:os.close(fd)
+  os.close(parent)
+
+
+class ObservationExpired(BaseException):
+ # Escape optional read-error handlers, then let main report unavailable.
+ pass
+
+def observation_alarm_owner():
+ # CLI main thread only. Never replace an active signal owner or its timer.
+ if (threading.current_thread() is not threading.main_thread()
+     or signal.getitimer(signal.ITIMER_REAL)!=(0.0,0.0)):
+  raise Deferred("protected observation unavailable")
+ previous=signal.getsignal(signal.SIGALRM)
+ if previous!=signal.SIG_DFL:raise Deferred("protected observation unavailable")
+ return previous
+
+@contextlib.contextmanager
+def observation_budget(deadline,*,clock=time):
+ previous=observation_alarm_owner()
+ def expired(*_):raise ObservationExpired
+ signal.signal(signal.SIGALRM,expired)
+ try:
+  remaining=deadline-clock.monotonic()
+  if remaining<=0:raise ObservationExpired
+  signal.setitimer(signal.ITIMER_REAL,remaining)
+  yield
+ finally:
+  # Restoration still runs if an already-pending alarm interrupts disarm.
+  try:signal.setitimer(signal.ITIMER_REAL,0)
+  finally:signal.signal(signal.SIGALRM,previous)
 
 @contextlib.contextmanager
 def lock(path):
