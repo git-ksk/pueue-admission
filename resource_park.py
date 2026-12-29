@@ -152,6 +152,11 @@ def rollback_unattempted_registration(intent,owned):
   except OSError:pass
   raise
 
+def _reserved_stashes(records):
+ # Both phases can still occupy a native stash. A dispatching record does
+ # not free capacity until its enqueue acknowledgement has committed.
+ return {i:r for i,r in records.items() if r['phase'] in ('parked','dispatching')}
+
 def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  # Caller already holds start gate. Never create another stash on ambiguity.
  rt.ensure_current_config()
@@ -161,7 +166,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  if request_id is not None:
   existing=request_outcome(request_id,kind,label,disk,floor,cmd,cwd,s,records)
   if existing is not None:return existing
- if sum(r['phase']=='parked' for r in records.values())>=MAX_PARKED:raise rt.Deferred('parked capacity reached; no task registered')
+ if len(_reserved_stashes(records))>=MAX_PARKED:raise rt.Deferred('parked capacity reached; no task registered')
  if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; reconcile before retry')
  transport=rt.SOURCE_DELIVERY
  protected=transport is not None and hasattr(transport,'preflight_token') and getattr(transport,'ctx',None) is not None
@@ -528,23 +533,54 @@ def _remaining_dispatch(deadline,report):
   report('budget-before-phase');return False
  return True
 
-def _recover_dispatch_intent(transport,gate,controller,records,deadline,report):
+def _assert_overflow_unreleased(transport,tokens):
+ for token in tokens:transport.assert_unreleased_registration(token)
+
+def _check_registered_park_routes(tasks,records):
+ for i,row in tasks.items():
+  if i in records:continue
+  words=rt.words(row);options=words[:words.index('--')] if '--' in words else []
+  if row.get('_protected_route')=='park' or '--parked' in options:
+   raise rt.Deferred('unregistered parked task')
+
+def _overflow_stash_proof(transport,obs,records):
+ # The old producer could admit an extra stash behind its sole dispatch
+ # intent. After its phase-only repair (even across restart), the same
+ # exact 33 unscheduled protected stashes may drain, but not admit more.
+ pending=_reserved_stashes(records)
+ tasks=obs.state['tasks']
+ stashed={i for i,row in tasks.items() if 'Stashed' in row['status']}
+ if len(pending)!=MAX_PARKED+1 or stashed!=set(pending):
+  raise rt.Deferred('overflow stash inventory changed')
+ _check_registered_park_routes(tasks,records)
+ tokens=set();requests=set()
+ for i,r in pending.items():
+  target=obs.target(i,r,r['phase'])
+  if not dispatch.eligible_record({**r,'phase':'parked'},tasks[i],digest=obs.fingerprint):
+   raise rt.Deferred('overflow stash identity changed')
+  tokens.add(target.bound.token);requests.add(r['request_id'])
+ if (len(tokens)!=len(pending) or len(requests)!=len(pending)
+     or any(i not in pending and (r.get('token') in tokens or r.get('request_id') in requests)
+            for i,r in records.items())):
+  raise rt.Deferred('overflow stash identity ambiguous')
+ _assert_overflow_unreleased(transport,tokens)
+ return tokens
+
+def _recover_dispatch_intent(transport,gate,controller,records,deadline,report,*,overflow=False):
  intents=[i for i,r in records.items() if r['phase']=='dispatching']
- if len(intents)!=1 or sum(r['phase']=='parked' for r in records.values())>=MAX_PARKED:
+ if len(intents)!=1:
   report('authority-hold');return None
  ident=intents[0];original=records[ident]
  try:
-  witnesses=[]
+  witnesses=[];overflow_tokens=()
   for _ in range(2):
    report('protected-recovery-read')
    obs,pin=_protected_read(transport,gate,controller,records)
    # Never turn an unknown, released, manually scheduled or reused native
    # row into a new admission. Other unresolved registered rows still HOLD.
    if not ad.group_ok(obs.state):raise rt.Deferred('queue topology mismatch')
-   for key,row in obs.state['tasks'].items():
-    words=rt.words(row);options=words[:words.index('--')] if '--' in words else []
-    if key not in records and (row.get('_protected_route')=='park' or '--parked' in options):
-     raise rt.Deferred('unregistered parked task')
+   if overflow:overflow_tokens=_overflow_stash_proof(transport,obs,records)
+   else:_check_registered_park_routes(obs.state['tasks'],records)
    for key,record in records.items():
     if record['phase']!='dispatched':continue
     row=obs.state['tasks'].get(key)
@@ -562,6 +598,7 @@ def _recover_dispatch_intent(transport,gate,controller,records,deadline,report):
   second.take()
   _dispatch_fence()
   if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
+  _assert_overflow_unreleased(transport,overflow_tokens)
   transport.recheck_dispatch_target(second)
   if not _remaining_dispatch(deadline,report):return None
   report('protected-recovery-phase')
@@ -578,12 +615,13 @@ def _recover_dispatch_intent(transport,gate,controller,records,deadline,report):
   # state write, if attempted, remains uncertain on an I/O/deadline failure.
   report('authority-hold');return None
 
-def _protected_tick(transport,gate,controller,records,deadline,report):
+def _protected_tick(transport,gate,controller,records,deadline,report,*,overflow=False):
  if any(r['phase']=='dispatching' for r in records.values()):
-  return _recover_dispatch_intent(transport,gate,controller,records,deadline,report)
+  return _recover_dispatch_intent(transport,gate,controller,records,deadline,report,overflow=overflow)
  report('protected-initial-read')
  obs,pin=_protected_read(transport,gate,controller,records)
- changes=_held_plan(obs.state,records,obs.fingerprint)
+ if overflow:_overflow_stash_proof(transport,obs,records)
+ changes={} if overflow else _held_plan(obs.state,records,obs.fingerprint)
  if changes:
   del obs;_persist_held_plan(records,pin,changes);report('authority-hold');return None
  ident=_choose_protected(obs,records,report)
@@ -592,7 +630,8 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
  del obs
  report('protected-fresh-read')
  obs,pin=_protected_read(transport,gate,controller,records)
- changes=_held_plan(obs.state,records,obs.fingerprint)
+ overflow_tokens=_overflow_stash_proof(transport,obs,records) if overflow else set()
+ changes={} if overflow else _held_plan(obs.state,records,obs.fingerprint)
  if changes:
   del obs;_persist_held_plan(records,pin,changes);report('authority-hold');return None
  if _choose_protected(obs,records,report)!=ident:
@@ -611,6 +650,7 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
  _dispatch_fence()
  if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
  if not _remaining_dispatch(deadline,report):return None
+ _assert_overflow_unreleased(transport,overflow_tokens)
  if target is not None:transport.recheck_dispatch_target(target)
  else:transport.recheck_raw_dispatch(ident,raw_pin)
  if not _remaining_dispatch(deadline,report):return None
@@ -622,9 +662,12 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
  save(ident,intent)
  expected={**records,ident:intent}
  _,after=_dispatch_registry(expected);_phase_witness(pin,after,ident)
+ # Only the target may gain a release witness during this transaction.
+ if overflow:overflow_tokens.remove(original['token'])
  def registry_fence():
   _dispatch_fence()
   if _dispatch_registry(expected)[1]!=after:raise rt.Deferred('dispatch registry changed')
+  _assert_overflow_unreleased(transport,overflow_tokens)
  registry_fence()
  ack_expected=_dispatch_registry(expected,leases=False)[1]
  if ack_expected[:3]!=after[:3]:raise rt.Deferred('dispatch registry changed')
@@ -690,16 +733,16 @@ def tick(report=lambda reason:None):
    if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
    if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
    records=read()
-   parked=sum(r['phase']=='parked' for r in records.values())
-   if parked>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
-   # Recovery/archive is a separate mutation authority, not read-only
-   # dispatch inspection. Keep its independent custody observations fresh.
-   recovery.recover_locked(gate)
-   # With no registered work, do not reconcile the registry or enqueue a
-   # native task. Recovery remains the same bounded, cooperative check.
-   if protected and (parked or any(r['phase']=='dispatching' for r in records.values())):
-    return _protected_tick(rt.SOURCE_DELIVERY,gate,controller,records,deadline,report)
-   if not parked:return none("idle")
+   pending=_reserved_stashes(records)
+   overflow=len(pending)>MAX_PARKED
+   if overflow and not (protected and len(pending)==MAX_PARKED+1):
+    raise rt.Deferred('pilot parked capacity exceeded')
+   # Recovery/archive is a separate mutation authority. An overflow tick
+   # has only exact stash-drain authority; do not change unrelated state.
+   if not overflow:recovery.recover_locked(gate)
+   if protected and pending:
+    return _protected_tick(rt.SOURCE_DELIVERY,gate,controller,records,deadline,report,overflow=overflow)
+   if not any(r['phase']=='parked' for r in pending.values()):return none("idle")
    return _legacy_dispatch_tick(gate,records,report)
 
 def pending_groups(s):
