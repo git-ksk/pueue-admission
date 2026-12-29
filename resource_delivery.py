@@ -503,9 +503,10 @@ class NativeDelivery:
     def wire(self,token,ctx):
         return self.wire_spec(token,ctx.route,ctx.kind,ctx.disk_mib,ctx.floor_gib)
 
-    def raw(self):
+    def raw(self,*,timeout=None):
         self.endpoint.verify()
-        raw=json.loads(self.endpoint.call(["status","--json"]))
+        options={} if timeout is None else {"timeout":timeout}
+        raw=json.loads(self.endpoint.call(["status","--json"],**options))
         if type(raw) is not dict or type(raw.get("tasks")) is not dict:raise reject()
         return raw
 
@@ -695,6 +696,32 @@ class NativeDelivery:
         result=_DispatchObservation(self,gate,controller,state,evidence)
         result.check()
         return result
+
+    def capture_status(self,gate,deadline):
+        # Read-only projection. Do not issue a dispatch observation/permit
+        # or retain a BoundAttempt, key view or authority after this call.
+        with self.dispatch_read_scope(gate):
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise reject()
+            evidence={"rows":{}}
+            state=self._scoped_snapshot(self.raw(timeout=remaining),evidence=evidence)
+            fingerprints={ident:(bound.native.created_at,bound.token,witness,digest)
+                          for ident,(bound,digest,_,witness) in evidence["rows"].items()}
+            if fingerprints.keys()!={i for i,row in state["tasks"].items() if row.get("_protected_delivery")}:
+                raise reject()
+        raw_fingerprint=self.ad.command_digest
+        def fingerprint(row):
+            ident=str(row.get("id"))
+            if state["tasks"].get(ident) is not row:raise reject()
+            saved=fingerprints.get(ident)
+            if saved is None:
+                if row.get("_source_opaque") or row.get("_protected_delivery"):raise reject()
+                return raw_fingerprint(row)
+            created,token,witness,digest=saved
+            if (row.get("created_at")!=created or row.get("_protected_delivery")!=token
+                    or _dispatch_digest(row)!=witness):raise reject()
+            return digest
+        return state,fingerprint
 
     def _recheck_dispatch_keys(self,witness):
         def material(value):
@@ -1340,12 +1367,12 @@ class ConfiguredEndpoint:
                     ("config","conf"),("data","data"),("state","state"),("cache","cache"))},
                 "XDG_RUNTIME_DIR":str(root/"run")}
 
-    def call(self,args,*,cwd=None,env=None):
+    def call(self,args,*,cwd=None,env=None,timeout=4):
         self.verify()
         meta=self.authority_snapshot[0]
         result=self.subprocess.run([meta["client"],"--config",str(self.root/"queue.yml"),"--color","never",*args],
             cwd=self.cwd if cwd is None else cwd,env=self.native_env() if env is None else env,
-            stdin=self.subprocess.DEVNULL,capture_output=True,timeout=4)
+            stdin=self.subprocess.DEVNULL,capture_output=True,timeout=min(4,timeout))
         if result.returncode:raise reject()
         return result.stdout
 

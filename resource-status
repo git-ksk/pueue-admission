@@ -1,6 +1,6 @@
 #!/opt/homebrew/bin/python3
 """Read-only, best-effort queue observation. Never authorizes work."""
-import argparse,contextlib,datetime,fcntl,json,math,os,pathlib,stat,subprocess,sys,time
+import argparse,contextlib,datetime,fcntl,json,math,os,pathlib,signal,stat,subprocess,sys,threading,time
 from types import SimpleNamespace
 import resource_runtime as rt,resource_admission as ad
 REASONS={'readonly overlap requires configured headroom':'READONLY_OVERLAP_HEADROOM','readonly overlap requires green memory, stable swap and 20GiB projected reserve':'READONLY_OVERLAP_HEADROOM','second build requires configured headroom':'BUILD_HEADROOM','exclusive or unclassified workload active':'EXCLUSIVE_WORKLOAD','repository/worktree or working directory conflict':'REPOSITORY_CONFLICT','critical resource pressure':'CRITICAL_RESOURCE_PRESSURE','local resource headroom insufficient':'LOCAL_HEADROOM','projected disk reserve insufficient':'DISK_RESERVE','build capacity reached':'BUILD_CAPACITY','class capacity reached':'CLASS_CAPACITY','expanded unit workload active; let units drain':'UNIT_DRAIN','two builds active; let them drain':'BUILD_DRAIN','second build requires green memory, stable swap and 20GiB projected reserve':'BUILD_HEADROOM','expanded local workload with unstable swap':'SWAP_UNSTABLE','fourth review requires stable headroom':'REVIEW_HEADROOM','extra unit requires green memory and stable headroom':'UNIT_HEADROOM','memory warning with insufficient stable headroom':'MEMORY_WARNING','waiting for old generation to drain':'GENERATION_DRAIN'}
@@ -85,7 +85,7 @@ def task_info(t):
 def task_slot(info):
  return 'extra' if info[0]=='parallel' else 'v2-'+info[1]
 
-def observe(s,now,read=record):
+def observe(s,now,read=record,*,digest=None):
  rows=[];warnings=[];leases={};receipts={};parked={};infos={};running_names=set();running_ids=set()
  queue_observed=s is not None
  if not queue_observed:
@@ -110,7 +110,7 @@ def observe(s,now,read=record):
    p=get(rt.S/'resource-parked'/(i+'.json'),i)
    if p and p.get('id')==i and p.get('phase')=='parked' and info and p.get('token')==info[1]:
     from resource_dispatch import eligible_record
-    if eligible_record(p,t):parked[i]=p
+    if eligible_record(p,t,digest=digest):parked[i]=p
  order=sorted(parked,key=lambda i:(epoch(parked[i].get('created')) or now,int(i)))
  for i,t in tasks.items():
   if i not in infos:continue
@@ -225,23 +225,53 @@ def task_observation_gate():
   if fd is not None:os.close(fd)
   os.close(parent)
 
+STATUS_OBSERVATION_SECONDS=4
+
+class _StatusExpired(BaseException):
+ # Escape optional read-error handlers, then let main report unavailable.
+ pass
+
+@contextlib.contextmanager
+def status_observation_budget():
+ # CLI main thread only. Never replace an active signal owner or its timer.
+ if (threading.current_thread() is not threading.main_thread()
+     or signal.getitimer(signal.ITIMER_REAL)!=(0.0,0.0)):
+  raise rt.Deferred("protected observation unavailable")
+ previous=signal.getsignal(signal.SIGALRM)
+ if previous!=signal.SIG_DFL:raise rt.Deferred("protected observation unavailable")
+ def expired(*_):raise _StatusExpired
+ deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
+ signal.signal(signal.SIGALRM,expired)
+ try:
+  signal.setitimer(signal.ITIMER_REAL,max(.000001,deadline-time.monotonic()))
+  yield deadline
+  if time.monotonic()>=deadline:raise _StatusExpired
+ finally:
+  # Restoration still runs if an already-pending alarm interrupts disarm.
+  try:signal.setitimer(signal.ITIMER_REAL,0)
+  finally:signal.signal(signal.SIGALRM,previous)
+
 def status_snapshot(task):
- # Only explicit protected task observation uses the already validated
- # per-snapshot custody view. Ordinary status/legacy/worker remain unchanged.
  rt.activate_protected_fixture_observer()
  transport=rt.SOURCE_DELIVERY
- if task is None or transport is None:return rt.state()
+ if transport is None:return rt.state(),None
+ if task is None:
+  # Budget includes the existing bounded SH contention wait. Drop both
+  # the custody view and the gate before classifying rows/output.
+  with status_observation_budget() as deadline,task_observation_gate() as gate:
+   return transport.capture_status(gate,deadline)
+ # Preserve the existing explicit task observation contract.
  with task_observation_gate() as gate:
   with transport.dispatch_read_scope(gate):
-   return rt.state()
+   return rt.state(),None
 
 def main():
  ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true');ap.add_argument('--task',help='observe one v2 task payload exit and cleanup fence');a=ap.parse_args();now=time.time()
  if a.task is not None:
   import resource_waiting as outcome
   if not outcome.TASK.fullmatch(a.task):ap.error('expected a native numeric task ID')
- try:snapshot=status_snapshot(a.task);data=observe(snapshot,now)
- except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,subprocess.SubprocessError,rt.Deferred):
+ try:snapshot,digest=status_snapshot(a.task);data=observe(snapshot,now,digest=digest)
+ except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,subprocess.SubprocessError,rt.Deferred,_StatusExpired):
   snapshot=None;data=observe(None,now)
  if a.task is not None:data['payload_observation']=payload_observation(snapshot,a.task)
  recovery=data['recovery'];exit_code=int('unavailable' in (recovery['queue_observation'],recovery['state_observation']))
