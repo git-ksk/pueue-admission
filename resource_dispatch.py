@@ -105,13 +105,11 @@ class ParkedDecisions:
         # and its alarm have exited. Never wait for another diagnostic writer.
         # It is not hard real-time FS I/O; the original admission budget and
         # result remain entirely independent of this publication.
-        if self.live is None or deadline-time.monotonic()<1:return
+        if self.live is None or not self.events:return
         try:
+            if deadline-time.monotonic()<1:return
             now=observed_at
             if not _observation_time(now) or _decision_generation()!=self.generation:return
-            if not self.events:
-                try:(rt.S/PARK_DECISION_FILE).lstat()
-                except FileNotFoundError:return
             lock=rt.S/PARK_DECISION_LOCK
             with rt.lock(lock) as fd:
                 st=os.fstat(fd)

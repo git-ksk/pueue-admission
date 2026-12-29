@@ -95,8 +95,8 @@ is `PARKED_OBSERVATION_UNAVAILABLE`. No blocker ID is inferred from those
 reasons; the nominal 30-second recheck is not a start-time prediction.
 
 The bounded private observation sidecar is distinct from the registration
-ledger. Only completed dispatch passes with spare time attempt one optional
-atomic publication, after releasing the scheduling locks and timer. Its
+ledger. Only completed dispatch passes with verified per-job decisions and
+spare time attempt one optional atomic publication, after releasing the scheduling locks and timer. Its
 independent nonblocking writer lock cannot authorize or delay another
 admission pass. The optional filesystem I/O is not a hard real-time wall
 clock bound; the existing eight-second scheduling budget is unchanged.

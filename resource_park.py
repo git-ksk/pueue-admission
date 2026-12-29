@@ -764,7 +764,7 @@ def tick(report=lambda reason:None):
    selected=_tick_locked(controller,deadline,report,decisions)
   # Preserve pass ordering while the controller is still owned, but never
   # let an optional wall-clock observation replace the scheduling result.
-  if decisions.live is not None:
+  if decisions.live is not None and decisions.events:
    try:completed_at=time.time()
    except (AttributeError,OSError,ValueError,TypeError,RuntimeError,OverflowError):pass
  # Nothing diagnostic may hold scheduler authority, change its result or

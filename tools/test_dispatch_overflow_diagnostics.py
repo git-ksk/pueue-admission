@@ -51,6 +51,46 @@ class OverflowDiagnostics(unittest.TestCase):
                     publish.assert_not_called()
                 with rt.lock(controller):pass
 
+    def test_optional_monotonic_failure_after_authority_does_not_change_result(self):
+        controller=self.state/'resource-park-controller.lock';calls=[]
+        def clock_failure():
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.,0.))
+            with rt.lock(controller),rt.Gate(wait=1):pass
+            calls.append(True)
+            raise OSError('optional clock unavailable')
+        def core(_controller,deadline,report,decisions):
+            decisions.live={'7':'f'*64};decisions.events={'7':('GROUP_RESERVED',1.)}
+            return '7'
+        with patch.object(park,'_tick_locked',side_effect=core), \
+             patch.object(dispatch,'time',SimpleNamespace(monotonic=clock_failure)), \
+             patch.object(rt,'write_lease') as writer:
+            self.assertEqual(park.tick(),'7');writer.assert_not_called()
+        self.assertEqual(calls,[True]);self.assertFalse((self.state/dispatch.PARK_DECISION_LOCK).exists())
+
+    def test_ordinary_recovery_without_evaluation_never_refreshes_prior_observation(self):
+        with patch.object(dispatch,'_decision_generation',return_value='a'*64):
+            ident,token=self.capacity_fixture(3)
+            self.interrupt_first_dispatch(ident,token)
+            peer='1001';row=self.queue['tasks'][peer];records=park.read()
+            old=dispatch.ParkedDecisions();old.bind(records);previous=time.time()-10
+            with patch.object(dispatch.time,'time',return_value=previous):old.note(peer,records[peer],row,'DISK_RESERVE')
+            old.publish(None,time.monotonic()+8,previous+1)
+            path=self.state/dispatch.PARK_DECISION_FILE;before=path.read_bytes()
+            real=rt.write_lease
+            def checked_write(destination,data):
+                self.assertNotEqual(destination,path,'phase-only repair must not rewrite observation')
+                return real(destination,data)
+            with patch.object(rt,'write_lease',side_effect=checked_write):
+                self.assertEqual(self.service(),('','DISPATCH WAIT pre-release-intent-recovered'))
+                # Direct optional publication is a no-op without an actual
+                # per-job observation, even when a prior sidecar exists.
+                empty=dispatch.ParkedDecisions();empty.bind(park.read())
+                empty.publish(None,time.monotonic()+8,time.time())
+            self.assertEqual(path.read_bytes(),before);self.assertEqual(self.enqueued,[])
+            self.absent_release(token);self.assertEqual(park.read()[ident]['phase'],'parked')
+            evidence=dispatch.read_parked_decisions()
+            self.assertEqual(dispatch.parked_reason(evidence,peer,records[peer],row,time.time()),('DISK_RESERVE','DISK_RESERVE',previous))
+
     def test_overflow_proof_and_phase_recovery_never_publish_then_group_reservation_observed(self):
         # Synthetic transport is marked installed, but has no immutable
         # package directory; substitute only that advisory generation ID.
