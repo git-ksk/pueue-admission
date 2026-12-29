@@ -231,21 +231,25 @@ class _StatusExpired(BaseException):
  # Escape optional read-error handlers, then let main report unavailable.
  pass
 
-@contextlib.contextmanager
-def status_observation_budget():
+def _status_alarm_owner():
  # CLI main thread only. Never replace an active signal owner or its timer.
  if (threading.current_thread() is not threading.main_thread()
      or signal.getitimer(signal.ITIMER_REAL)!=(0.0,0.0)):
   raise rt.Deferred("protected observation unavailable")
  previous=signal.getsignal(signal.SIGALRM)
  if previous!=signal.SIG_DFL:raise rt.Deferred("protected observation unavailable")
+ return previous
+
+@contextlib.contextmanager
+def status_observation_budget(deadline):
+ previous=_status_alarm_owner()
  def expired(*_):raise _StatusExpired
- deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
  signal.signal(signal.SIGALRM,expired)
  try:
-  signal.setitimer(signal.ITIMER_REAL,max(.000001,deadline-time.monotonic()))
-  yield deadline
-  if time.monotonic()>=deadline:raise _StatusExpired
+  remaining=deadline-time.monotonic()
+  if remaining<=0:raise _StatusExpired
+  signal.setitimer(signal.ITIMER_REAL,remaining)
+  yield
  finally:
   # Restoration still runs if an already-pending alarm interrupts disarm.
   try:signal.setitimer(signal.ITIMER_REAL,0)
@@ -256,10 +260,15 @@ def status_snapshot(task):
  transport=rt.SOURCE_DELIVERY
  if transport is None:return rt.state(),None
  if task is None:
-  # Budget includes the existing bounded SH contention wait. Drop both
-  # the custody view and the gate before classifying rows/output.
-  with status_observation_budget() as deadline,task_observation_gate() as gate:
-   return transport.capture_status(gate,deadline)
+  # Count the existing bounded SH wait toward the overall budget, but
+  # arm only after lock ownership and disarm before the gate releases it.
+  deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
+  _status_alarm_owner()
+  with task_observation_gate() as gate:
+   with status_observation_budget(deadline):
+    captured=transport.capture_status(gate,deadline)
+  if time.monotonic()>=deadline:raise _StatusExpired
+  return captured
  # Preserve the existing explicit task observation contract.
  with task_observation_gate() as gate:
   with transport.dispatch_read_scope(gate):

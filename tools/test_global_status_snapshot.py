@@ -1,9 +1,10 @@
 """Read-only protected status: real synthetic custody, no daemon or payloads."""
-from contextlib import redirect_stderr,redirect_stdout
+from contextlib import contextmanager,redirect_stderr,redirect_stdout
 import io
 import json
 from pathlib import Path
 import runpy
+import shlex
 import signal
 import sys
 import time
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import resource_admission as ad
 import resource_park as park
 import resource_runtime as rt
 from resource_payload import PayloadUnavailable
@@ -41,9 +43,9 @@ class GlobalStatus(unittest.TestCase):
             return real(args)
         self.endpoint.call.side_effect=call
 
-    def invoke(self,*,observe=None):
+    def invoke(self,*,observe=None,monotonic=time.monotonic):
         out,err=io.StringIO(),io.StringIO()
-        clock=SimpleNamespace(time=lambda:self.now,monotonic=time.monotonic,sleep=time.sleep)
+        clock=SimpleNamespace(time=lambda:self.now,monotonic=monotonic,sleep=time.sleep)
         with patch.object(sys,"argv",["resource-status","--json"]), \
              patch.dict(self.namespace,{"time":clock,"observe":observe or self.status["observe"]}), \
              redirect_stdout(out),redirect_stderr(err):
@@ -57,8 +59,8 @@ class GlobalStatus(unittest.TestCase):
         self.assertIsNone(self.transport._dispatch_custody)
         with rt.Gate(wait=1):pass
 
-    def assert_unavailable(self):
-        code,data=self.invoke()
+    def assert_unavailable(self,**kwargs):
+        code,data=self.invoke(**kwargs)
         self.assertEqual(code,1)
         self.assertEqual(data["jobs"],[])
         self.assertEqual(data["recovery"]["queue_observation"],"unavailable")
@@ -86,6 +88,19 @@ class GlobalStatus(unittest.TestCase):
             "reason":"repository/worktree or working directory conflict"})
         path=waiting/(records["1006"]["token"]+".json")
         self.put(path,{"fixture":"deliberately unsafe mode"});path.chmod(0o644)
+        # A genuine legacy parked native row survives a mixed status read
+        # using the old command digest, not a protected receipt/permit.
+        token="f"*32
+        wire=shlex.join([str(rt.B/"resource-submit"),"v2-run","--class","unit","--token",token,
+                         "--disk-mib","512","--min-free-gib","15","--parked","v2",
+                         *rt.config_worker_args(),"--","/bin/true"])
+        raw={**self.queue["tasks"]["1005"],"id":999,"command":wire,"original_command":wire,
+             "label":"legacy native fixture"}
+        self.queue["tasks"]["999"]=raw
+        park.save("999",{"id":"999","version":2,"phase":"parked","authorized":True,"token":token,
+                        "task_created_at":raw["created_at"],"created":max(r["created"] for r in records.values())+1.,
+                        "fingerprint":ad.command_digest(raw),"request_id":None,"request_hash":None})
+        rt.write_lease(self.index,park.registration_index(park._read_records()))
 
     def test_mixed_global_status_parity_and_bounded_scans_at_0_8_40_100_completed(self):
         self.mixed_active()
@@ -95,7 +110,7 @@ class GlobalStatus(unittest.TestCase):
         self.assertEqual(jobs["1000"]["state"],"EXECUTING")
         self.assertEqual(jobs["1001"]["reason_code"],"REPOSITORY_CONFLICT")
         self.assertEqual(jobs["1004"]["blocking_job_ids"],["1000","1001","1002","1003"])
-        self.assertEqual([jobs[i]["parked_age_rank"] for i in ("1005","1006")],[1,2])
+        self.assertEqual([jobs[i]["parked_age_rank"] for i in ("1005","1006","999")],[1,2,3])
         self.assertEqual(expected["warnings"],[{"id":"1006","code":"OBSERVATION_UNAVAILABLE"}])
         self.assertEqual(expected["recovery"]["state"],"NO_FENCE_OBSERVED")
         previous=0
@@ -133,16 +148,57 @@ class GlobalStatus(unittest.TestCase):
             time.sleep(1.)
             raise AssertionError("global observation budget did not interrupt")
         self.endpoint.call.side_effect=stalled
-        with patch.dict(self.namespace,{"STATUS_OBSERVATION_SECONDS":.08}), \
+        releases=[]
+        @contextmanager
+        def checked_gate():
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.,0.))
+            with self.status["task_observation_gate"]() as gate:
+                try:yield gate
+                finally:
+                    # Check while the old Gate still owns the lock, before
+                    # its final identity recheck and close can run.
+                    self.assertIsNotNone(gate.fd)
+                    self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.,0.))
+                    self.assertIs(signal.getsignal(signal.SIGALRM),handler)
+                    releases.append(1)
+        with patch.dict(self.namespace,{"STATUS_OBSERVATION_SECONDS":.08,"task_observation_gate":checked_gate}), \
              patch.object(self.transport,"snapshot",side_effect=AssertionError("raw fallback")):
             start=time.monotonic()
             self.assert_unavailable()
             self.assertLess(time.monotonic()-start,.8)
+        self.assertEqual(releases,[1])
         self.assertIs(signal.getsignal(signal.SIGALRM),handler)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.,0.))
         self.assert_available_to_writer()
         self.endpoint.call.side_effect=read
         self.assertEqual(self.invoke()[0],0)
+
+    def test_budget_rejects_expiry_in_acquisition_or_gate_teardown(self):
+        for when in ("acquire","teardown"):
+            with self.subTest(when=when):
+                now=[time.monotonic()]
+                handler=signal.getsignal(signal.SIGALRM)
+                reads=self.endpoint.call.call_count
+                @contextmanager
+                def boundary_gate():
+                    self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.,0.))
+                    self.assertIs(signal.getsignal(signal.SIGALRM),handler)
+                    with self.status["task_observation_gate"]() as gate:
+                        if when=="acquire":
+                            now[0]+=self.status["STATUS_OBSERVATION_SECONDS"]
+                        try:yield gate
+                        finally:
+                            self.assertEqual(signal.getitimer(signal.ITIMER_REAL),(0.,0.))
+                            self.assertIs(signal.getsignal(signal.SIGALRM),handler)
+                            if when=="teardown":
+                                now[0]+=self.status["STATUS_OBSERVATION_SECONDS"]
+                def classify(snapshot,now,**kwargs):
+                    self.assertIsNone(snapshot,"expired result reached classification")
+                    return self.status["observe"](snapshot,now,**kwargs)
+                with patch.dict(self.namespace,{"task_observation_gate":boundary_gate}):
+                    self.assert_unavailable(observe=classify,monotonic=lambda:now[0])
+                self.assertEqual(self.endpoint.call.call_count-reads,int(when=="teardown"))
+                self.assert_available_to_writer()
 
     def test_does_not_replace_an_existing_alarm_owner(self):
         previous=signal.getsignal(signal.SIGALRM)
@@ -191,6 +247,8 @@ class GlobalStatus(unittest.TestCase):
             snapshot,digest=self.transport.capture_status(gate,time.monotonic()+4.)
         original=snapshot["tasks"]["1005"]
         self.assertEqual(digest(original),park.read()["1005"]["fingerprint"])
+        self.assertEqual(digest(snapshot["tasks"]["999"]),ad.command_digest(self.queue["tasks"]["999"]))
+        self.assertIsNone(self.transport.permit)
         with self.assertRaises(PayloadUnavailable):digest(dict(original))
         original["created_at"]="synthetic changed birth"
         with self.assertRaises(PayloadUnavailable):digest(original)
