@@ -3,7 +3,7 @@
 import argparse,contextlib,datetime,fcntl,json,math,os,pathlib,signal,stat,subprocess,sys,threading,time
 from types import SimpleNamespace
 import resource_runtime as rt,resource_admission as ad
-REASONS={'readonly overlap requires configured headroom':'READONLY_OVERLAP_HEADROOM','readonly overlap requires green memory, stable swap and 20GiB projected reserve':'READONLY_OVERLAP_HEADROOM','second build requires configured headroom':'BUILD_HEADROOM','exclusive or unclassified workload active':'EXCLUSIVE_WORKLOAD','repository/worktree or working directory conflict':'REPOSITORY_CONFLICT','critical resource pressure':'CRITICAL_RESOURCE_PRESSURE','local resource headroom insufficient':'LOCAL_HEADROOM','projected disk reserve insufficient':'DISK_RESERVE','build capacity reached':'BUILD_CAPACITY','class capacity reached':'CLASS_CAPACITY','expanded unit workload active; let units drain':'UNIT_DRAIN','two builds active; let them drain':'BUILD_DRAIN','second build requires green memory, stable swap and 20GiB projected reserve':'BUILD_HEADROOM','expanded local workload with unstable swap':'SWAP_UNSTABLE','fourth review requires stable headroom':'REVIEW_HEADROOM','extra unit requires green memory and stable headroom':'UNIT_HEADROOM','memory warning with insufficient stable headroom':'MEMORY_WARNING','waiting for old generation to drain':'GENERATION_DRAIN'}
+from resource_dispatch import REASONS,read_parked_decisions,parked_reason
 def epoch(v):
  try:
   x=float(v) if isinstance(v,(int,float)) else datetime.datetime.fromisoformat(v).timestamp()
@@ -111,6 +111,10 @@ def observe(s,now,read=record,*,digest=None):
    if p and p.get('id')==i and p.get('phase')=='parked' and info and p.get('token')==info[1]:
     from resource_dispatch import eligible_record
     if eligible_record(p,t,digest=digest):parked[i]=p
+ decisions=None;decisions_unavailable=False
+ if parked:
+  try:decisions=read_parked_decisions()
+  except (OSError,ValueError,TypeError,RecursionError,RuntimeError,rt.Deferred):decisions_unavailable=True
  order=sorted(parked,key=lambda i:(epoch(parked[i].get('created')) or now,int(i)))
  for i,t in tasks.items():
   if i not in infos:continue
@@ -128,7 +132,8 @@ def observe(s,now,read=record,*,digest=None):
    state='QUEUED';elapsed=age(meta.get('enqueued_at') or t.get('created_at'),now);cap=s.get('groups',{}).get(g,{}).get('parallel_tasks');occupants=[j for j,x in tasks.items() if j!=i and x.get('group')==g and any(k in x['status'] for k in ('Running','Paused'))]
    code='GROUP_CAPACITY' if isinstance(cap,int) and len(occupants)>=cap else 'QUEUE_PENDING';blockers=occupants if code=='GROUP_CAPACITY' else []
   elif q=='Stashed' and i in parked:
-   state='PARKED';code='ADMISSION_NOT_YET_OBSERVED';elapsed=age(parked[i].get('created'),now);rank=order.index(i)+1;interval=30
+   state='PARKED';elapsed=age(parked[i].get('created'),now);rank=order.index(i)+1;interval=30
+   code,reason,observed=('PARKED_OBSERVATION_UNAVAILABLE',None,None) if decisions_unavailable else parked_reason(decisions,i,parked[i],t,now)
   elif q=='Stashed':state='MANUAL_OR_UNVERIFIED_STASH';code='NOT_AUTO_MANAGED';elapsed=age(t.get('created_at'),now)
   else:state=q.upper();code='USER_OR_QUEUE_HOLD';elapsed=age(t.get('created_at'),now)
   rows.append({'id':i,'label':t.get('label') or '', 'group':g,'class':kind,'pueue_state':q,'state':state,'reason_code':code,'last_observed_reason':reason,'reason_observed_at':observed,'elapsed_seconds':elapsed,'blocking_job_ids':blockers,'parked_age_rank':rank,'recheck_interval_seconds':interval,'estimated_start':None})
@@ -230,7 +235,11 @@ def main():
  print(f"Recovery: {recovery['state']} | {counts} | queue={recovery['queue_observation']} state={recovery['state_observation']} (not admission clearance)")
  for x in data['jobs']:
   n=x['elapsed_seconds'];elapsed='?' if n is None else f'{n//60}m{n%60:02d}s';blockers=','.join('#'+i for i in x['blocking_job_ids']) or '-'
-  print(f"#{x['id']} {x['state']:<25} {elapsed:>8} {x['reason_code'] or '-'} blockers={blockers} | {x['label']}")
+  when=(f" observed={datetime.datetime.fromtimestamp(x['reason_observed_at'],datetime.timezone.utc).isoformat()}"
+        if x['state']=='PARKED' and x['reason_observed_at'] is not None else '')
+  last=(f" last={x['last_observed_reason']}" if x['state']=='PARKED' and x['last_observed_reason'] is not None
+        and x['last_observed_reason']!=x['reason_code'] else '')
+  print(f"#{x['id']} {x['state']:<25} {elapsed:>8} {x['reason_code'] or '-'}{last}{when} blockers={blockers} | {x['label']}")
  if a.task is not None:
   result=data['payload_observation']
   print(f"Payload #{result['task_id']}: {result['payload_state']} exit={result['payload_exit_code']} | native={result['pueue_state']} wrapper={result['wrapper_result']} | cleanup={result['cleanup_fence']} (observation, not replay authority)")

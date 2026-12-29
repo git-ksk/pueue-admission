@@ -217,7 +217,7 @@ class SnapshotTests(unittest.TestCase):
                     self.assertIsNotNone(gate.fd)
                     self.assertIsNone(t._dispatch_custody)
                     observations.append("recovery")
-                def inspect(transport,gate,controller,records,deadline,report):
+                def inspect(transport,gate,controller,records,deadline,report,*,decisions=None):
                     self.assertIs(transport,t)
                     self.assertIsNone(t._dispatch_custody)
                     observations.append("inspect")

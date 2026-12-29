@@ -512,16 +512,19 @@ def _protected_read(transport,gate,controller,expected):
  _dispatch_fence()
  return observation,pin
 
-def _choose_protected(observation,records,report):
+def _choose_protected(observation,records,report,*,decisions=None):
  s=observation.state;digest=observation.fingerprint
  if not ad.group_ok(s):raise rt.Deferred('queue topology mismatch')
  eligible=[i for i,r in records.items() if i in s['tasks']
            and dispatch.eligible_record(r,s['tasks'][i],digest=digest)]
  if not eligible:report('no-authorized-candidate');return None
  blocked=pending_groups(s)
- if all(s['tasks'][i].get('group') in blocked for i in eligible):report('resource-postpone');return None
+ if all(s['tasks'][i].get('group') in blocked for i in eligible):
+  if decisions is not None:
+   for i in eligible:decisions.note(i,records[i],s['tasks'][i],'GROUP_RESERVED')
+  report('resource-postpone');return None
  active=ad.active_jobs(s,'-1',digest=digest)
- return dispatch.choose(s,records,active,ad.snapshot(),blocked,report=report,digest=digest)
+ return dispatch.choose(s,records,active,ad.snapshot(),blocked,report=report,digest=digest,decisions=decisions)
 
 def _remaining_dispatch(deadline,report):
  if deadline-time.monotonic()<=DISPATCH_COMMIT_RESERVE:
@@ -578,7 +581,7 @@ def _recover_dispatch_intent(transport,gate,controller,records,deadline,report):
   # state write, if attempted, remains uncertain on an I/O/deadline failure.
   report('authority-hold');return None
 
-def _protected_tick(transport,gate,controller,records,deadline,report):
+def _protected_tick(transport,gate,controller,records,deadline,report,*,decisions=None):
  if any(r['phase']=='dispatching' for r in records.values()):
   return _recover_dispatch_intent(transport,gate,controller,records,deadline,report)
  report('protected-initial-read')
@@ -586,7 +589,7 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
  changes=_held_plan(obs.state,records,obs.fingerprint)
  if changes:
   del obs;_persist_held_plan(records,pin,changes);report('authority-hold');return None
- ident=_choose_protected(obs,records,report)
+ ident=_choose_protected(obs,records,report,decisions=decisions)
  if ident is None:return None
  raw_route=not obs.state['tasks'][ident].get('_protected_delivery')
  del obs
@@ -595,7 +598,7 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
  changes=_held_plan(obs.state,records,obs.fingerprint)
  if changes:
   del obs;_persist_held_plan(records,pin,changes);report('authority-hold');return None
- if _choose_protected(obs,records,report)!=ident:
+ if _choose_protected(obs,records,report,decisions=decisions)!=ident:
   report('admission-changed');return None
  original=records[ident];lock_pin=obs.evidence['lock'];owner=obs.owner
  if raw_route!= (not obs.state['tasks'][ident].get('_protected_delivery')):
@@ -650,7 +653,7 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
  _phase_witness(ack_expected,committed,ident)
  return ident
 
-def _legacy_dispatch_tick(gate,records,report):
+def _legacy_dispatch_tick(gate,records,report,*,decisions=None):
  def none(reason):
   report(reason);return None
  scope=getattr(rt.SOURCE_DELIVERY,'dispatch_read_scope',None)
@@ -659,48 +662,61 @@ def _legacy_dispatch_tick(gate,records,report):
   eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
   if not eligible:return none("no-authorized-candidate")
   blocked=pending_groups(s)
-  if all(s['tasks'][i].get('group') in blocked for i in eligible):return none("resource-postpone")
+  if all(s['tasks'][i].get('group') in blocked for i in eligible):
+   if decisions is not None:
+    for i in eligible:decisions.note(i,records[i],s['tasks'][i],'GROUP_RESERVED')
+   return none("resource-postpone")
   active=ad.active_jobs(s,'-1')
   def enqueue(i):
    if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.enqueue_parked(i)
    subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
   def refresh():return reconciled_snapshot(records)
   sample=ad.snapshot()
-  return dispatch.dispatch_once(s,records,active,sample,save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,recheck=lambda fresh:dispatch.choose(fresh,records,ad.active_jobs(fresh,'-1'),ad.snapshot(),pending_groups(fresh),report=report),fence=rt.ensure_current_config,report=report)
+  return dispatch.dispatch_once(s,records,active,sample,save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,recheck=lambda fresh:dispatch.choose(fresh,records,ad.active_jobs(fresh,'-1'),ad.snapshot(),pending_groups(fresh),report=report,decisions=decisions),fence=rt.ensure_current_config,report=report,decisions=decisions)
 
-def tick(report=lambda reason:None):
+def _tick_locked(controller,deadline,report,decisions):
  def none(reason):
   report(reason);return None
  protected=False
  if rt.SOURCE_DELIVERY is not None:
   from resource_delivery import NativeDelivery
   protected=isinstance(rt.SOURCE_DELIVERY,NativeDelivery)
- deadline=time.monotonic()+DISPATCH_SECONDS
- with rt.lock(rt.S/'resource-park-controller.lock') as controller,tick_budget():
-  # Avoid a native snapshot or start-gate acquisition on idle, lease-free
-  # ticks. An orphan may remain even when there is no parked work to dispatch.
+ # Avoid a native snapshot or start-gate acquisition on idle, lease-free
+ # ticks. An orphan may remain even when there is no parked work to dispatch.
+ if markers.present(FREEZE):return none("frozen")
+ if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
+ if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
+ records=read()
+ if not any(r['phase']=='parked' or protected and r['phase']=='dispatching' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
+ with rt.Gate(wait=1) as gate:
+  rt.ensure_current_config()
   if markers.present(FREEZE):return none("frozen")
   if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
   if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
   records=read()
-  if not any(r['phase']=='parked' or protected and r['phase']=='dispatching' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
-  with rt.Gate(wait=1) as gate:
-   rt.ensure_current_config()
-   if markers.present(FREEZE):return none("frozen")
-   if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
-   if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
-   records=read()
-   parked=sum(r['phase']=='parked' for r in records.values())
-   if parked>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
-   # Recovery/archive is a separate mutation authority, not read-only
-   # dispatch inspection. Keep its independent custody observations fresh.
-   recovery.recover_locked(gate)
-   # With no registered work, do not reconcile the registry or enqueue a
-   # native task. Recovery remains the same bounded, cooperative check.
-   if protected and (parked or any(r['phase']=='dispatching' for r in records.values())):
-    return _protected_tick(rt.SOURCE_DELIVERY,gate,controller,records,deadline,report)
-   if not parked:return none("idle")
-   return _legacy_dispatch_tick(gate,records,report)
+  decisions.bind(records)
+  parked=sum(r['phase']=='parked' for r in records.values())
+  if parked>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
+  # Recovery/archive is a separate mutation authority, not read-only
+  # dispatch inspection. Keep its independent custody observations fresh.
+  recovery.recover_locked(gate)
+  # With no registered work, do not reconcile the registry or enqueue a
+  # native task. Recovery remains the same bounded, cooperative check.
+  if protected and (parked or any(r['phase']=='dispatching' for r in records.values())):
+   return _protected_tick(rt.SOURCE_DELIVERY,gate,controller,records,deadline,report,decisions=decisions)
+  if not parked:return none("idle")
+  return _legacy_dispatch_tick(gate,records,report,decisions=decisions)
+
+def tick(report=lambda reason:None):
+ decisions=dispatch.ParkedDecisions()
+ deadline=time.monotonic()+DISPATCH_SECONDS
+ with rt.lock(rt.S/'resource-park-controller.lock') as controller,tick_budget():
+  selected=_tick_locked(controller,deadline,report,decisions)
+  completed_at=time.time()
+ # Nothing diagnostic may hold scheduler authority, change its result or
+ # intercept an actual tick timeout. Optional writer has its own lock.
+ decisions.publish(selected,deadline,completed_at)
+ return selected
 
 def pending_groups(s):
  # Ordinary waiting wrappers reserve their own class, not every class.

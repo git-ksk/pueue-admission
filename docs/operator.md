@@ -84,6 +84,27 @@ writing a dispatch intent. It verifies the exact current native row, registry,
 custody and authority before release, without re-projecting the entire
 history per record. A fixed stage name can accompany a tick timeout.
 
+For an eligible parked task, status may show the last observed dispatcher
+reason and its time, such as `GROUP_RESERVED`, `REPOSITORY_CONFLICT`,
+`EXCLUSIVE_WORKLOAD`, or `DISK_RESERVE`. These are last verified decisions,
+not current blockers or permission to run. A task not individually examined
+can show `ADMISSION_NOT_YET_OBSERVED`; an earlier reason is never refreshed
+merely by skipping it again. Evidence older than 90 seconds is
+`STALE_PARKED_OBSERVATION`; malformed, unavailable or future-dated evidence
+is `PARKED_OBSERVATION_UNAVAILABLE`. No blocker ID is inferred from those
+reasons; the nominal 30-second recheck is not a start-time prediction.
+
+The bounded private observation sidecar is distinct from the registration
+ledger. Only completed dispatch passes with spare time attempt one optional
+atomic publication, after releasing the scheduling locks and timer. Its
+independent nonblocking writer lock cannot authorize or delay another
+admission pass. The optional filesystem I/O is not a hard real-time wall
+clock bound; the existing eight-second scheduling budget is unchanged.
+Failure to publish does not change the selected task, authorize a replay,
+or refresh the earlier evidence. Status verifies the exact still-parked
+identity and generation before displaying any reason; it does not repeat
+admission or infer a reason from current resource usage.
+
 A protected `dispatching` record is still a fence. Automatic recovery is
 limited to one exact unscheduled, authenticated native stash with matching
 registration and two independent current observations that establish no
