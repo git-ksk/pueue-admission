@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import shlex
 import sqlite3
+import sys
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -206,6 +207,95 @@ class TelemetrySnapshot(unittest.TestCase):
         with patch.dict(self.ns,{"time":clock}),patch.object(self.host.process_rows,"side_effect",expire),self.assertRaises(rt.Deferred):
             self.telemetry["sample"](self.root)
         self.assertEqual(previous,self.read_rows())
+    def test_activation_deadline_precedes_sample_and_preserves_data(self):
+        from types import SimpleNamespace
+        self.seed(0,1);self.telemetry["sample"](self.root)
+        previous=self.read_rows()
+        now=[time.monotonic()]
+        def delayed_activation():now[0]+=21.
+        clock=SimpleNamespace(time=time.time,monotonic=lambda:now[0])
+        with patch.dict(self.ns,{"time":clock}),patch.object(rt,"activate_protected_fixture_observer",side_effect=delayed_activation), \
+             patch.object(sys,"argv",["resource-telemetry","collect","--root",str(self.root)]), \
+             self.assertRaises(rt.Deferred):
+            self.telemetry["main"]()
+        self.assertEqual(previous,self.read_rows())
+    def test_sqlite_setup_deadline_preserves_all_tables(self):
+        from types import SimpleNamespace
+        self.seed(0,1);self.telemetry["sample"](self.root)
+        previous=self.read_rows()
+        now=[time.monotonic()];seen=[]
+        def trace(sql):
+            if sql.strip().startswith("CREATE INDEX IF NOT EXISTS"):
+                now[0]+=21.;seen.append(1)
+        class SlowSetup(sqlite3.Connection):
+            def __init__(self,*args,**kwargs):
+                super().__init__(*args,**kwargs);self.set_trace_callback(trace)
+        connect=sqlite3.connect
+        clock=SimpleNamespace(time=time.time,monotonic=lambda:now[0])
+        with patch.dict(self.ns,{"time":clock}),patch.object(sqlite3,"connect",side_effect=lambda *a,**kw:connect(*a,factory=SlowSetup,**kw)), \
+             self.assertRaises((rt.Deferred,sqlite3.Error)):
+            self.telemetry["sample"](self.root)
+        self.assertEqual(seen,[1]);self.assertEqual(previous,self.read_rows())
+        with rt.Gate(wait=1):pass
+    def test_sql_vm_expiry_rolls_back_at_host_jobs_and_samples_boundaries(self):
+        from types import SimpleNamespace
+        self.seed(0,1);self.telemetry["sample"](self.root)
+        previous=self.read_rows()
+        facts=self.telemetry["queue_sample"](time.monotonic()+20.)
+        batch=self.telemetry["prepare"](facts,{},(1,1,1,0,1,1),time.time(),self.state)
+        cutoff,host,jobs,samples=batch
+        samples=[(host[0],jobs[0][0],1024,1.,1)]
+        for table,operation in (("host","INSERT"),("jobs","UPDATE"),("samples","INSERT")):
+            with self.subTest(table=table),closing(sqlite3.connect(self.root/"metrics.sqlite3")) as c:
+                witness=[]
+                now=[time.monotonic()]
+                with c:
+                    c.execute("CREATE TRIGGER vm_fixture AFTER "+operation+" ON "+table+
+                              " BEGIN SELECT (WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<2000) SELECT sum(x) FROM seq); END")
+                def trace(sql):
+                    if sql.strip().startswith("INSERT "+("INTO jobs" if table=="jobs" else "OR REPLACE INTO "+table)):
+                        now[0]+=21.;witness.append(table)
+                c.set_trace_callback(trace)
+                clock=SimpleNamespace(time=time.time,monotonic=lambda:now[0])
+                with patch.dict(self.ns,{"time":clock}),self.assertRaisesRegex(sqlite3.OperationalError,"interrupted"):
+                    self.telemetry["write_sample"](c,(cutoff,host,jobs,samples),deadline=now[0]+20.)
+                self.assertTrue(witness)
+                self.assertFalse(c.in_transaction)
+                c.set_trace_callback(None)
+                # Expired clock remains, but previous progress handler was
+                # removed before rollback; a long read must still succeed.
+                self.assertEqual(c.execute("WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<2000) SELECT count(*) FROM seq").fetchone()[0],2000)
+                with c:c.execute("DROP TRIGGER vm_fixture")
+                self.assertEqual(previous,self.read_rows())
+                with rt.Gate(wait=1):pass
+    def test_running_parallel_and_unit_resource_samples_match_existing_measure(self):
+        self.baseline()
+        old=self.transport.snapshot();processes={}
+        for i,supervisor,leader,child,lease_name in (("1000",50,51,52,"resource-v2-"+"%032x"%1+"-lease.json"),
+                 ("8",60,61,62,"resource-extra-lease.json")):
+            birth=old["tasks"][i]["created_at"]
+            lease_time=time.time()-4.
+            self.put(self.state/lease_name,{"task":i,"created_at":birth,"phase":"running","supervisor":supervisor,
+                "supervisor_birth":"supervisor birth","pgid":leader,"leader_birth":"leader birth",
+                "known":{},"observed":{},"time":lease_time})
+            processes[supervisor]=(1,supervisor,10,1.,"R","supervisor birth")
+            processes[leader]=(supervisor,leader,100,2.5,"R","leader birth")
+            processes[child]=(leader,leader,200,3.5,"R","child birth")
+        expected={}
+        for i in ("1000","8"):
+            row=old["tasks"][i];info=self.telemetry["managed"](row)
+            expected[i]=self.telemetry["measure"](row,i,info,processes,self.state)
+        def observed(**kwargs):
+            self.assertIsNone(self.transport._dispatch_custody)
+            with rt.Gate(wait=1):pass
+            return processes
+        with patch.object(self.host.process_rows,"side_effect",observed):
+            self.telemetry["sample"](self.root)
+        with closing(sqlite3.connect(self.root/"metrics.sqlite3")) as c:
+            values=c.execute("SELECT j.task_id,s.rss_bytes,s.cpu_pct,s.processes,j.payload_first FROM jobs j JOIN samples s ON j.key=s.key").fetchall()
+        self.assertEqual({row[0]:row[1:] for row in values},expected)
+        self.assertEqual(len(values),2)
+
     def test_age_boundary_and_missing_or_corrupt(self):
         age=self.telemetry["freshness"]
         self.assertEqual(age({"ts":10.},100.)["sample_state"],"current")
