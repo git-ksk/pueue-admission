@@ -4,7 +4,7 @@
 Actor load status and synthetic login account are explicit fixture seams;
 never controls a real launchd job or the owner's actual login HOME.
 """
-import argparse, hashlib, json, os, plistlib, runpy, sys, tempfile
+import argparse, hashlib, json, os, plistlib, runpy, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +13,104 @@ REPO=HERE.parents[1]
 home=runpy.run_path(str(HERE.with_name("native-pueue-payload-home.py")))
 Fixture=home["Fixture"];need=home["need"]
 PY=sys.executable
+
+
+def scale_seed(root,generation,dependency,partial=False):
+    # Test-only history construction in an owned installed fixture. Real
+    # Pueue creates/terminates each row and the actual old lane authenticates
+    # each context, reservation, manager witness, native bind and release.
+    # No fake native JSON, successful receipt, live HOME or payload launch.
+    need(root.parent==Path("/tmp").resolve() and root.name.startswith("pahome-")
+         and stat.S_IMODE(root.lstat().st_mode)==0o700 and root.stat().st_uid==os.getuid()
+         and Path.home()==root/"h" and (root/"h/.local/bin").resolve()==generation)
+    sys.path.insert(0,str(generation))
+    import resource_runtime as rt
+    import resource_park as park
+    import resource_dispatch as dispatch
+    from resource_protected import InstalledTransport
+    from resource_payload import Payload,ManagedAttempt
+    rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
+    need(type(t) is InstalledTransport and rt.H==root/"h" and t.endpoint.root.is_relative_to(root))
+    work=root/"work-scale-only"
+    if not partial:work.mkdir(mode=0o700)
+    need(work.is_dir() and not (work/"forbidden").exists())
+    before=t.raw()["tasks"];start=time.monotonic()
+    need(dependency in before and before[dependency]["status"]["Done"]["result"]=={"Failed":1})
+    specs=[("park","partial",False)] if partial else [
+        ("park","scale-terminal-"+str(n),True) for n in range(58)
+    ]+[("direct","scale-direct-"+str(n),True) for n in range(5)]+[
+        ("park","scale-stashed-"+str(n),False) for n in range(18)]
+    for role,key,terminal in specs:
+        with rt.Gate(wait=30):
+            rt.ensure_current_config();rt.check_emergency()
+            need(not rt.lease_names() and not park.journal_exists() and not os.path.lexists(park.REGISTRATION))
+            records=park.read();kind="unit";disk=128;floor=10.0;group="unit"
+            payload=Payload((b"/bin/sh",b"-c",b"printf forbidden > forbidden"),os.fsencode(work),
+                            t.payload_environment(),b"compatible-observer-scale-fixture")
+            lane=t.lane();token=t.new_token()
+            t.preflight_token(token);t.endpoint.preflight_payload(payload,role,"",False)
+            ctx=lane.context(key.encode() if role=="park" else token.encode(),payload,
+                 rt.CONFIG.identity_digest,t.policy_digest(),approval_context=t.approval_context(role,kind,disk,floor,group,"","","",""),
+                 route=role,kind=kind,disk=disk,floor=floor,group=group)
+            t.ctx,t.payload=ctx,payload;t.validate_payload(payload,ctx)
+            if role=="park":
+                need(sum(r["phase"]=="parked" for r in records.values())<park.MAX_PARKED)
+                park._check_index_capacity(records,ctx.request_alias)
+                intent={"phase":"registering","token":token,"class":kind,"group":group,
+                        "created":time.time(),"payload_hash":lane.request_digest(ctx),"request_id":ctx.request_alias}
+                park.write_registration_intent(intent);park.sync_state()
+            t.before_register(token,ctx)
+            # Only the isolated dependency seed modifies the native add
+            # options; actual protected wire and native identity remain exact.
+            args=["add","--stashed","--group",group,"--label","protected-resource-task-v4","--print-task-id","--escape"]
+            if terminal:args.extend(("--after",dependency))
+            ident=t.endpoint.call([*args,"--",*t.wire(token,ctx)]).strip().decode("ascii")
+            raw=t.raw();row=raw["tasks"][ident]
+            need(ident not in records and row["status"]=={"Stashed":{"enqueue_at":None}})
+            native,words=t.binding(ident,row);need(native.token==token and words==t.wire(token,ctx))
+            lane=t.lane();t.validate_context(ctx,row,lane);bound=ManagedAttempt(native,ctx)
+            lane.bind_stashed(bound,payload)
+            need(lane.bound_attempt(native)==bound and lane.inspect(bound)==payload)
+            if partial:
+                # Exact old before-record journal retained, no index/queue
+                # mutation beyond this one already-bound native stash.
+                need(ident not in park.read() and park.REGISTRATION.exists())
+                break
+            if role=="park":
+                import shlex
+                virtual=shlex.join(t.virtual(token,ctx,payload))
+                projected={**row,"command":virtual,"original_command":virtual,"path":os.fsdecode(payload.cwd),
+                           "_protected_delivery":token,"_protected_route":"park",
+                           "_protected_info":(kind,token,disk,floor),"_source_opaque":token}
+                record={"id":ident,"version":2,"phase":"parked","authorized":True,
+                        "fingerprint":lane.fingerprint(projected),"token":token,"created":time.time(),
+                        "task_created_at":native.created_at,"request_id":ctx.request_alias,"request_hash":lane.request_digest(ctx)}
+                need(dispatch.eligible_record(record,projected,digest=lane.fingerprint))
+                park.save(ident,record);rt.write_lease(park.INDEX,park.registration_index({**records,ident:record}));park.sync_state()
+                need(park.read().get(ident)==record)
+                park.REGISTRATION.unlink();park.sync_state()
+            if terminal:
+                # Real authenticated release, real enqueue and dependency
+                # failure. This is scale seeding, not dispatcher admission
+                # acceptance; the actual payload fixtures below remain intact.
+                if role=="park":park.save(ident,{**record,"phase":"dispatching"})
+                t.release(native,ctx)
+                if role=="park":park.save(ident,{**record,"phase":"dispatched"})
+                end=time.monotonic()+10
+                while "Done" not in t.raw()["tasks"][ident]["status"] and time.monotonic()<end:time.sleep(.05)
+                actual=t.raw()["tasks"][ident]
+                need(actual["status"]["Done"]["result"]=="DependencyFailed" and actual["created_at"]==native.created_at
+                     and not (work/"forbidden").exists() and not (t.history/(token+".invoked")).exists()
+                     and not (t.history/(token+".claimed")).exists() and not rt.lease_names())
+            else:
+                need(t.raw()["tasks"][ident]==row);t.assert_unreleased_registration(token)
+            t.ctx=t.payload=None
+    after=t.raw()["tasks"]
+    need(len(after)==len(before)+len(specs) and all(after[i]==r for i,r in before.items())
+         and not (work/"forbidden").exists())
+    print(json.dumps({"seeded":len(specs),"seconds":round(time.monotonic()-start,3),
+                      "dependency_failed":sum(terminal for _,_,terminal in specs),"partial":partial}),flush=True)
+
 
 
 class UpgradeFixture(Fixture):
@@ -61,7 +159,17 @@ class UpgradeFixture(Fixture):
     def put(path,data,mode=0o600):
         path.write_bytes(data if type(data) is bytes else json.dumps(data).encode());path.chmod(mode)
 
-    def scenario(self,a):
+    def seed_scale(self,old,dependency,partial=False):
+        args=[PY,"-I","-B",str(HERE),"--scale-seed",str(self.root),str(old),dependency]
+        if partial:args.append("--partial")
+        result=subprocess.run(args,cwd=self.root,env=self.runtime,stdin=subprocess.DEVNULL,capture_output=True,timeout=600)
+        self.absent(result.stdout+result.stderr)
+        need(result.returncode==0 and not result.stderr)
+        value=json.loads(result.stdout);need(value["seeded"]==(1 if partial else 81)
+             and value["dependency_failed"]==(0 if partial else 63) and value["partial"] is partial)
+        print("COMPATIBLE_NATIVE_SCALE_SEED "+json.dumps(value),flush=True)
+
+    def scenario(self,a,scale=False):
         sys.path.insert(0,str(REPO))
         import resource_compatible_upgrade as update
         import resource_migration_route as route
@@ -86,9 +194,29 @@ class UpgradeFixture(Fixture):
         self.stage="old-terminal-parked-interruption"
         terminal=self.direct(key("terminal"),"terminal");self.tick();self.terminal(terminal,"terminal")
         parked=self.direct(key("parked"),"parked")
-        self.direct(key("partial"),"partial",fault=True,expected=75)
-        rows=self.rows();partial=(set(rows)-{terminal,parked}).pop()
-        need(len(rows)==3 and rows[partial]["status"]=={"Stashed":{"enqueue_at":None}}
+        if scale:
+            self.stage="scale-genuine-dependency-and-direct"
+            for mode,command in (("scale-real-direct","printf 'run\\n' >> executions"),("scale-failing-dependency","exit 1")):
+                work=self.root/("work-"+mode);work.mkdir(mode=0o700)
+                ident=self.run([str(old/"resource-submit"),"unit","--label","compatible-fixture","--disk-mib","128",
+                                "--min-free-gib","10","--","/bin/sh","-c",command],cwd=work).strip().decode("ascii")
+                if mode=="scale-real-direct":self.terminal(ident,mode)
+                else:
+                    dependency=ident
+                    failed=home["wait_for"](lambda:(lambda row:row if "Done" in row.get("status",{}) else None)(self.rows().get(ident,{})))
+                    need(failed["status"]["Done"]["result"]=={"Failed":1})
+                    import shlex
+                    words=shlex.split(failed["command"]);token=words[words.index("--token")+1]
+                    outcome=json.loads((self.state/"resource-outcomes"/(token+"-exit.json")).read_text())
+                    need(outcome["task"]==dependency and outcome["exit_code"]==1)
+            self.stage="scale-native-seed"
+            self.seed_scale(old,dependency)
+            previous=set(self.rows());self.seed_scale(old,dependency,True)
+            rows=self.rows();partial=(set(rows)-previous).pop()
+        else:
+            self.direct(key("partial"),"partial",fault=True,expected=75)
+            rows=self.rows();partial=(set(rows)-{terminal,parked}).pop()
+        need(len(rows)==(86 if scale else 3) and rows[partial]["status"]=={"Stashed":{"enqueue_at":None}}
              and rows[parked]["status"]=={"Stashed":{"enqueue_at":None}}
              and not (self.state/"resource-parked"/(partial+".json")).exists())
         journal=self.state/"resource-park-registration.json";need(journal.exists())
@@ -127,14 +255,31 @@ class UpgradeFixture(Fixture):
               "manager_home":str(self.manager),"manager_config":selection["manager_config"],
               "activation_digest":selection["activation_digest"],"legacy_digest":selection["legacy_digest"],
               "shim_dir":str(shims),"shims":shim_pins,"timers":timer_pins,
-              "pending":{"request_id":key("partial"),"task_id":partial,"journal_sha256":update.sha(journal.read_bytes())}}
+              "pending":{"request_id":("partial" if scale else key("partial")),"task_id":partial,"journal_sha256":update.sha(journal.read_bytes())}}
         planpath=self.root/"plan.json";self.put(planpath,plan);plandigest=update.sha(planpath.read_bytes())
         loaded=False
         def actor_fixture(login,p,generation,active):
             # Synthetic actor load-status oracle only; no launchctl invocation.
             need(login==self.normal and p==plan and active==loaded)
         self.stage="switch-closed"
-        with patch.object(route,"login_home",return_value=self.normal),patch.object(Path,"home",return_value=self.normal),patch.object(update,"actor_state",side_effect=actor_fixture):
+        observations=[];original_observe=update.observe
+        def observe_fixture(route_,manager,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd):
+            start=time.monotonic()
+            result=original_observe(route_,manager,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd)
+            elapsed=time.monotonic()-start
+            need(elapsed<90)
+            if not scale:
+                # Actual old unscoped observer at small history only; its
+                # original bytes are unchanged. Compare every output field.
+                baseline=subprocess.run([PY,"-I","-B",str(old/"resource_compatible_upgrade.py"),"--probe",
+                         str(generation),str(helper),json.dumps(pending,separators=(",",":")),ignore or ""],
+                        cwd=generation,env=update.env_for(route_,manager),stdin=subprocess.DEVNULL,
+                        capture_output=True,pass_fds=(fd,),timeout=90)
+                need(baseline.returncode==0 and not baseline.stderr and json.loads(baseline.stdout)==result)
+            observations.append({"side":"old" if generation==old else "new","seconds":round(elapsed,3),
+                                 "native_count":result["native_count"],"record_count":result["record_count"]})
+            return result
+        with patch.object(route,"login_home",return_value=self.normal),patch.object(Path,"home",return_value=self.normal),patch.object(update,"actor_state",side_effect=actor_fixture),patch.object(update,"observe",side_effect=observe_fixture):
             install.manage("upgrade-protected-compatible",self.manager,artifact=Path(a.artifact),
                 artifact_sha256=a.sha256,revision=a.revision,compatible_plan=planpath,compatible_plan_sha=plandigest,compatible_phase="switch")
             need(json.loads(selector.read_bytes())["state"]=="CLOSED" and journal.exists())
@@ -151,6 +296,23 @@ class UpgradeFixture(Fixture):
         new=(self.manager/".local/bin").resolve();need(new!=old and old.exists()
             and json.loads(selector.read_bytes())["generation"]==new.name and self.child.pid==daemon_pid)
         need({i:r["created_at"] for i,r in self.rows().items()}==birth and all(update.sha(path.read_bytes())==value for path,value in stable.items()))
+        if scale:
+            after=self.rows();records={path.stem:json.loads(path.read_bytes()) for path in (self.state/"resource-parked").glob("*.json")}
+            index=json.loads((self.state/"resource-registration-index.json").read_bytes())
+            need(after==rows and set(records)==set(index) and len(records)==79
+                 and all(index[i]==[r.get(k) for k in ("token","fingerprint","request_id","request_hash","created")]
+                         for i,r in records.items())
+                 and sum(r["status"].get("Done",{}).get("result")=="DependencyFailed" for r in after.values())==63
+                 and sum("Stashed" in r["status"] for r in after.values())==20
+                 and len(observations)==5 and {x["side"] for x in observations}=={"old","new"}
+                 and all(x["native_count"]==86 for x in observations)
+                 and {x["record_count"] for x in observations}=={78,79}
+                 and not (self.root/"work-scale-only/forbidden").exists())
+            self.stop();self.scan()
+            return {"native_scale_rows":86,"native_scale_observations":observations,
+                    "native_scale_real_dependency_failed_rows":63,"native_scale_no_seed_payload":True,
+                    "native_scale_same_daemon_ids_registry_custody":True}
+        need(len(observations)==5)
         self.stage="same-native-id-dispatch"
         self.routed("status","--json")
         self.routed("tick");self.terminal(parked,"parked")
@@ -216,7 +378,7 @@ class UpgradeFixture(Fixture):
                 "new_active_facade_status_tick_receipt":True,"new_installed_keyed_direct_child_exit":0,
                 "new_native_count_delta":1,"new_registry_index_exact":True,
                 "committed_journal_retirement_only":True,"committed_same_native_id_child_exit":0,
-                "committed_native_count_delta":1,"committed_no_duplicate_execution":True}
+                "committed_native_count_delta":1,"committed_no_duplicate_execution":True,"compatible_small_unscoped_parity":True}
 
 
 def main():
@@ -224,17 +386,30 @@ def main():
     for k in ("pueue","pueued","old-artifact","old-sha256","old-revision","artifact","sha256","revision"):
         parser.add_argument("--"+k,required=True)
     a=parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="pahome-",dir="/tmp") as name:
-        f=UpgradeFixture(Path(name).resolve(),str(Path(a.pueue).resolve(strict=True)),str(Path(a.pueued).resolve(strict=True)))
-        try:print(json.dumps(f.scenario(a),sort_keys=True),flush=True)
+    proof={}
+    for scale in (False,True):
+        with tempfile.TemporaryDirectory(prefix="pahome-",dir="/tmp") as name:
+            f=UpgradeFixture(Path(name).resolve(),str(Path(a.pueue).resolve(strict=True)),str(Path(a.pueued).resolve(strict=True)))
+            try:proof.update(f.scenario(a,scale=scale))
+            except BaseException as exc:
+                import traceback
+                print(json.dumps({"stage":f.stage,"failure_type":type(exc).__name__,"frames":[(Path(x.filename).name,x.lineno) for x in traceback.extract_tb(exc.__traceback__)]}),flush=True)
+                raise SystemExit(1) from None
+            finally:
+                if f.child is not None:
+                    if f.child.poll() is None:f.child.terminate()
+                    f.child.wait(timeout=8)
+    print(json.dumps(proof,sort_keys=True),flush=True)
+
+
+if __name__=="__main__":
+    if sys.argv[1:2]==["--scale-seed"]:
+        try:
+            need(len(sys.argv) in (5,6) and (len(sys.argv)==5 or sys.argv[5]=="--partial"))
+            scale_seed(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4],len(sys.argv)==6)
         except BaseException as exc:
             import traceback
-            print(json.dumps({"stage":f.stage,"failure_type":type(exc).__name__,"frames":[(Path(x.filename).name,x.lineno) for x in traceback.extract_tb(exc.__traceback__)]}),flush=True)
+            print(json.dumps({"scale_seed_failure_type":type(exc).__name__,
+                              "frames":[(Path(x.filename).name,x.lineno) for x in traceback.extract_tb(exc.__traceback__)]}),flush=True)
             raise SystemExit(1) from None
-        finally:
-            if f.child is not None:
-                if f.child.poll() is None:f.child.terminate()
-                f.child.wait(timeout=8)
-
-
-if __name__=="__main__":main()
+    else:main()
