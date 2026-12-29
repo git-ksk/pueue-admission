@@ -927,7 +927,8 @@ class SourceFixture:
             allowed=[str(self.rt.B/"resource-owned-helper"),"--helper",self.python,"-B",script,
                      "--helper-run","SEALED_SYNTHETIC_HELPER_ARG","--",
                      self.python,"-B",script,"--main-run","SEALED_SYNTHETIC_MAIN_ARG"]
-            if cmd!=allowed or p.env!=FIXTURE_ENV or cwd!=self.root/(FIXTURE_CWD+"-generic"):
+            cooperative=list(allowed);cooperative[1]="--cooperative-helper";cooperative[5]="--cooperative-launch"
+            if cmd not in (allowed,cooperative) or p.env!=FIXTURE_ENV or cwd!=self.root/(FIXTURE_CWD+"-generic"):
                 raise reject()
         else:
             prefix=tuple(map(os.fsencode,(self.python,"-B",

@@ -348,7 +348,7 @@ class NativeDelivery:
         if os.path.lexists(self.rt.S/("resource-payload-token-"+token+".json")):raise reject()
         for root,names in (
             (self.rt.S/"resource-waiting",(token+".json",)),
-            (self.rt.S/"resource-outcomes",tuple(token+x for x in ("-launch.json","-pending.json","-exit.json", "-helper-intent.json", "-helper-start.json", "-helper-done.json")))):
+            (self.rt.S/"resource-outcomes",tuple(token+x for x in ("-launch.json","-pending.json","-exit.json", "-helper-intent.json", "-helper-start.json", "-helper-done.json", "-helper-armed.json")))):
             if os.path.lexists(root):
                 with PrivateRecords(root)._directory() as fd:
                     if any(name in os.listdir(fd) for name in names):raise reject()

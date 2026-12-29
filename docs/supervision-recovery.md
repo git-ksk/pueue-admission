@@ -134,6 +134,69 @@ uncontrolled grandchildren, or authorization to terminate a detached
 third-party logger seen only in a process snapshot. Such cases remain HOLD.
 The historical upload/logger is not replayed or modified.
 
+## Opt-in cooperative detached worker (protocol 2)
+
+Use the existing absolute marker with `--cooperative-helper` instead of
+`--helper` only for a launcher and worker implementing this explicit contract.
+The selected launcher is the guardian's direct child; it starts exactly one
+worker in its own session and remains its parent until that worker has stopped.
+This is not an adapter for existing detached processes or tools without a
+cooperative lifecycle.
+
+The guardian supplies three helper-only environment entries:
+`RESOURCE_COOPERATIVE_STOP_FD` (read-only shutdown pipe),
+`RESOURCE_COOPERATIVE_READY_FD` (write-only ready pipe) and
+`RESOURCE_COOPERATIVE_ACK_FD` (read-only acknowledgement pipe).
+A reserved name already in the submitted environment causes HOLD rather than
+being silently overwritten. The normal payload receives the original argv and
+environment unchanged; the helper's arguments remain unchanged. The guardian
+retains the only writer of the shutdown pipe and closes all other copies of the
+worker endpoints after the launcher spawn.
+
+The cooperating launcher passes only these endpoints to exactly one worker and
+closes its own copies; the worker must not fork or pass them further. The worker
+writes its PID as an unsigned four-byte big-endian integer, then closes the ready
+descriptor. An open writer or additional bytes within the bounded readiness
+deadline is HOLD. Before proceeding it waits for either acknowledgement `A` or
+shutdown EOF; it exits safely if shutdown/acknowledgement fails. No operational
+work is authorized by readiness alone. The guardian verifies the launcher is
+still its own direct unreaped child, verifies the reported worker's current
+birth, direct parent and unique process group, and checks the initial scope has
+no additional descendants. Only then does it durably publish the attempt-bound
+start identity, send acknowledgement, publish the matching armed record and
+acknowledge supervisor readiness. A missing or conflicting proof, or unrecognised
+scope, never enables the main launch.
+
+On supervisor exit or cancellation the guardian closes its unique shutdown
+writer. The worker stops voluntarily on EOF; the launcher reaps its own worker
+and exits. Guardian death also closes that writer in the kernel. If necessary,
+the surviving guardian may use the existing bounded direct-launcher Popen
+termination policy; it never signals the worker by PID/group. Actual observed
+absence of the worker, its process group and all retained scope evidence is
+required, including two fresh supervisor observations before normal fence release. The guardian
+terminal receipt describes only the direct launcher wait result, not worker
+termination. A nonzero launcher result fences normal completion.
+Unexpected descendants, reused live IDs, missing arm proof, noncooperation or
+uncertainty retain HOLD. A launcher/worker that does not honour this predeclared
+contract cannot be made safe by supplying the flag.
+
+Protocol-1 start/terminal evidence remains unchanged. With protocol 2, an
+interrupted guardian may leave no terminal proof. Recovery may then record
+`cooperative_eof_absence` only with the complete matching durable start/arm
+records, actual guardian, launcher, worker and all recorded ancestry/group
+absence in both existing locked samples, and the ordinary native-attempt and
+lease gates. This is process absence under the agreed EOF contract, not a
+nonchild exit-code or reap claim. Conflicting terminal records do not fall
+back to absence-only evidence. The old reader rejects protocol 2; a compatible
+upgrade requires the existing idle/fence checks, not migration of a live
+cooperative session.
+
+None of these mechanisms adds termination authority for arbitrary third-party
+detached loggers. In particular, an uploader with no cooperative hook is
+unchanged. A supported alternative upload path requires separate application
+integration and actual authorized acceptance; do not infer an Apple upload fix
+from synthetic cooperative proof.
+
 ## Locking and failure boundaries
 
 Native attempt verification and diagnostic preparation run under the

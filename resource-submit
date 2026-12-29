@@ -304,7 +304,7 @@ def main(_opaque=None):
         if log_is_configured():
             with configured_log(write=False):pass
         try:
-            with rt.Gate():recovery.recover_locked()
+            with rt.Gate() as gate:recovery.recover_locked(gate)
         except rt.Deferred:pass
         return audit()
     if a.kind=='freeze-build':
@@ -349,7 +349,7 @@ def main(_opaque=None):
                             return block('configured worker argv mismatch')
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib):return block('v2 arguments mismatch')
                         if pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 cwd mismatch')
-                        recovery.recover_locked()
+                        recovery.recover_locked(gate)
                         s=rt.state();k,t=ad.own(s,kind,token)
                         if t.get('_protected_delivery') and _opaque is None:return block('protected worker activation required')
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib) or pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 identity changed after recovery')

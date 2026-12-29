@@ -13,6 +13,9 @@ import sys
 import time
 
 PROTOCOL = 1
+COOPERATIVE_PROTOCOL = 2
+COOPERATIVE_FDS = (b"RESOURCE_COOPERATIVE_STOP_FD", b"RESOURCE_COOPERATIVE_READY_FD", b"RESOURCE_COOPERATIVE_ACK_FD")
+COOPERATIVE_GRACE = 2
 LIMIT = 512 * 1024
 START_WAIT = 5
 TERM_WAIT = 2
@@ -27,7 +30,7 @@ def split(cmd, marker):
     st = marker.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022 or not os.access(marker, os.X_OK):
         raise ValueError("owned helper marker unavailable")
-    if len(cmd) < 5 or os.fsencode(cmd[1]) != b"--helper":
+    if len(cmd) < 5 or os.fsencode(cmd[1]) not in (b"--helper",b"--cooperative-helper"):
         raise ValueError("owned helper requires --helper and -- payload")
     args = [os.fsencode(a) for a in cmd]
     try:
@@ -36,7 +39,7 @@ def split(cmd, marker):
         raise ValueError("owned helper requires -- payload") from None
     if at <= 2 or at == len(cmd) - 1 or not args[2] or not args[at+1]:
         raise ValueError("owned helper and payload commands are required")
-    return cmd[2:at], cmd[at+1:]
+    return cmd[2:at], cmd[at+1:], COOPERATIVE_PROTOCOL if args[1]==b"--cooperative-helper" else PROTOCOL
 
 
 def _files(state, attempt):
@@ -58,24 +61,28 @@ def _equal(a,b):
     return json.dumps(a,sort_keys=True,separators=(",",":"),allow_nan=False)==json.dumps(b,sort_keys=True,separators=(",",":"),allow_nan=False)
 
 
-def _intent(state, attempt):
-    return {"protocol": PROTOCOL, "attempt": attempt, "deployment": _scope(state)}
+def _intent(state, attempt, protocol=PROTOCOL):
+    if protocol not in (PROTOCOL,COOPERATIVE_PROTOCOL) or type(protocol) is not int:raise ValueError("unknown helper protocol")
+    return {"protocol": protocol, "attempt": attempt, "deployment": _scope(state)}
 
 
-def prepare(state, attempt):
+def _armed_file(state,attempt):
+    return _files(state,attempt)[0].with_name(attempt["token"]+"-helper-armed.json")
+
+def prepare(state, attempt, protocol=PROTOCOL):
     """Persist the exact launch intent before guardian or actual payload spawn."""
     import resource_waiting as waiting
     intent, start, done = _files(state, attempt)
-    if any(waiting._exists(p) for p in (intent, start, done)):
+    if any(waiting._exists(p) for p in (intent, start, done, _armed_file(state,attempt))):
         raise ValueError("owned helper attempt already exists")
-    waiting._publish_new(intent, _intent(state, attempt))
+    waiting._publish_new(intent, _intent(state, attempt,protocol))
 
 
 def has_evidence(state, token):
     import resource_waiting as waiting
     root = state / "resource-outcomes"
     return any(waiting._exists(root / (token + "-helper-" + name + ".json"))
-               for name in ("intent", "start", "done"))
+               for name in ("intent", "start", "done", "armed"))
 
 
 def _is_pid(value):
@@ -86,14 +93,15 @@ def _birth(value):
     return type(value) is str and 0 < len(value) <= 99
 
 
-def started(state, attempt):
+def started(state, attempt, protocol=PROTOCOL, *, require_armed=True):
     import resource_waiting as waiting
     intent, start, _ = _files(state, attempt)
-    expected = _intent(state, attempt)
+    expected = _intent(state, attempt, protocol)
     if not _equal(waiting._read(intent),expected):
         raise ValueError("owned helper intent mismatch")
     record = waiting._read(start)
     keys = {"guardian_pid", "guardian_birth", "child_pid", "child_birth", "child_pgid"}
+    if protocol==COOPERATIVE_PROTOCOL:keys|={"worker_pid","worker_birth","worker_pgid"}
     if (type(record) is not dict or set(record) != set(expected) | keys
             or any(not _equal(record[k],v) for k, v in expected.items())
             or not all(_is_pid(record[k]) for k in ("guardian_pid", "child_pid", "child_pgid"))
@@ -101,12 +109,21 @@ def started(state, attempt):
             or record["child_pgid"] != record["child_pid"]
             or not all(_birth(record[k]) for k in ("guardian_birth", "child_birth"))):
         raise ValueError("owned helper start mismatch")
+    if protocol==PROTOCOL and waiting._exists(_armed_file(state,attempt)):
+        raise ValueError("conflicting cooperative arm proof")
+    if protocol==COOPERATIVE_PROTOCOL:
+        if (not _is_pid(record["worker_pid"]) or type(record["worker_pgid"]) is not int
+                or record["worker_pgid"]!=record["worker_pid"] or not _birth(record["worker_birth"])
+                or record["worker_pid"] in (record["guardian_pid"],record["child_pid"],attempt["owner_pid"])):
+            raise ValueError("cooperative worker start mismatch")
+        if require_armed and not _equal(waiting._read(_armed_file(state,attempt)),record):
+            raise ValueError("cooperative worker arm proof unavailable")
     return record
 
 
-def terminal(state, attempt):
+def terminal(state, attempt, protocol=PROTOCOL):
     import resource_waiting as waiting
-    start = started(state, attempt)
+    start = started(state, attempt,protocol)
     _, _, done = _files(state, attempt)
     record = waiting._read(done)
     if (type(record) is not dict or set(record) != set(start) | {"exit_code", "stop_reason"}
@@ -115,6 +132,17 @@ def terminal(state, attempt):
             or record["stop_reason"] not in ("natural", "eof", "signal")):
         raise ValueError("owned helper terminal mismatch")
     return record
+
+
+def recovery_evidence(state,attempt,protocol):
+    """No synthetic exit receipt. Protocol 2 alone can recover on proved absence."""
+    try:return terminal(state,attempt,protocol)
+    except FileNotFoundError:
+        if protocol!=COOPERATIVE_PROTOCOL:raise
+        # If a malformed/conflicting done record exists, do not fall back.
+        import resource_waiting as waiting
+        if waiting._exists(_files(state,attempt)[2]):raise
+        return {**started(state,attempt,protocol),"recovery_kind":"cooperative_eof_absence"}
 
 
 def _encode(data):
@@ -155,8 +183,8 @@ def _send(fd, data):
         view=view[count:]
 
 
-def _read_exact(fd, count):
-    end=time.monotonic()+START_WAIT
+def _read_exact(fd, count, *, end=None):
+    if end is None:end=time.monotonic()+START_WAIT
     data=bytearray()
     while len(data)<count:
         remaining=end-time.monotonic()
@@ -195,7 +223,8 @@ def _read_packet(fd):
 
 
 class Guardian:
-    def __init__(self,state,attempt):
+    def __init__(self,state,attempt,protocol=PROTOCOL):
+        self.protocol=protocol
         self.state=state
         self.attempt=attempt
         self.writer=None
@@ -210,7 +239,7 @@ class Guardian:
         self.writer=writer
         try:
             try:
-                self.process=subprocess.Popen([sys.executable,"-I","-B",str(Path(__file__).resolve()),str(reader),str(ready_writer)],
+                self.process=subprocess.Popen([sys.executable,"-I","-B",str(Path(__file__).resolve()),str(reader),str(ready_writer),str(self.protocol)],
                     pass_fds=(reader,ready_writer),start_new_session=True,stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                     env={k:v for k,v in os.environ.items() if k in ("HOME","USER","LOGNAME","PATH","TMPDIR","LANG","LC_ALL","LC_CTYPE")})
@@ -221,7 +250,7 @@ class Guardian:
             before_enable()
             _send(writer,packet)
             if _read_exact(ready_reader,1)!=b"R":raise ValueError("owned helper ready proof unavailable")
-            record=started(self.state,self.attempt)
+            record=started(self.state,self.attempt,self.protocol)
             if record["guardian_pid"]!=self.process.pid:
                 raise ValueError("owned helper guardian identity mismatch")
             return record
@@ -234,10 +263,16 @@ class Guardian:
     def alive(self,record,rows):
         if self.process is None or self.process.poll() is not None:return False
         guardian=rows.get(record["guardian_pid"]);child=rows.get(record["child_pid"])
-        return bool(guardian and child and guardian[2]==record["guardian_birth"]
+        valid=bool(guardian and child and guardian[2]==record["guardian_birth"]
                     and guardian[1]==record["guardian_pid"] and not guardian[3].startswith("Z")
                     and child[0]==record["guardian_pid"] and child[1]==record["child_pgid"]
                     and child[2]==record["child_birth"] and not child[3].startswith("Z"))
+        if valid and self.protocol==COOPERATIVE_PROTOCOL:
+            worker=rows.get(record["worker_pid"])
+            valid=bool(worker and worker[0]==record["child_pid"] and worker[1]==record["worker_pgid"]
+                       and worker[2]==record["worker_birth"] and not worker[3].startswith("Z")
+                       and not unexpected_scope(record,rows))
+        return valid
 
     def failure_stage(self):
         code=None if self.process is None else self.process.poll()
@@ -261,7 +296,11 @@ class Guardian:
         if self.process is None or self.process.poll()!=0:
             return None
         try:
-            record=terminal(self.state,self.attempt)
+            record=terminal(self.state,self.attempt,self.protocol)
+            if self.protocol==COOPERATIVE_PROTOCOL and record["exit_code"]!=0:
+                # Direct launcher noncooperation/failure is not normal worker
+                # shutdown. The independent idle recovery may prove absence later.
+                return None
             if record["guardian_pid"]==self.process.pid:return record
         except (OSError,ValueError,TypeError,KeyError,RecursionError):
             pass
@@ -280,13 +319,45 @@ def _terminate(child):
     raise ValueError("owned helper termination uncertain")
 
 
-def guardian_main(fd,ready):
+def _worker_record(launcher,ready,rows,supervisor_pid,guardian_pid,launcher_birth):
+    """The readiness FD belongs only to the explicitly selected launcher/worker."""
+    pid=struct.unpack(">I",ready)[0]
+    row=rows.get(pid); parent=rows.get(launcher.pid)
+    if (launcher.poll() is not None or pid in (supervisor_pid,guardian_pid,launcher.pid)
+            or not _is_pid(pid) or not parent or parent[0]!=guardian_pid or parent[2]!=launcher_birth
+            or not row or row[0]!=launcher.pid or row[1]!=pid or row[3].startswith("Z")):
+        raise ValueError("cooperative worker identity unavailable")
+    # At readiness the supported launcher owns exactly one worker; no nested
+    # children (including zombies) or unexpected members of its new group.
+    if {p for p,v in rows.items() if v[0]==launcher.pid}!={pid} or any(
+            p!=pid and (v[0]==pid or v[1]==pid) for p,v in rows.items()):
+        raise ValueError("cooperative worker scope unavailable")
+    return {"worker_pid":pid,"worker_birth":row[2],"worker_pgid":pid}
+
+
+def unexpected_scope(record,rows):
+    """Run only on the supervisor's snapshots, never the guardian's own probe child."""
+    ids={record["guardian_pid"],record["child_pid"],record["worker_pid"]}
+    return any(pid not in ids and (row[0] in ids or row[1] in ids) for pid,row in rows.items())
+
+
+def _cooperative_report(fd):
+    deadline=time.monotonic()+START_WAIT
+    report=_read_exact(fd,4,end=deadline)
+    remaining=deadline-time.monotonic()
+    if remaining<=0 or not select.select([fd],[],[],remaining)[0]:
+        raise ValueError("cooperative readiness EOF missing")
+    if os.read(fd,1)!=b"":raise ValueError("conflicting cooperative readiness")
+    return report
+
+
+def guardian_main(fd,ready,protocol=PROTOCOL):
     import resource_waiting as waiting
     import resource_runtime as rt
     interrupted=[False]
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
         signal.signal(sig,lambda *_:interrupted.__setitem__(0,True))
-    child=None;stage=80
+    child=None;stage=80;worker_fds=[];stop_writer=None;worker_ready=None;ack_writer=None
     try:
         if not stat.S_ISFIFO(os.fstat(fd).st_mode) or not stat.S_ISFIFO(os.fstat(ready).st_mode):
             raise ValueError("owned helper control invalid")
@@ -295,7 +366,7 @@ def guardian_main(fd,ready):
         if state!=rt.S or config!=rt.CONFIG.identity_digest:raise ValueError("owned helper configuration changed")
         stage=82
         intent,start,done=_files(state,attempt)
-        record=_intent(state,attempt)
+        record=_intent(state,attempt,protocol)
         if not _equal(waiting._read(intent),record):raise ValueError("owned helper intent mismatch")
         slot="v2-"+attempt["token"];lease=rt.lease_path(slot)
         # Gate belongs solely to the supervisor. Only the shared short
@@ -309,7 +380,7 @@ def guardian_main(fd,ready):
                     or lr.get("launch_id")!=attempt["launch_id"] or lr.get("task")!=attempt["task"]
                     or lr.get("created_at")!=attempt["created_at"] or lr.get("supervisor")!=attempt["owner_pid"]
                     or lr.get("supervisor_birth")!=attempt["supervisor_birth"]
-                    or type(lr.get("owned_helper_protocol")) is not int or lr["owned_helper_protocol"]!=PROTOCOL
+                    or type(lr.get("owned_helper_protocol")) is not int or lr["owned_helper_protocol"]!=protocol
                     or lr.get("health_protocol")!=1 or not rt.health_live(slot)
                     or waiting._exists(start) or waiting._exists(done)):
                 raise ValueError("owned helper lease unavailable")
@@ -320,8 +391,21 @@ def guardian_main(fd,ready):
                     or own[1]!=os.getpid() or interrupted[0] or select.select([fd],[],[],0)[0]):
                 raise ValueError("owned helper guardian unavailable")
             stage=84
+            options={}
+            if protocol==COOPERATIVE_PROTOCOL:
+                if any(key in env for key in COOPERATIVE_FDS):
+                    raise ValueError("reserved cooperative helper environment")
+                stop_reader,stop_writer=os.pipe();worker_fds.append(stop_reader)
+                worker_ready,report_writer=os.pipe();worker_fds.append(report_writer)
+                ack_reader,ack_writer=os.pipe();worker_fds.append(ack_reader)
+                # No writer of the shutdown pipe or guardian-facing endpoints
+                # are inherited by the helper, payload, or other processes.
+                env={**env,**{k:os.fsencode(str(v)) for k,v in zip(COOPERATIVE_FDS,worker_fds)}}
+                options["pass_fds"]=tuple(worker_fds)
             child=subprocess.Popen(argv,env=env,start_new_session=True,stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**options)
+            for w in worker_fds:os.close(w)
+            worker_fds.clear()
         stage=85
         observed=rt.proc_table().get(child.pid)
         if not observed or observed[0]!=os.getpid() or observed[1]!=child.pid:
@@ -329,8 +413,19 @@ def guardian_main(fd,ready):
         if child.poll() is not None:stage=86;raise ValueError("owned helper exited before readiness")
         record.update(guardian_pid=os.getpid(),guardian_birth=own[2],child_pid=child.pid,
                       child_birth=observed[2],child_pgid=child.pid)
+        if protocol==COOPERATIVE_PROTOCOL:
+            report=_cooperative_report(worker_ready)
+            os.close(worker_ready);worker_ready=None
+            if interrupted[0] or select.select([fd],[],[],0)[0]:
+                raise ValueError("cooperative control closed before readiness")
+            record.update(_worker_record(child,report,rt.proc_table(),attempt["owner_pid"],os.getpid(),observed[2]))
         waiting._publish_new(start,record)
         if child.poll() is not None:stage=86;raise ValueError("owned helper exited before readiness")
+        if protocol==COOPERATIVE_PROTOCOL:
+            # Proof is durable before ACK; absent arm proof never permits recovery.
+            if os.write(ack_writer,b"A")!=1:raise ValueError("cooperative acknowledgement unavailable")
+            os.close(ack_writer);ack_writer=None
+            waiting._publish_new(_armed_file(state,attempt),record)
         if os.write(ready,b"R")!=1:raise ValueError("owned helper readiness unavailable")
         os.close(ready);ready=None
         stage=87
@@ -338,23 +433,37 @@ def guardian_main(fd,ready):
             code=child.poll()
             if code is not None:
                 reason="natural";break
-            if interrupted[0]:
-                code=_terminate(child);reason="signal";break
-            if select.select([fd],[],[],.1)[0]:
+            reason="signal" if interrupted[0] else None
+            if not reason and select.select([fd],[],[],.1)[0]:
                 if os.read(fd,1)!=b"":raise ValueError("owned helper control invalid")
-                code=_terminate(child);reason="eof";break
+                reason="eof"
+            if reason:
+                if stop_writer is not None:
+                    os.close(stop_writer);stop_writer=None
+                    try:code=child.wait(timeout=COOPERATIVE_GRACE)
+                    except subprocess.TimeoutExpired:code=_terminate(child)
+                else:code=_terminate(child)
+                break
         stage=88
+        if stop_writer is not None:os.close(stop_writer);stop_writer=None
+        # Only a direct launcher wait result is recorded. The supervisor and
+        # recovery, not this guardian, independently establish worker absence.
         waiting._publish_new(done,{**record,"exit_code":code,"stop_reason":reason})
         return 0
     except BaseException:
         # Preserve uncertainty: never manufacture a terminal receipt if
         # ready/stop identity or persistence failed. Only a static phase
         # code can reach the parent; no exception text or secret metadata.
+        if stop_writer is not None:
+            os.close(stop_writer);stop_writer=None
         if child is not None:
             try:_terminate(child)
             except BaseException:pass
         return stage
     finally:
+        for w in worker_fds:os.close(w)
+        for w in (stop_writer,worker_ready,ack_writer):
+            if w is not None:os.close(w)
         os.close(fd)
         if ready is not None:os.close(ready)
 
@@ -362,6 +471,6 @@ def guardian_main(fd,ready):
 if __name__=="__main__":
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     try:
-        sys.exit(guardian_main(int(sys.argv[1]),int(sys.argv[2])))
+        sys.exit(guardian_main(int(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3]) if len(sys.argv)==4 else PROTOCOL))
     except (OSError,ValueError,IndexError):
         sys.exit(75)

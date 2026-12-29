@@ -213,7 +213,8 @@ class SnapshotTests(unittest.TestCase):
             with self.subTest(parked=parked):
                 t=self.transport();observations=[]
                 self.p.locked=False
-                def recovery():
+                def recovery(gate):
+                    self.assertIsNotNone(gate.fd)
                     self.assertIsNone(t._dispatch_custody)
                     observations.append("recovery")
                 def snapshot(records):

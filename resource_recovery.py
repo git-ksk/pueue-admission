@@ -102,15 +102,21 @@ def _assessment(path, raw, s, rows):
         has_helper=helper_protocol.has_evidence(path.parent,token)
         if has_helper or 'owned_helper_protocol' in d:
             if (not has_helper or type(d.get('owned_helper_protocol')) is not int
-                    or d['owned_helper_protocol']!=helper_protocol.PROTOCOL or 'launch_id' not in d):
+                    or d['owned_helper_protocol'] not in (helper_protocol.PROTOCOL,helper_protocol.COOPERATIVE_PROTOCOL)
+                    or 'launch_id' not in d):
                 return _hold('owned_helper_confirmation_pending')
-            helper=helper_protocol.terminal(path.parent,launch)
+            if d.get('cooperative_scope_uncertain') is not None:
+                return _hold('owned_helper_confirmation_pending')
+            helper=helper_protocol.recovery_evidence(path.parent,launch,d['owned_helper_protocol'])
     except (OSError,ValueError,TypeError,KeyError,RecursionError,rt.Deferred):
         return _hold('owned_helper_confirmation_pending')
     births={supervisor:d['supervisor_birth'],pgid:d['leader_birth']}
     if helper is not None:
-        for pid,birth in ((helper['guardian_pid'],helper['guardian_birth']),
-                          (helper['child_pid'],helper['child_birth'])):
+        helper_births=[(helper['guardian_pid'],helper['guardian_birth']),
+                       (helper['child_pid'],helper['child_birth'])]
+        if helper['protocol']==helper_protocol.COOPERATIVE_PROTOCOL:
+            helper_births.append((helper['worker_pid'],helper['worker_birth']))
+        for pid,birth in helper_births:
             if pid in births:return _hold('invalid_process_evidence')
             births[pid]=birth
     for key in ('observed','remaining','known'):
@@ -206,8 +212,32 @@ def _archive_locked(path, token, archive, evidence, checks):
     try:rt.sync_directory(rt.S)
     except OSError:pass
 
-def recover_locked():
-    """Caller holds the global gate. Per-job lock acquired nonblocking; no lock inversion wait."""
+def _state_sample(gate):
+    # Reuse the protected transport's existing read-only observation view
+    # for exactly one fresh native snapshot. Never retain custody/verified
+    # history across the second sample, process inspection, or archive.
+    transport=rt.SOURCE_DELIVERY
+    scope=getattr(transport,'dispatch_read_scope',None)
+    if scope is None:
+        if rt.INSTALLED and transport is not None:
+            raise rt.Deferred('protected recovery observation unavailable')
+        return rt.state()
+    if gate is None or gate.fd is None:
+        raise rt.Deferred('protected recovery gate unavailable')
+    try:
+        with scope(gate):
+            return rt.state()
+    except (RuntimeError,OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
+        # Scope entry/exit can fail before or after rt.state() normalizes
+        # protected read errors. Preserve the same deny-only observation
+        # contract; the dispatcher deadline is deliberately not caught.
+        raise rt.Deferred('protected queue observation unavailable') from None
+
+
+def recover_locked(gate=None):
+    """Caller holds the global gate; protected observations require that live gate.
+    Per-job lock acquired nonblocking; no lock inversion wait.
+    """
     recovered=[]
     for name in sorted(rt.lease_names(v2_only=True)):
         path=rt.S/name
@@ -218,10 +248,10 @@ def recover_locked():
             with rt.lock(rt.S/('resource-v2-'+token+'.lock')):
                 if _journal_exists(token):continue
                 st,raw=_read_lease(path)
-                first=check(path,raw,rt.state(),snapshot())
+                first=check(path,raw,_state_sample(gate),snapshot())
                 if not first:continue
                 time.sleep(.25)
-                second=check(path,raw,rt.state(),snapshot())
+                second=check(path,raw,_state_sample(gate),snapshot())
                 current,check_bytes=_read_lease(path)
                 if first!=second or check_bytes!=raw or (current.st_dev,current.st_ino)!=(st.st_dev,st.st_ino) or _journal_exists(token):continue
                 stamp=datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')

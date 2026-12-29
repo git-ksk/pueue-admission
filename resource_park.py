@@ -356,7 +356,7 @@ def tick(report=lambda reason:None):
    if parked>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
    # Recovery/archive is a separate mutation authority, not read-only
    # dispatch inspection. Keep its independent custody observations fresh.
-   recovery.recover_locked()
+   recovery.recover_locked(gate)
    # With no registered work, do not reconcile the registry or enqueue a
    # native task. Recovery remains the same bounded, cooperative check.
    if not parked:return none("idle")

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import resource_admission as ad
 import resource_delivery as delivery
 import resource_park as park
+import resource_recovery as recovery
 import resource_runtime as rt
 from resource_payload import ManagedBinding,ManagedAttempt,ManagedLane,PrivateRecords,PayloadUnavailable
 import test_registration_recovery as registration_fixture
@@ -106,6 +107,104 @@ class ScaleTests(unittest.TestCase):
             self.assertIsNone(self.transport._dispatch_custody)
             print("INTAKE_SCALE",json.dumps({"history":100,"seconds":round(elapsed,4),"scans":scans}),flush=True)
         finally:os.chdir(previous)
+
+    def orphan(self,i):
+        row=self.queue["tasks"][i]
+        stamp=row["created_at"]
+        row["status"]={"Done":{"enqueued_at":stamp,"start":stamp,"end":stamp,"result":{"Failed":75}}}
+        token=("%032x"%(int(i)-999))
+        path=self.state/("resource-v2-"+token+"-lease.json")
+        self.put(path,{"task":i,"created_at":stamp,"phase":"running","supervisor":100,
+            "pgid":101,"supervisor_birth":"fixture","leader_birth":"fixture",
+            "observed":{"102":"fixture"},"known_groups":[102]})
+        return path
+
+    def test_recovery_scaling_two_fresh_scopes(self):
+        # Authenticated synthetic histories, no real native queue or payload.
+        # Old-path timing is opt-in, bounded by the unchanged production tick
+        # deadline. Normal CI tests only the intended two-scope path.
+        for count,begin in ((20,0),(100,20)):
+            self.seed(begin,count)
+            if os.environ.get("RECOVERY_BASELINE_MEASURE")=="1":
+                old_path=self.orphan(str(1000+begin))
+                start=time.perf_counter()
+                with patch.object(recovery,"_state_sample",side_effect=lambda gate:rt.state()), \
+                     patch.object(recovery,"snapshot",return_value={999:(1,999,"fixture","S")}):
+                    try:
+                        park.tick()
+                        baseline="archived" if not old_path.exists() else "held"
+                    except park.TickExpired:baseline="tick-budget"
+                elapsed=time.perf_counter()-start
+                print("RECOVERY_BASELINE",json.dumps({"rows":count,"seconds":round(elapsed,4),"result":baseline}),flush=True)
+                # This is only our temporary fixture, not a product cleanup.
+                if old_path.exists():old_path.unlink()
+            i=str(1001+begin);path=self.orphan(i);raw=path.read_bytes()
+            views=[]
+            native_before=json.dumps(self.queue,sort_keys=True)
+            registry_before=park.read()
+            call_offset=len(self.calls)
+            def processes():
+                self.assertIsNone(self.transport._dispatch_custody)
+                views.append("process")
+                return {999:(1,999,"fixture","S")}
+            archive=recovery._archive_locked
+            def write(*args):
+                self.assertIsNone(self.transport._dispatch_custody)
+                views.append("archive");return archive(*args)
+            with patch.object(recovery,"snapshot",side_effect=processes), \
+                 patch.object(recovery,"_archive_locked",side_effect=write):
+                result,scans,elapsed=self.counted(park.tick)
+            self.assertIsNone(result);self.assertFalse(path.exists())
+            self.assertEqual(scans,{"manager":4,"generation":4})
+            self.assertEqual(views,["process","process","archive"])
+            self.assertEqual(self.calls[call_offset:],["status","status"])
+            self.assertIsNone(self.transport._dispatch_custody)
+            self.assertEqual(json.dumps(self.queue,sort_keys=True),native_before)
+            self.assertEqual(park.read(),registry_before)
+            archives=list(self.state.glob("resource-v2-lease-recovered-"+i+"-*-evidence.json"))
+            self.assertEqual(len(archives),1)
+            evidence=json.loads(archives[0].read_text());checks=evidence["checks"]
+            self.assertEqual(len(checks),2);self.assertEqual(checks[0],checks[1])
+            self.assertEqual(archives[0].with_name(archives[0].name.replace("-evidence.json",".json")).read_bytes(),raw)
+            print("RECOVERY_SCALE",json.dumps({"rows":count,"seconds":round(elapsed,4),"scans":scans,"samples":2}),flush=True)
+
+    def test_recovery_second_sample_drift_keeps_exact_lease(self):
+        self.seed(0,2)
+        path=self.orphan("1000");raw=path.read_bytes()
+        for fault in ("key","metadata","unknown-history","reused-pid","journal"):
+            with self.subTest(fault=fault):
+                scans=[]
+                original=self.transport._inspect_row
+                sealed=self.history/("1".zfill(32)+".sealed")
+                original_bytes=sealed.read_bytes()
+                unknown=self.history/"unknown-fixture-file"
+                journal=recovery._recovery_journal("1".zfill(32))
+                def process():
+                    self.assertIsNone(self.transport._dispatch_custody)
+                    scans.append(1)
+                    if fault=="key" and len(scans)==1:self.provider.locked=True
+                    if fault=="unknown-history" and len(scans)==1:unknown.touch(mode=0o600)
+                    if fault=="journal" and len(scans)==1:self.put(journal,{"phase":"archiving"})
+                    if fault=="reused-pid" and len(scans)==2:return {999:(1,999,"fixture","S"),102:(1,888,"reused","S")}
+                    return {999:(1,999,"fixture","S")}
+                def inspect(i,row,lane):
+                    value=original(i,row,lane)
+                    if fault=="metadata" and len(scans)==1 and i=="1000":sealed.write_bytes(original_bytes)
+                    return value
+                with patch.object(recovery,"snapshot",side_effect=process), \
+                     patch.object(self.transport,"_inspect_row",side_effect=inspect),rt.Gate() as gate:
+                    self.assertEqual(recovery.recover_locked(gate),[])
+                self.provider.locked=False
+                self.assertIsNone(self.transport._dispatch_custody)
+                self.assertEqual(path.read_bytes(),raw)
+                self.assertFalse(list(self.state.glob("*recovered*")))
+                if fault=="journal":
+                    self.assertTrue(journal.exists())
+                    self.assertEqual(json.loads(journal.read_text()),{"phase":"archiving"})
+                    journal.unlink() # own temporary fixture only
+                else:
+                    self.assertFalse(recovery._journal_exists("1".zfill(32)))
+                if fault=="unknown-history":unknown.unlink() # own fixture only
 
     def test_scope_drift_and_fresh_observations(self):
         self.seed(0,2)

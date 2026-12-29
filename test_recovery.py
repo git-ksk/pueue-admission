@@ -1,4 +1,4 @@
-import json, pathlib, shlex, tempfile, unittest
+import contextlib, json, pathlib, shlex, tempfile, unittest
 from unittest.mock import patch
 import resource_runtime as r
 import resource_admission as a
@@ -96,6 +96,86 @@ class Recovery(unittest.TestCase):
     def test_slot_locked(self):
         with patch.object(r,'S',self.root),r.lock(self.root/('resource-v2-'+self.token+'.lock')),patch.object(r,'state',return_value=self.s),patch.object(rec,'snapshot',return_value=self.rows):
             self.assertEqual(rec.recover_locked(),[]);self.assertTrue(self.path.exists())
+    def test_protected_gate_and_sample_lifetimes(self):
+        events=[];scopes=[]
+        class Transport:
+            active=None
+            @contextlib.contextmanager
+            def dispatch_read_scope(self,gate):
+                self_gate=gate
+                if self.active is not None or self_gate.fd is None:raise AssertionError('invalid scope')
+                view=object();self.active=view;scopes.append(view);events.append('enter')
+                try:yield
+                finally:self.active=None;events.append('close')
+        t=Transport()
+        def state():
+            self.assertIsNotNone(t.active);events.append('state');return self.s
+        def rows():
+            self.assertIsNone(t.active);events.append('process');return self.rows
+        archive=rec._archive_locked
+        def write(*args):
+            self.assertIsNone(t.active);events.append('archive');return archive(*args)
+        with patch.object(r,'S',self.root),patch.object(r,'START',self.root/'start.lock'), \
+             patch.object(r,'SOURCE_DELIVERY',t),patch.object(r,'state',side_effect=state) as read, \
+             patch.object(rec,'snapshot',side_effect=rows),patch.object(rec,'_archive_locked',side_effect=write):
+            self.assertEqual(rec.recover_locked(),[])
+            with r.Gate() as closed:pass
+            self.assertEqual(rec.recover_locked(closed),[])
+            read.assert_not_called()
+            with r.Gate() as gate:
+                self.assertEqual(rec.recover_locked(gate),['42'])
+            self.assertEqual(events,['enter','state','close','process','enter','state','close','process','archive'])
+            self.assertEqual(len(scopes),2);self.assertIsNot(scopes[0],scopes[1])
+            self.assertIsNone(t.active)
+
+    def test_protected_scope_entry_and_exit_fail_closed(self):
+        # Scope failures must normalize just like rt.state() failures, not
+        # escape recovery or accidentally authorize a process sample.
+        for phase in ('entry','exit'):
+            with self.subTest(phase=phase):
+                events=[]
+                class Transport:
+                    active=False
+                    @contextlib.contextmanager
+                    def dispatch_read_scope(self,gate):
+                        self.active=True;events.append('enter')
+                        try:
+                            if phase=='entry':raise RuntimeError('fixture entry')
+                            yield
+                            raise RuntimeError('fixture exit')
+                        finally:self.active=False;events.append('close')
+                t=Transport();before=self.path.read_bytes()
+                with patch.object(r,'S',self.root),patch.object(r,'START',self.root/'start.lock'), \
+                     patch.object(r,'SOURCE_DELIVERY',t),patch.object(r,'state',return_value=self.s) as read, \
+                     patch.object(rec,'snapshot') as processes,r.Gate() as gate:
+                    self.assertEqual(rec.recover_locked(gate),[])
+                    self.assertFalse(rec._journal_exists(self.token))
+                    self.assertEqual(read.call_count,int(phase=='exit'))
+                    processes.assert_not_called()
+                self.assertEqual(events,['enter','close']);self.assertFalse(t.active)
+                self.assertEqual(self.path.read_bytes(),before)
+                self.assertFalse(list(self.root.glob('*recovered*')))
+
+    def test_protected_tick_expiry_drops_view_without_archive(self):
+        import resource_park as park
+        events=[]
+        class Transport:
+            @contextlib.contextmanager
+            def dispatch_read_scope(self,gate):
+                events.append('enter')
+                try:yield
+                finally:events.append('close')
+        before=self.path.read_bytes()
+        with patch.object(r,'S',self.root),patch.object(r,'START',self.root/'start.lock'), \
+             patch.object(r,'SOURCE_DELIVERY',Transport()), \
+             patch.object(r,'state',side_effect=[self.s,park.TickExpired('fixture')]), \
+             patch.object(rec,'snapshot',return_value=self.rows),r.Gate() as gate:
+            with self.assertRaises(park.TickExpired):rec.recover_locked(gate)
+            self.assertFalse(rec._journal_exists(self.token))
+        self.assertEqual(events,['enter','close','enter','close'])
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertFalse(list(self.root.glob('*recovered*')))
+
     def test_malformed(self):
         self.path.write_text('{bad')
         with patch.object(r,'S',self.root),patch.object(r,'state',return_value=self.s),patch.object(rec,'snapshot',return_value=self.rows):

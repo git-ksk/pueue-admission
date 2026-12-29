@@ -2,6 +2,12 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
+## Unreleased v0.1.3 — cooperative helper lifecycle and bounded orphan recovery
+
+- #61: Explicit opt-in cooperative detached worker lifecycle with authenticated readiness and durable EOF/terminal evidence. A scope violation or unverified detached process remains HOLD; arbitrary vendor-owned workers are not adopted or signalled.
+- #67: Reuse existing protected read-only snapshot verification separately for each of the two locked recovery observations. Drop the view before process inspection and archive, retain unchanged lease bytes/inode and PID-birth checks, and keep the existing dispatcher time budget.
+- Compatible package acceptance targets exact v0.1.2 → v0.1.3 while retaining the validated historical v0.1.1 inventory reader. Release and controlled live update remain separate gates, following v0.1.2 acceptance.
+
 ## Unreleased v0.1.2 — protected registration reliability
 
 - Explicit same-ID registration reconciliation for an already authenticated never-released native stash (#63).

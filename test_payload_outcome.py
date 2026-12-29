@@ -245,6 +245,231 @@ sys.exit(result)
         self.assertFalse(rt.lease_path(self.slot).exists())
         self.assertNotIn(proof["child_pid"],rt.proc_table())
 
+    def _cooperative_command(self,marker,mode="normal"):
+        launcher=(
+            "import os,subprocess,sys,time; "
+            "fds=tuple(int(os.environ['RESOURCE_COOPERATIVE_'+x+'_FD']) for x in ('STOP','READY','ACK')); "
+            "worker=subprocess.Popen([sys.executable,'-B','-c',sys.argv[1],*map(str,fds),sys.argv[2]],"
+            "pass_fds=fds,start_new_session=True); "
+            "[os.close(fd) for fd in fds]; sys.exit(worker.wait(timeout=14))"
+        )
+        worker=(
+            "import os,select,struct,sys; "
+            "stop,ready,ack=map(int,sys.argv[1:4]); "
+            "pid=1 if sys.argv[4]=='fake' else os.getpid(); "
+            "wire=struct.pack('>I',pid); "
+            "os.write(ready,wire+wire if sys.argv[4]=='conflict' else wire); "
+            "(__import__('time').sleep(.2) if sys.argv[4]=='delayed' else None); "
+            "(os.write(ready,wire) if sys.argv[4]=='delayed' else None); "
+            "(None if sys.argv[4]=='leaked' else os.close(ready)); "
+            "assert select.select([stop,ack],[],[],8)[0]; "
+            "a=os.read(ack,1) if ack in select.select([ack],[],[],0)[0] else b''; os.close(ack); "
+            "assert a in (b'A',b''); "
+            "(__import__('time').sleep(20) if sys.argv[4]=='noncooperative' and a==b'A' else None); "
+            "assert select.select([stop],[],[],8)[0]; assert os.read(stop,1)==b'';os.close(stop)"
+        )
+        payload=self.root/"cooperative-main"
+        return [str(marker),"--cooperative-helper",sys.executable,"-B","-c",launcher,worker,mode,"--",
+                sys.executable,"-B","-c","import os,pathlib,sys; assert not any(k.startswith('RESOURCE_COOPERATIVE_') for k in os.environ);pathlib.Path(sys.argv[1]).touch()",str(payload)]
+
+    def _run_cooperative(self,cmd):
+        with patch.object(rt,"SOURCE_DELIVERY",object()),rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+            return rt.supervise(cmd,self.slot,fd,gate,task=TASK,created=CREATED,
+                                payload_identity=self.receipt,exec_env={b"LC_ALL":b"C"},quiet_child=True,
+                                admitted_leases=set(),recheck_payload_identity=lambda:None)
+
+    def test_cooperative_helper_real_worker_and_payload(self):
+        import resource_owned_helper as helper
+        marker=self._owned_helper_namespace()
+        self.assertEqual(self._run_cooperative(self._cooperative_command(marker)),0)
+        self.assertTrue((self.root/"cooperative-main").exists())
+        attempt=waiting._read(self.state/"resource-outcomes"/(TOKEN+"-launch.json"))
+        proof=helper.terminal(self.state,attempt,helper.COOPERATIVE_PROTOCOL)
+        self.assertEqual((proof["exit_code"],proof["stop_reason"]),(0,"eof"))
+        self.assertEqual(proof["worker_pid"],proof["worker_pgid"])
+        self.assertFalse(any(pid in rt.proc_table() for pid in (proof["worker_pid"],proof["child_pid"],proof["guardian_pid"])))
+        self.assertFalse(rt.lease_path(self.slot).exists())
+
+    def test_cooperative_guardian_death_closes_sole_writer(self):
+        import resource_owned_helper as helper
+        import time
+        marker=self._owned_helper_namespace();signals=[]
+        original=helper.Guardian.close
+        def die_once(guardian):
+            if not signals and guardian.process is not None and guardian.process.poll() is None:
+                # This test's supervisor owns the direct guardian Popen,
+                # never a detached worker or sampled PID.
+                guardian.process.kill();guardian.process.wait(timeout=2);signals.append(True)
+            original(guardian)
+        with patch.object(helper.Guardian,"close",die_once):
+            self.assertEqual(self._run_cooperative(self._cooperative_command(marker)),75)
+        self.assertEqual(signals,[True]);self.assertTrue((self.root/"cooperative-main").exists())
+        attempt=waiting._read(self.state/"resource-outcomes"/(TOKEN+"-launch.json"))
+        proof=helper.recovery_evidence(self.state,attempt,helper.COOPERATIVE_PROTOCOL)
+        self.assertEqual(proof["recovery_kind"],"cooperative_eof_absence")
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            rows=rt.proc_table()
+            if all(pid not in rows for pid in (proof["worker_pid"],proof["child_pid"],proof["guardian_pid"])):break
+            time.sleep(.1)
+        self.assertTrue(all(pid not in rows for pid in (proof["worker_pid"],proof["child_pid"],proof["guardian_pid"])))
+        self.assertTrue(rt.lease_path(self.slot).exists())
+
+    def test_cooperative_fake_readiness_never_starts_payload(self):
+        marker=self._owned_helper_namespace()
+        self.assertEqual(self._run_cooperative(self._cooperative_command(marker,"fake")),75)
+        self.assertFalse((self.root/"cooperative-main").exists())
+        self.assertTrue(rt.lease_path(self.slot).exists())
+        self.assertFalse((self.state/"resource-outcomes"/(TOKEN+"-helper-armed.json")).exists())
+
+    def test_cooperative_conflicting_readiness_never_starts_payload(self):
+        marker=self._owned_helper_namespace()
+        self.assertEqual(self._run_cooperative(self._cooperative_command(marker,"conflict")),75)
+        self.assertFalse((self.root/"cooperative-main").exists())
+        self.assertTrue(rt.lease_path(self.slot).exists())
+        self.assertFalse((self.state/"resource-outcomes"/(TOKEN+"-helper-armed.json")).exists())
+
+    def test_cooperative_delayed_conflict_holds(self):
+        marker=self._owned_helper_namespace()
+        self.assertEqual(self._run_cooperative(self._cooperative_command(marker,"delayed")),75)
+        self.assertFalse((self.root/"cooperative-main").exists())
+        self.assertFalse((self.state/"resource-outcomes"/(TOKEN+"-helper-armed.json")).exists())
+
+    def test_cooperative_unclosed_ready_writer_holds(self):
+        marker=self._owned_helper_namespace()
+        self.assertEqual(self._run_cooperative(self._cooperative_command(marker,"leaked")),75)
+        self.assertFalse((self.root/"cooperative-main").exists())
+        self.assertFalse((self.state/"resource-outcomes"/(TOKEN+"-helper-armed.json")).exists())
+
+    def test_cooperative_scope_change_between_ack_and_payload_holds(self):
+        import resource_owned_helper as helper
+        marker=self._owned_helper_namespace();original=rt.final_admission;observed=[]
+        def final_admission(own,admitted=None):
+            rows=original(own,admitted)
+            root=self.state/"resource-outcomes"
+            path=root/(TOKEN+"-helper-armed.json")
+            if path.exists():
+                record=waiting._read(path);observed.append(True)
+                rows={**rows,10000000:(record["worker_pid"],10000000,"synthetic-new-child","S")}
+            return rows
+        with patch.object(rt,"final_admission",side_effect=final_admission):
+            self.assertEqual(self._run_cooperative(self._cooperative_command(marker)),75)
+        self.assertTrue(observed)
+        self.assertFalse((self.root/"cooperative-main").exists())
+        lease=waiting._read(rt.lease_path(self.slot))
+        self.assertTrue(lease["cooperative_scope_uncertain"])
+
+    def test_cooperative_first_post_spawn_snapshot_preserves_scope_violation(self):
+        import resource_owned_helper as helper
+        marker=self._owned_helper_namespace();original=helper.unexpected_scope;checks=[]
+        def unexpected(start,rows):
+            checks.append(True)
+            return len(checks)==3 or original(start,rows)
+        with patch.object(helper,"unexpected_scope",side_effect=unexpected):
+            self.assertEqual(self._run_cooperative(self._cooperative_command(marker)),75)
+        self.assertGreaterEqual(len(checks),3)
+        lease=waiting._read(rt.lease_path(self.slot))
+        self.assertTrue(lease["cooperative_scope_uncertain"])
+
+    def test_cooperative_stop_scope_violation_remains_sticky_after_disappearance(self):
+        marker=self._owned_helper_namespace();cmd=self._cooperative_command(marker)
+        cmd[-2]="import pathlib,sys,time;pathlib.Path(sys.argv[1]).touch();time.sleep(20)"
+        original_cleanup=rt.cleanup_owned;original_probe=rt.proc_table;observed=[]
+        def cleanup(*args,**kwargs):
+            def late():
+                rows=original_probe()
+                if not observed:
+                    root=self.state/"resource-outcomes"
+                    record=waiting._read(root/(TOKEN+"-helper-start.json"))
+                    observed.append(True)
+                    return {**rows,10000000:(record["worker_pid"],10000000,"synthetic-late-child","S")}
+                return rows
+            with patch.object(rt,"proc_table",side_effect=late):
+                return original_cleanup(*args,**kwargs)
+        with patch.object(rt,"cleanup_owned",side_effect=cleanup), \
+             patch.object(rt,"SOURCE_DELIVERY",object()),rt.lock(self.state/("resource-"+self.slot+".lock")) as fd,rt.Gate() as gate:
+            result=rt.supervise(cmd,self.slot,fd,gate,task=TASK,created=CREATED,
+                                payload_identity=self.receipt,exec_env={b"LC_ALL":b"C"},quiet_child=True,
+                                admitted_leases=set(),recheck_payload_identity=lambda:None,monitor=lambda:"fixture stop")
+        self.assertEqual(result,75);self.assertEqual(observed,[True])
+        lease=waiting._read(rt.lease_path(self.slot))
+        self.assertTrue(lease["cooperative_scope_uncertain"])
+        self.assertEqual(lease["phase"],"unresolved")
+        self.assertNotIn(10000000,rt.proc_table())
+
+    def test_cooperative_worker_identity_rejects_wrong_parent_group_extra_or_reuse(self):
+        import resource_owned_helper as helper
+        import struct
+        from types import SimpleNamespace
+        launcher=SimpleNamespace(pid=102,poll=lambda:None)
+        rows={101:(100,101,"guardian","S"),102:(101,102,"launcher","S"),103:(102,103,"worker","S")}
+        ready=struct.pack(">I",103)
+        self.assertEqual(helper._worker_record(launcher,ready,rows,100,101,"launcher"),
+                         {"worker_pid":103,"worker_birth":"worker","worker_pgid":103})
+        for changed in ({103:(1,103,"worker","S")},{103:(102,102,"worker","S")},
+                        {104:(102,104,"other","S")},{104:(103,104,"other","S")},
+                        {102:(101,102,"reused","S")}):
+            with self.subTest(changed=changed),self.assertRaises(ValueError):
+                helper._worker_record(launcher,ready,{**rows,**changed},100,101,"launcher")
+
+    def test_cooperative_bounded_noncooperation_holds(self):
+        import resource_owned_helper as helper
+        import time
+        marker=self._owned_helper_namespace()
+        self.assertEqual(self._run_cooperative(self._cooperative_command(marker,"noncooperative")),75)
+        self.assertTrue((self.root/"cooperative-main").exists())
+        attempt=waiting._read(self.state/"resource-outcomes"/(TOKEN+"-launch.json"))
+        proof=helper.terminal(self.state,attempt,helper.COOPERATIVE_PROTOCOL)
+        self.assertNotEqual(proof["exit_code"],0) # direct launcher result only
+        self.assertTrue(rt.lease_path(self.slot).exists())
+        # Finite, test-created worker still exists after normal supervision
+        # withdrew health and retained the lease. Never signal it by PID.
+        self.assertEqual(rt.proc_table()[proof["worker_pid"]][2],proof["worker_birth"])
+        deadline=time.monotonic()+25
+        while time.monotonic()<deadline:
+            if proof["worker_pid"] not in rt.proc_table():break
+            time.sleep(.1)
+        self.assertNotIn(proof["worker_pid"],rt.proc_table())
+
+    def test_cooperative_recovery_admits_only_armed_absence_and_never_signals(self):
+        import resource_owned_helper as helper
+        import resource_recovery as recovery
+        attempt=self.attempt();self.done(75)
+        path=rt.lease_path(self.slot)
+        lease=dict(task=TASK,created_at=CREATED,phase="running",supervisor=os.getpid(),
+            supervisor_birth="fixture-birth",pgid=os.getpid()+1,leader_birth="main-birth",
+            launch_id=attempt["launch_id"],owned_helper_protocol=helper.COOPERATIVE_PROTOCOL)
+        rt.write_lease(path,lease);helper.prepare(self.state,attempt,helper.COOPERATIVE_PROTOCOL)
+        _,start,done=helper._files(self.state,attempt)
+        record={**helper._intent(self.state,attempt,helper.COOPERATIVE_PROTOCOL),
+                "guardian_pid":os.getpid()+2,"guardian_birth":"guardian-fixture",
+                "child_pid":os.getpid()+3,"child_birth":"launcher-fixture","child_pgid":os.getpid()+3,
+                "worker_pid":os.getpid()+4,"worker_birth":"worker-fixture","worker_pgid":os.getpid()+4}
+        waiting._publish_new(start,record)
+        rows={1:(0,1,"init","S")}
+        with patch.object(rt,"state",return_value={"tasks":{TASK:self.row}}),patch.object(recovery,"snapshot",return_value=rows),rt.Gate(),patch.object(rt.os,"kill",side_effect=AssertionError("never signal")):
+            self.assertEqual(recovery.recover_locked(),[])
+            waiting._publish_new(helper._armed_file(self.state,attempt),record)
+            worker=record["worker_pid"]
+            for pid,row in ((worker,(1,worker,"reused","S")),
+                            (worker,(1,worker,"worker-fixture","S")),
+                            (worker+1,(1,worker,"other","S"))):
+                rows[pid]=row
+                self.assertEqual(recovery.recover_locked(),[])
+                del rows[pid]
+            rt.write_lease(path,{**lease,"cooperative_scope_uncertain":True})
+            self.assertEqual(recovery.recover_locked(),[])
+            rt.write_lease(path,lease)
+            waiting._publish_new(done,{**record,"exit_code":0,"stop_reason":"invalid"})
+            self.assertEqual(recovery.recover_locked(),[])
+            done.unlink() # Test-owned synthetic malformed record only.
+            self.assertEqual(recovery.recover_locked(),[TASK])
+            audit=json.loads(next(self.state.glob("*-evidence.json")).read_text())
+            proof=audit["checks"][0]["owned_helper"]
+            self.assertEqual(proof["recovery_kind"],"cooperative_eof_absence")
+            self.assertNotIn("exit_code",proof)
+            self.assertEqual(audit["checks"][0],audit["checks"][1])
+
     def test_owned_helper_pre_main_attempt_change_holds_without_replay(self):
         import resource_owned_helper as helper
         import time
@@ -314,6 +539,10 @@ sys.exit(result)
             self.assertEqual(recovery.inspect(TOKEN)["reason"],"owned_helper_confirmation_pending")
             self.assertEqual(recovery.recover_locked(),[])
             waiting._publish_new(done,{**record,"exit_code":-9,"stop_reason":"eof"})
+            extra=helper._armed_file(self.state,attempt)
+            waiting._publish_new(extra,record)
+            self.assertEqual(recovery.recover_locked(),[])
+            extra.unlink()
             bad={**record,"exit_code":-9,"stop_reason":"eof","child_pgid":os.getpid()+4}
             saved=done.read_bytes();done.write_text(json.dumps(bad));done.chmod(0o600)
             self.assertEqual(recovery.recover_locked(),[])

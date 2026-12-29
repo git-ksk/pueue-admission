@@ -168,3 +168,9 @@ The tested source-tree evidence does not itself publish a release. For the
 release commit, verify main CI, rebuild from its full Git revision and verify the
 artifact/checksum and published tag through the release process above. Public
 release status and exact released assets are recorded in GitHub Releases.
+
+## Unreleased v0.1.3 acceptance boundary
+
+This candidate follows the v0.1.2 release gate (#63–#65). Its exact scope is the opt-in cooperative detached-worker lifecycle (#61) and bounded orphan recovery (#67). Unknown or arbitrary vendor-owned detached processes must still HOLD: no automatic adoption, signal, replay, lease deletion, or guarantee of third-party logger cleanup.
+
+Require the full regression and custody suites, existing isolated native checks, the cooperative native scenario, synthetic protected history scaling with two independent locked samples under the unchanged tick budget, and an exact v0.1.2 → v0.1.3 compatible package test retaining queue, custody and history. Build both artifacts from their pinned source revisions and pinned wheels. The development stack uses the reviewed v0.1.2 candidate; the formal prior release revision must be verified after its merge before publishing v0.1.3. No live update is implied by isolated acceptance or a release tag.

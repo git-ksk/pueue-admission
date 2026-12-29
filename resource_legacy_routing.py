@@ -129,7 +129,7 @@ def _revoked_evidence(parent, names, records):
         if archived and archived[1] in revoked:evidence.add(archived[1])
     for directory, suffixes in (("resource-waiting", (".json",)),
                                 ("resource-outcomes", ("-launch.json", "-pending.json", "-exit.json",
-                                                        "-helper-intent.json", "-helper-start.json", "-helper-done.json"))):
+                                                        "-helper-intent.json", "-helper-start.json", "-helper-done.json", "-helper-armed.json"))):
         if directory not in names:continue
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:

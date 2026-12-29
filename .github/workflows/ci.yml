@@ -137,10 +137,15 @@ jobs:
             --disable-pip-version-check --no-cache-dir --index-url https://pypi.org/simple \
             --timeout 20 --retries 2 --only-binary=:all: --require-hashes --no-deps \
             --dest "$lab/wheels" -r requirements-encryption-macos-arm64.txt
-          # Exact reviewed old post-release source inventory, not the public
-          # v0.1.1 tag. Its runtime bytes match the prior host-route package;
-          # the hosted test uses its own artifact/revision, no real host state.
-          old=b57e744a7eeb24b9ec036572c9a5d781507fd843
+          # Use the same already downloaded hash-pinned wheels for the
+          # actual cooperative native regression; no system install.
+          "$lab/venv/bin/python" -I -B -m pip --isolated install \
+            --disable-pip-version-check --no-index --no-cache-dir --only-binary=:all: --require-hashes --no-deps \
+            --find-links "$lab/wheels" -r requirements-encryption-macos-arm64.txt
+          "$lab/venv/bin/python" -I -B -m pip --isolated check
+          # Exact v0.1.2 tagged source. The test builds both private
+          # artifacts from committed source and uses no real host state.
+          old=90442151fe5c4a85941fba8383d3f49d19d7f58d
           new="$(git rev-parse HEAD)"
           git worktree add --detach "$lab/old" "$old"
           "$py" -B "$lab/old/resource_package.py" --repo "$lab/old" --revision "$old" \
@@ -162,6 +167,11 @@ jobs:
               shasum -a 256 --check -
           )
           chmod 700 "$lab/pueue" "$lab/pueued"
+          mkdir -m 700 "$lab/cooperative-home" "$lab/cooperative-home/.local" \
+            "$lab/cooperative-home/.local/bin" "$lab/cooperative-home/.local/state" \
+            "$lab/cooperative-home/Library" "$lab/cooperative-home/Library/Logs"
+          HOME="$lab/cooperative-home" "$lab/venv/bin/python" -B tools/native-pueue-owned-helper.py \
+            --pueue "$lab/pueue" --pueued "$lab/pueued" --cooperative
           "$py" -B tools/native-pueue-compatible-upgrade.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
             --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
             --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"

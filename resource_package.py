@@ -20,8 +20,9 @@ import sys
 import sysconfig
 import zipfile
 
-VERSION="0.1.2"
-PREVIOUS_VERSION="0.1.1"
+VERSION="0.1.3"
+PREVIOUS_VERSION="0.1.2"
+LEGACY_VERSION="0.1.1"
 TARGET="macos-arm64-cpython3.14"
 COMMANDS=("resource-submit","resource-status","resource-guard","resource-telemetry","resource-parallel","resource-output","resource-protected-setup","resource-owned-helper")
 LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config.py","resource_dispatch.py",
@@ -30,13 +31,14 @@ LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py","resource_diagnostics.py","resource_delivery.py","resource_output.py","resource_file_custody.py","resource_protected.py","resource_owned_helper.py",
     "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
 # Only exact version/inventory pairs: shipped v0.1.1, its complete
-# post-release host route + maintenance generation, and full v0.1.2.
+# post-release host route + maintenance generation, and full v0.1.2/v0.1.3.
 # No partial capability or unknown intermediate inventory.
 RELEASED_SOURCE_FILES=SOURCE_FILES
 COMMANDS=COMMANDS+("disk-maintenance","resource-migration-route")
 PREVIOUS_ROUTE_SOURCE_FILES=RELEASED_SOURCE_FILES+("disk-maintenance","resource_maintenance.py",
                                   "resource-migration-route","resource_migration_route.py","resource_legacy_routing.py")
-SOURCE_FILES=PREVIOUS_ROUTE_SOURCE_FILES+("resource_compatible_upgrade.py","resource_registration_recovery.py")
+PREVIOUS_SOURCE_FILES=PREVIOUS_ROUTE_SOURCE_FILES+("resource_compatible_upgrade.py","resource_registration_recovery.py")
+SOURCE_FILES=PREVIOUS_SOURCE_FILES
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,
@@ -237,7 +239,8 @@ def parse_artifact(raw,expected_sha,revision):
     # Exact historical inventory/version pairs only. Never infer a version
     # from a subset or allow an unknown provider/metadata schema.
     inventories=((SOURCE_FILES,) if version==VERSION else
-                 (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==PREVIOUS_VERSION else ())
+                 (PREVIOUS_SOURCE_FILES,) if version==PREVIOUS_VERSION else
+                 (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==LEGACY_VERSION else ())
     for inventory in inventories:
         expected={"package.json",*("source/"+n for n in inventory),*("wheels/"+n for n in WHEELS)}
         if set(entries)==expected:selected=inventory;break

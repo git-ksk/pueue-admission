@@ -4,6 +4,8 @@ Resource-aware admission control for local development and coding agents, built 
 
 **v0.1.1 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
+The unreleased v0.1.3 candidate follows v0.1.2 acceptance: opt-in cooperative helper lifecycle (#61), and bounded two-sample orphan recovery (#67). Unverified third-party detached processes still HOLD. This development branch is not publication or live-update evidence.
+
 ## Architecture
 
 Pueue owns the queue, groups, worker pools, logs and task lifecycle. This extension adds host resource checks, Git/workspace conflict detection, workload-class policies, pre-launch waiting, request identity, cooperative process supervision and conservative recovery. It uses Pueue's existing stashed tasks rather than building another job queue.
