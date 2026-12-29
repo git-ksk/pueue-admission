@@ -294,6 +294,119 @@ def populate(folder,raw,external_sha,revision):
     return manifest
 
 
+def publish_generation(packages_fd,staging,destination,artifact_sha256,revision):
+    """Publish an inactive generation before any command-link/selector switch.
+
+    The caller holds the existing exclusive package directory lock. Darwin
+    may reject renaming a 0500 directory even with a writable parent. Only
+    this staging root is temporarily writable; its children stay sealed.
+    The durable .pending-* marker uses both installers' existing hold gate.
+    """
+    parent=staging.parent
+    if (destination.parent!=parent or not re.fullmatch(r"[0-9a-f]{32}",destination.name)
+            or staging.name!=".pending-"+destination.name):
+        raise stop()
+    identity=lambda st:(st.st_dev,st.st_ino,st.st_uid)
+    parent_id=identity(os.fstat(packages_fd))
+    def check_dir(st,expected,mode):
+        if (identity(st)!=expected or not stat.S_ISDIR(st.st_mode)
+                or st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=mode):
+            raise stop()
+    def check_parent():
+        check_dir(os.fstat(packages_fd),parent_id,0o700)
+        check_dir(parent.lstat(),parent_id,0o700)
+    def at(name):
+        return os.stat(name,dir_fd=packages_fd,follow_symlinks=False)
+    def absent(name):
+        try:at(name)
+        except FileNotFoundError:return True
+        return False
+    check_parent()
+    if not absent(destination.name):raise stop()
+    stage_fd=os.open(staging.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=packages_fd)
+    try:
+        stage_id=identity(os.fstat(stage_fd))
+        def check_stage(name,mode):
+            check_parent()
+            check_dir(os.fstat(stage_fd),stage_id,mode)
+            check_dir(at(name),stage_id,mode)
+        check_stage(staging.name,0o500)
+        expected=verify_generation(staging)
+        if expected["artifact_sha256"]!=artifact_sha256 or expected["revision"]!=revision:raise stop()
+        check_stage(staging.name,0o500)
+        marker=parent/(".pending-publication-"+destination.name+".json")
+        marker_data=canonical({"schema":1,"from":staging.name,"to":destination.name,
+                               "artifact_sha256":artifact_sha256,"revision":revision,
+                               "root":[stage_id[0],stage_id[1]]})
+        def create_marker():
+            check_parent()
+            fd=os.open(marker.name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,
+                       0o600,dir_fd=packages_fd)
+            with os.fdopen(fd,"wb") as f:
+                f.write(marker_data);f.flush();os.fchmod(f.fileno(),0o600);os.fsync(f.fileno())
+                owned=mark_id(os.fstat(f.fileno()))
+            os.fsync(packages_fd)
+            return owned
+        mark_id=lambda st:(st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink,
+                          st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        def check_marker(expected_id):
+            check_parent()
+            if (mark_id(at(marker.name))!=expected_id or
+                    private_file(marker,4096,0o600)!=marker_data or
+                    mark_id(at(marker.name))!=expected_id):raise stop()
+        # Marker remains recognizable even after the pending staging name
+        # has disappeared. Any crash before retirement blocks later installs.
+        marker_id=create_marker()
+        check_marker(marker_id)
+        unsealed=False;retiring=False
+        try:
+            check_stage(staging.name,0o500)
+            if not absent(destination.name):raise stop()
+            unsealed=True
+            os.fchmod(stage_fd,0o700)
+            check_stage(staging.name,0o700)
+            if not absent(destination.name):raise stop()
+            os.rename(staging.name,destination.name,src_dir_fd=packages_fd,dst_dir_fd=packages_fd)
+            check_stage(destination.name,0o700)
+            if not absent(staging.name):raise stop()
+            os.fchmod(stage_fd,0o500)
+            check_stage(destination.name,0o500)
+            os.fsync(stage_fd);unsealed=False
+            if verify_generation(destination)!=expected:raise stop()
+            check_stage(destination.name,0o500)
+            os.fsync(packages_fd)
+            check_marker(marker_id)
+            retiring=True
+            os.unlink(marker.name,dir_fd=packages_fd)
+            os.fsync(packages_fd)
+            if not absent(marker.name):raise stop()
+            check_stage(destination.name,0o500)
+            return expected
+        except BaseException:
+            # No selector/link changes have occurred in either caller. At
+            # most reseal our own exact held root, never rename it back or
+            # delete a generation. The marker protects any uncertainty.
+            if unsealed:
+                try:
+                    check_parent()
+                    names=[name for name in (staging.name,destination.name) if not absent(name)]
+                    if len(names)==1:
+                        mode=stat.S_IMODE(os.fstat(stage_fd).st_mode)
+                        if mode in (0o500,0o700):
+                            check_stage(names[0],mode)
+                            if mode==0o700:os.fchmod(stage_fd,0o500)
+                            check_stage(names[0],0o500);os.fsync(stage_fd)
+                except (OSError,ValueError):pass
+            if retiring:
+                try:
+                    check_parent()
+                    if absent(marker.name):check_marker(create_marker())
+                    else:os.fsync(packages_fd)
+                except (OSError,ValueError):pass
+            raise
+    finally:os.close(stage_fd)
+
+
 def verify_generation(folder):
     private_dir(folder,0o500)
     manifest=strict_json(private_file(folder/"manifest.json",2*1024*1024,0o400))

@@ -341,7 +341,7 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                 meta,_=pkg.parse_artifact(raw_artifact,artifact_sha256,revision);need(meta["version"]==pkg.VERSION)
                 new=packages/uuid.uuid4().hex;staging=packages/(".pending-"+new.name);staging.mkdir(mode=0o700)
                 pkg.populate(staging,raw_artifact,artifact_sha256,revision);pkg.package_selfcheck(staging,home)
-                staging.rename(new);pkg.sync_dir(packages)
+                pkg.publish_generation(package_fd,staging,new,artifact_sha256,revision)
                 verified=pkg.verify_generation(new)
                 need(verified["version"]==pkg.VERSION and verified["artifact_sha256"]==artifact_sha256 and verified["revision"]==revision)
                 helper=new/"resource_registration_recovery.py"
