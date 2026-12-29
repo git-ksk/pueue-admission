@@ -191,6 +191,13 @@ jobs:
               shasum -a 256 --check -
           )
           chmod 700 "$lab/pueue" "$lab/pueued"
+          # Package lifecycle creates its own disposable native queue and
+          # private fixture HOME; diagnose staging/switch failures early.
+          mkdir -m 700 "$lab/package-home" "$lab/package-home/.local" \
+            "$lab/package-home/.local/bin" "$lab/package-home/.local/state" \
+            "$lab/package-home/Library" "$lab/package-home/Library/Logs"
+          HOME="$lab/package-home" "$py" -B tools/native-pueue-package.py --repo "$PWD" \
+            --pueue "$lab/pueue" --pueued "$lab/pueued" --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
           mkdir -m 700 "$lab/cooperative-home" "$lab/cooperative-home/.local" \
             "$lab/cooperative-home/.local/bin" "$lab/cooperative-home/.local/state" \
             "$lab/cooperative-home/Library" "$lab/cooperative-home/Library/Logs"
@@ -200,8 +207,6 @@ jobs:
           done
           HOME="$lab/cooperative-home" "$lab/venv/bin/python" -B tools/native-pueue-owned-helper.py \
             --pueue "$lab/pueue" --pueued "$lab/pueued" --cooperative
-          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-package.py --repo "$PWD" \
-            --pueue "$lab/pueue" --pueued "$lab/pueued" --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
           HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-compatible-upgrade.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
             --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
             --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"

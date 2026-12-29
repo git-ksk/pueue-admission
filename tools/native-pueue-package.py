@@ -210,8 +210,61 @@ def scenario(q,artifact,sha,revision,repo):
     guarded(q,home,upgrade) # never implicitly ignore a prior interrupted operation
     pending_stages[0].rmdir() # explicit cleanup of our empty synthetic stage only
     original_replace=Path.replace
+    switch_probe={"stage":"before_upgrade","exception":None,"interrupt_reached":False,
+                  "selfcheck_returncode":None,"selfcheck_output_verified":None,
+                  "selfcheck_error_class":None}
+    # Trace the real calls only in this one synthetic pre-switch fault case.
+    # No raw exception text, child output, path, environment or identity is emitted.
+    def fixed_exception(err):
+        name=type(err).__name__
+        return name if name in {"OSError","PermissionError","FileNotFoundError","ValueError",
+                                "RuntimeError","ImportError","ModuleNotFoundError",
+                                "TimeoutExpired","CalledProcessError","UnicodeDecodeError"} else "other"
+    def checked_call(stage,fn,*args,**kwargs):
+        switch_probe.update(stage=stage+"_entered",exception=None)
+        try:result=fn(*args,**kwargs)
+        except Exception as err:
+            switch_probe["exception"]=fixed_exception(err)
+            raise
+        switch_probe["stage"]=stage+"_completed"
+        return result
+    original_populate=pkg.populate
+    original_selfcheck=pkg.package_selfcheck
+    original_verify=install.verify
+    original_run=subprocess.run
+    def observe_populate(*args,**kwargs):
+        return checked_call("populate",original_populate,*args,**kwargs)
+    def observe_selfcheck(folder,home):
+        stage="staging_selfcheck" if folder.name.startswith(".pending-") else "selected_selfcheck"
+        switch_probe.update(selfcheck_returncode=None,selfcheck_output_verified=None,selfcheck_error_class=None)
+        def observe_run(*args,**kwargs):
+            result=original_run(*args,**kwargs)
+            switch_probe["selfcheck_returncode"]=result.returncode
+            switch_probe["selfcheck_output_verified"]=result.stdout.startswith(b"Verified isolated dependencies:")
+            # Classify the final traceback line only against a fixed allowlist.
+            raw=result.stderr
+            if raw and len(raw)<=65536:
+                last=raw.rstrip().splitlines()[-1] if raw.strip() else b""
+                label=last.partition(b":")[0]
+                allowed={b"ValueError",b"ImportError",b"ModuleNotFoundError",b"OSError",
+                         b"PermissionError",b"FileNotFoundError",b"RuntimeError",b"AttributeError",
+                         b"TypeError",b"UnicodeDecodeError",b"AssertionError"}
+                switch_probe["selfcheck_error_class"]=label.decode("ascii") if label in allowed else "other"
+            elif raw:switch_probe["selfcheck_error_class"]="other"
+            return result
+        with patch.object(pkg.subprocess,"run",observe_run):
+            return checked_call(stage,original_selfcheck,folder,home)
+    def observe_verify(folder):
+        return checked_call("legacy_verify" if folder==legacy else "selected_verify",original_verify,folder)
+    def observe_upgrade():
+        try:return upgrade()
+        except Exception as err:
+            switch_probe["exception"]=fixed_exception(err)
+            raise
     def interrupt_switch(self,target):
-        if self.name.startswith(".switch-"):raise OSError("synthetic pre-switch interruption")
+        if self.name.startswith(".switch-"):
+            switch_probe.update(stage="interrupt_switch",exception="OSError",interrupt_reached=True)
+            raise OSError("synthetic pre-switch interruption")
         return original_replace(self,target)
     def checked_switch_cleanup(expect_marker=True):
         switches=list(local.glob(".switch-*"))
@@ -227,8 +280,15 @@ def scenario(q,artifact,sha,revision,repo):
             marker.unlink()
         else:require(not marker.exists(),"unexpected switch commit marker")
         switches[0].unlink();pkg.sync_dir(local)
-    with patch.object(Path,"replace",interrupt_switch):
-        guarded(q,home,upgrade)
+    try:
+        with (patch.object(Path,"replace",interrupt_switch),patch.object(pkg,"populate",observe_populate),
+              patch.object(pkg,"package_selfcheck",observe_selfcheck),patch.object(install,"verify",observe_verify)):
+            guarded(q,home,observe_upgrade)
+        require(switch_probe["interrupt_reached"],"synthetic pre-switch fault was not reached")
+    except Exception:
+        print("PACKAGE_PRE_SWITCH_HOLD "+json.dumps(switch_probe,sort_keys=True),flush=True)
+        raise
+    print("PACKAGE_PRE_SWITCH_REACHED "+json.dumps(switch_probe,sort_keys=True),flush=True)
     guarded(q,home,upgrade)
     checked_switch_cleanup()
     # A config/state authority change during package preparation must

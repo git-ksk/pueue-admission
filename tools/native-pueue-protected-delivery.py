@@ -366,19 +366,43 @@ def fixture_headroom():
     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):return {"headroom":"unavailable"}
 
 def legacy_guard_preflight(q,cwd):
-    # The hosted macOS arm64 standard runner has nominal 14 GB storage.
-    # This synthetic sleeper/true needs only the actual default 10 GiB
-    # conservation floor. Refuse if the real Guard cannot admit even that.
-    try:
-        result=subprocess.run([PYTHON,"-B",str(REPO/"resource-guard"),"--min-free-gib",str(LEGACY_PHYSICAL_FLOOR_GIB),"check"],
-                               cwd=cwd,env=q.env,capture_output=True,timeout=12)
-    except (OSError,subprocess.SubprocessError):
-        print("LEGACY_FIXTURE_HOLD "+json.dumps({"stage":"physical_preflight","exit":None,
-              "guard_denials":["resource preflight unavailable"],**fixture_headroom()},sort_keys=True),flush=True)
-        raise RuntimeError("legacy synthetic fixture physical Guard unavailable") from None
-    if result.returncode:
+    # Wait only on the exact sustained-load refusal before any raw fixture
+    # is enqueued. A real successful Guard is still required, and the worker
+    # repeats its unchanged real Guard. No retry of a native job is allowed.
+    deadline=time.monotonic()+120
+    waits=0
+    while True:
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            print("LEGACY_FIXTURE_HOLD "+json.dumps({"stage":"physical_preflight",
+                  "guard_denials":["sustained high load"],"wait_exhausted":True,
+                  "waits":waits,**fixture_headroom()},sort_keys=True),flush=True)
+            raise RuntimeError("legacy synthetic fixture physical Guard wait expired")
+        try:
+            result=subprocess.run([PYTHON,"-B",str(REPO/"resource-guard"),"--min-free-gib",str(LEGACY_PHYSICAL_FLOOR_GIB),"check"],
+                                   cwd=cwd,env=q.env,capture_output=True,timeout=min(12,remaining))
+        except (OSError,subprocess.SubprocessError):
+            print("LEGACY_FIXTURE_HOLD "+json.dumps({"stage":"physical_preflight","exit":None,
+                  "guard_denials":["resource preflight unavailable"],"waits":waits,
+                  **fixture_headroom()},sort_keys=True),flush=True)
+            raise RuntimeError("legacy synthetic fixture physical Guard unavailable") from None
+        if result.returncode==0 and time.monotonic()<deadline:
+            if waits:print("LEGACY_FIXTURE_GUARD_READY "+json.dumps({"waits":waits}),flush=True)
+            return
+        raw=result.stdout+result.stderr
+        blocks=[line for line in raw.splitlines() if line.startswith(b"BLOCK:")]
+        # Unknown/multiple/mixed denials, timeouts and other exits never wait.
+        if (result.returncode==75 and blocks==[b"BLOCK: sustained high load"]
+                and time.monotonic()<deadline):
+            waits+=1
+            if waits==1:
+                print("LEGACY_FIXTURE_GUARD_WAIT "+json.dumps({"stage":"physical_preflight",
+                      "guard_denials":["sustained high load"],**fixture_headroom()},sort_keys=True),flush=True)
+            time.sleep(min(5,max(0,deadline-time.monotonic())))
+            continue
         print("LEGACY_FIXTURE_HOLD "+json.dumps({"stage":"physical_preflight","exit":result.returncode,
-              "guard_denials":guard_denials(result.stdout+result.stderr),**fixture_headroom()},sort_keys=True),flush=True)
+              "guard_denials":guard_denials(raw),"wait_exhausted":time.monotonic()>=deadline,
+              "waits":waits,**fixture_headroom()},sort_keys=True),flush=True)
         raise RuntimeError("legacy synthetic fixture physical Guard held")
 
 def await_legacy_primary(q,ident,legacy):
