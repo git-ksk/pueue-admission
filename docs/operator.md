@@ -513,15 +513,14 @@ result between native task identities or generations. This is an isolated accept
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
 
 
-## Compatible protected package update (v0.1.3 candidate)
+## Compatible protected package update (v0.1.4 candidate)
 
 Ordinary upgrade, rollback and uninstall still refuse protected state. The
 separate `install.py upgrade-protected-compatible` action is deliberately
-limited to a verified v0.1.2 package with the host route and an exact
-v0.1.3 artifact after its release/acceptance gates. The previous v0.1.2
-candidate supported the verified post-release v0.1.1 host-route package as
-its upgrade source; v0.1.3 retains the validated historical v0.1.1 reader,
-but does not authorize a direct v0.1.1 → v0.1.3 compatible update. It is not
+limited to a verified v0.1.3 package with the host route and an exact
+v0.1.4 artifact after its release/acceptance gates. The validated historical
+v0.1.1 and v0.1.2 inventory readers are retained, but a direct older-source
+upgrade to v0.1.4 is not authorized. It is not
 a general migration, a queue reset, or a method for changing custody,
 configuration, worker wire, or the daemon.
 Unknown/raw native history, even fixed-maintenance history, maintenance

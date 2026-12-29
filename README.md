@@ -2,9 +2,9 @@
 
 Resource-aware admission control for local development and coding agents, built on [Pueue](https://github.com/Nukesor/pueue).
 
-**v0.1.3 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
+**v0.1.4 candidate · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
-The v0.1.3 release notes follow the published v0.1.2 acceptance: opt-in cooperative helper lifecycle (#61), bounded two-sample orphan recovery (#67), protected task observation (#68), bounded registration index (#69), atomic state publication (#70), bounded cooperative startup phases (#71), and bounded protected dispatch with exact pre-release intent recovery (#73). Unverified third-party detached processes still HOLD. Inactive package publication now re-seals and verifies a generation before activation, including on Darwin where renaming a read-only directory can fail. These source notes do not establish publication or a live update; the exact published tag and verified assets are recorded in GitHub Releases.
+The v0.1.4 candidate addresses bounded capacity recovery, shared status/telemetry observations, queue timing and strict receipt examples, parked defer diagnostics, protected batch status, and committed registration retirement (#75–#80, #82, #84). Its supported compatible-update source is the exact published v0.1.3 package. See [the acceptance boundary](docs/releasing.md#v014-acceptance-and-publication-boundary); candidate source does not establish publication or a live update. Earlier release notes remain in the [changelog](CHANGELOG.md).
 
 ## Architecture
 

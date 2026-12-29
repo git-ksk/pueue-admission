@@ -159,6 +159,19 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((self.manager/".local/bin").resolve(),self.old)
         self.assertFalse(self.progress.exists())
 
+    def test_historical_full_reader_is_not_a_direct_upgrade_source(self):
+        self.configure(pending=False)
+        prior_verify=pkg.verify_generation.side_effect
+        def historical_manifest(generation):
+            row=prior_verify(generation)
+            if generation==self.old:row={**row,"version":pkg.HISTORICAL_FULL_VERSION}
+            return row
+        with patch.object(pkg,"verify_generation",side_effect=historical_manifest),self.assertRaises(ValueError):
+            self.phase("switch")
+        self.assertEqual(self.selector.read_bytes(),self.old_selection)
+        self.assertEqual((self.manager/".local/bin").resolve(),self.old)
+        self.assertFalse(self.progress.exists())
+
     def test_interrupted_actor_write_stays_closed(self):
         self.configure(pending=False)
         normal=update.replace_file
