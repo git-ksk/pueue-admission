@@ -1,5 +1,5 @@
 """Local cooperative admission and supervised job lifetime. No project dependency."""
-import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat,sys
+import contextlib,fcntl,json,os,pathlib,signal,subprocess,time,shlex,stat,sys,uuid
 import resource_config as rc
 from resource_platform import MacOSPlatform, ProbeError
 
@@ -27,6 +27,7 @@ START=S/'resource-start.lock'; HEAVY=S/'resource-heavy-slot.lock'; EXTRA=S/'reso
 GROUPS=('heavy','default','opportunistic')
 class Deferred(Exception):pass
 class LockBusy(Deferred):pass
+class AtomicStateWriteHeld(OSError):pass
 
 # Explicit activation: source fixture or owner-selected installed endpoint.
 SOURCE_DELIVERY=None
@@ -168,6 +169,18 @@ def state(*,env=None,timeout=10):
     if not isinstance(result,dict) or not isinstance(result.get('tasks'),dict):
         raise Deferred('invalid native queue snapshot')
     return result
+def state_locked(gate):
+    # Reuse the existing protected scope for ONE Gate-held worker read.
+    # The view closes before returning, including on any observation error.
+    transport=SOURCE_DELIVERY;scope=getattr(transport,'dispatch_read_scope',None)
+    if scope is None:
+        if INSTALLED and transport is not None:raise Deferred('protected queue observation unavailable')
+        return state()
+    if gate is None or getattr(gate,'fd',None) is None:raise Deferred('protected queue observation unavailable')
+    try:
+        with scope(gate):return state()
+    except (RuntimeError,OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,subprocess.SubprocessError):
+        raise Deferred('protected queue observation unavailable') from None
 def active(t):return any(x in t['status'] for x in ('Running','Paused'))
 def valid(s):return all(s.get('groups',{}).get(g,{}).get('parallel_tasks')==1 for g in GROUPS)
 def words(t):
@@ -247,11 +260,90 @@ def primary(s,k,created,cwd):
 def refuse(msg):
     print('RESULT DEFERRED: '+str(msg),flush=True);return 75
 def lease_path(slot):return S/('resource-'+slot+'-lease.json')
+def _state_file_id(st):
+    return st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink
+
+def _state_file_version(st):
+    return (*_state_file_id(st),st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+def _state_file_safe(st):
+    return (stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid()
+            and st.st_nlink==1 and stat.S_IMODE(st.st_mode) in (0o400,0o600))
+
 def write_lease(path,obj):
-    tmp=path.with_suffix('.tmp')
-    fd=os.open(tmp,os.O_CREAT|os.O_TRUNC|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,'w') as f:json.dump(obj,f);f.flush();os.fsync(f.fileno())
-    os.replace(tmp,path)
+    """Publish owner state atomically; never truncate or adopt a stale temp."""
+    path=pathlib.Path(path)
+    parent=fd=None;temp=None;owned=None;published=False
+    try:
+        parent=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        st=os.fstat(parent)
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid()
+                or st.st_mode&0o022):
+            raise AtomicStateWriteHeld('atomic state directory unavailable')
+        directory=(st.st_dev,st.st_ino,st.st_uid,st.st_mode)
+        def check_directory():
+            st=path.parent.lstat()
+            if (st.st_dev,st.st_ino,st.st_uid,st.st_mode)!=directory:
+                raise AtomicStateWriteHeld('atomic state directory changed')
+        def named(name):
+            return os.stat(name,dir_fd=parent,follow_symlinks=False)
+        def destination():
+            try:current=named(path.name)
+            except FileNotFoundError:return None
+            if not _state_file_safe(current):
+                raise AtomicStateWriteHeld('atomic state destination unavailable')
+            return _state_file_version(current)
+        check_directory();old=destination()
+        temp='.resource-state-write-'+uuid.uuid4().hex+'.tmp'
+        # The existing filename (including historical fixed .tmp files) is
+        # never adopted. A collision fails instead of selecting or truncating
+        # an unknown inode.
+        fd=os.open(temp,os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_WRONLY,
+                   0o600,dir_fd=parent)
+        st=os.fstat(fd)
+        if not _state_file_safe(st) or stat.S_IMODE(st.st_mode)!=0o600:
+            raise AtomicStateWriteHeld('atomic state temporary unavailable')
+        owned=_state_file_id(st)
+        if _state_file_id(named(temp))!=owned:
+            raise AtomicStateWriteHeld('atomic state temporary changed')
+        with os.fdopen(fd,'w',closefd=False) as stream:
+            json.dump(obj,stream);stream.flush();os.fsync(stream.fileno())
+            st=os.fstat(stream.fileno())
+            if (_state_file_id(st)!=owned or _state_file_version(named(temp))!=_state_file_version(st)):
+                raise AtomicStateWriteHeld('atomic state temporary changed')
+            check_directory()
+            if destination()!=old:
+                raise AtomicStateWriteHeld('atomic state destination changed')
+            # All publication is relative to the same held directory.
+            # Cooperating writers retain their existing serialization gates.
+            os.replace(temp,path.name,src_dir_fd=parent,dst_dir_fd=parent)
+            published=True
+            os.fsync(parent)
+            current=named(path.name)
+            # Rename may update ctime; preserve inode, mode, size and mtime.
+            if (_state_file_id(current)!=owned or current.st_size!=st.st_size
+                    or current.st_mtime_ns!=st.st_mtime_ns):
+                raise AtomicStateWriteHeld('atomic state publication uncertain')
+            check_directory()
+    except (OSError,ValueError,TypeError,RecursionError,KeyboardInterrupt):
+        # A failure after replace may be a committed record with uncertain
+        # durability; never restore an old image or report successful commit.
+        raise AtomicStateWriteHeld('atomic state write unavailable; inspect before retry') from None
+    finally:
+        if parent is not None and owned is not None and not published:
+            # Only this call's exact newly-created inode is eligible for
+            # cleanup. Do not remove a replacement, hardlink or stale entry.
+            try:
+                if _state_file_id(os.stat(temp,dir_fd=parent,follow_symlinks=False))==owned:
+                    os.unlink(temp,dir_fd=parent)
+                    # An unlinked unique temporary need not be durable: if
+                    # resurrected on reboot it is never adopted as a record.
+                    # Do not add a blocking sync after a failed/timed-out write.
+            except OSError:pass
+        for handle in (fd,parent):
+            if handle is not None:
+                try:os.close(handle)
+                except OSError:pass
 def sync_directory(path):
     fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:os.fsync(fd)
@@ -300,14 +392,19 @@ def owned_snapshot(rows,pgid,known,known_groups,leader_birth=None):
         if rows[pid][1]>1:known_groups.add(rows[pid][1])
     return tracked(rows,pgid,known,known_groups)
 
-def cleanup_owned(child,known,known_groups,leader_birth=None,on_reap=None):
+def cleanup_owned(child,known,known_groups,leader_birth=None,on_reap=None,on_observe=None):
     """Bounded cleanup of the unreaped direct child; all other survivors fence."""
     def record(code):
         if code is not None and on_reap is not None:on_reap(code)
         return code
     def poll():return record(child.poll())
+    def sample():
+        rows=proc_table()
+        live=owned_snapshot(rows,child.pid,known,known_groups,leader_birth)
+        if on_observe is not None:on_observe(rows)
+        return live
     for sig,seconds in ((signal.SIGTERM,3),(signal.SIGKILL,3)):
-        try:owned_snapshot(proc_table(),child.pid,known,known_groups,leader_birth)
+        try:sample()
         except (OSError,ValueError,subprocess.SubprocessError,Deferred):pass
         # No numeric PID/PGID from a process snapshot carries atomic signal
         # authority. Only this supervisor reaps its actual Popen child.
@@ -317,13 +414,13 @@ def cleanup_owned(child,known,known_groups,leader_birth=None,on_reap=None):
         deadline=time.monotonic()+seconds
         while time.monotonic()<deadline:
             try:
-                live=owned_snapshot(proc_table(),child.pid,known,known_groups,leader_birth)
+                live=sample()
                 if poll() is not None and not live:return True
             except (OSError,ValueError,subprocess.SubprocessError,Deferred):pass
             time.sleep(.2)
     try:record(child.wait(timeout=1))
     except subprocess.TimeoutExpired:pass
-    try:return poll() is not None and not owned_snapshot(proc_table(),child.pid,known,known_groups,leader_birth)
+    try:return poll() is not None and not sample()
     except (OSError,ValueError,subprocess.SubprocessError,Deferred):return False
 
 def state_names():
@@ -430,20 +527,20 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         raise Deferred('invalid protected extra-slot supervision')
     import resource_owned_helper as helper_protocol
     split_helper=helper_protocol.split(cmd,B/"resource-owned-helper")
-    helper_command=None
+    helper_command=None;helper_kind=helper_protocol.PROTOCOL
     if split_helper is not None:
         if (SOURCE_DELIVERY is None or payload_identity is None or exec_env is None
                 or not slot.startswith("v2-") or protected_parallel or review_profile is not None
                 or not callable(recheck_payload_identity) or admitted_leases is None):
             raise Deferred("owned helper requires protected v2 supervision")
-        helper_command,cmd=split_helper
+        helper_command,cmd,helper_kind=split_helper
     path=lease_path(slot);check_lease(slot)
     interrupted=[None];old={}
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
         old[sig]=signal.signal(sig,lambda s,f:interrupted.__setitem__(0,s))
     child=None;known={};known_groups=set();saved={};phase='running';health_fd=None
     attempt=None;recorded_exit=None;outcome_failed=False
-    guardian=None;helper_intent=False
+    guardian=None;helper_intent=False;start=None
     def unhealthy():
         nonlocal health_fd
         if health_fd is not None:
@@ -471,10 +568,21 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         if outcome_failed:raise Deferred('payload outcome persistence uncertain')
         return code
 
+    def mark_scope(rows):
+        if (helper_kind==helper_protocol.COOPERATIVE_PROTOCOL and start is not None
+                and helper_protocol.unexpected_scope(start,rows)):
+            base['cooperative_scope_uncertain']=True
+        return base.get('cooperative_scope_uncertain') is True
+
     def observe():
         if guardian is not None:guardian.poll()
         groups_before=len(known_groups)
         rows=proc_table();live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'))
+        if mark_scope(rows):
+            write_lease(path,{**base,'phase':'unresolved','pgid':child.pid,'remaining':live,
+                              'known':known,'known_groups':sorted(known_groups)})
+            sync_directory(path.parent)
+            raise Deferred('cooperative worker scope uncertain')
         if live!=saved or len(known_groups)!=groups_before:
             saved.clear();saved.update(live)
             write_lease(path,{**base,'phase':phase,'pgid':child.pid,'observed':live,'known':known,'known_groups':sorted(known_groups)})
@@ -523,11 +631,11 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                 ensure_current_config()
                 final_admission(path,admitted_leases)
                 if interrupted[0]:path.unlink();return refuse('interrupted before start')
-                base['owned_helper_protocol']=helper_protocol.PROTOCOL
+                base['owned_helper_protocol']=helper_kind
                 helper_intent=True
                 write_lease(path,base);sync_directory(path.parent)
-                helper_protocol.prepare(S,attempt)
-            guardian=helper_protocol.Guardian(S,attempt)
+                helper_protocol.prepare(S,attempt,helper_kind)
+            guardian=helper_protocol.Guardian(S,attempt,helper_kind)
             def before_helper():
                 if interrupted[0]:raise Deferred('interrupted before helper start')
                 recheck_payload_identity()
@@ -536,6 +644,9 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             known.update({start['guardian_pid']:start['guardian_birth'],
                           start['child_pid']:start['child_birth']})
             known_groups.update((start['guardian_pid'],start['child_pgid']))
+            if helper_kind==helper_protocol.COOPERATIVE_PROTOCOL:
+                known[start['worker_pid']]=start['worker_birth']
+                known_groups.add(start['worker_pgid'])
             write_lease(path,{**base,'known':known,'known_groups':sorted(known_groups)})
             sync_directory(path.parent)
             # Same managed attempt, never a second claim. This potentially
@@ -545,6 +656,10 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             ensure_current_config()
             rows=final_admission(path,admitted_leases)
             if helper_intent:
+                if mark_scope(rows):
+                    write_lease(path,{**base,'known':known,'known_groups':sorted(known_groups)})
+                    sync_directory(path.parent)
+                    raise Deferred('cooperative worker scope uncertain before payload')
                 if interrupted[0] or not guardian.alive(start,rows):
                     raise Deferred('owned helper no longer live before payload start')
             elif interrupted[0]:path.unlink();return refuse('interrupted before start')
@@ -552,6 +667,11 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             if diagnostic_capture is not None:diagnostic_capture.launched()
         rows=proc_table();row=rows.get(child.pid);base['leader_birth']=row[2] if row else None
         live=owned_snapshot(rows,child.pid,known,known_groups,base.get('leader_birth'));saved.update(live)
+        if mark_scope(rows):
+            write_lease(path,{**base,'phase':'unresolved','pgid':child.pid,'remaining':live,
+                              'known':known,'known_groups':sorted(known_groups)})
+            sync_directory(path.parent)
+            raise Deferred('cooperative worker scope uncertain after payload spawn')
         write_lease(path,{**base,'phase':'running','pgid':child.pid,'observed':live,'known':known,'known_groups':sorted(known_groups)})
         gate.close()
         reason=None;code=None;last=0
@@ -582,9 +702,11 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                       'known':known,'known_groups':sorted(known_groups)}
             with cleanup_fence(slot,stopping):
                 if guardian is not None:guardian.close()
-                clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+                clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap,
+                                    on_observe=mark_scope if helper_kind==helper_protocol.COOPERATIVE_PROTOCOL else None)
                 if guardian is not None and guardian.completed() is None:clean=False
-                transition_lease(path,{**stopping,'phase':'stopping' if clean and not outcome_failed else 'unresolved',
+                if base.get('cooperative_scope_uncertain'):clean=False
+                transition_lease(path,{**stopping,**base,'phase':'stopping' if clean and not outcome_failed else 'unresolved',
                                        'remaining':known,'known_groups':sorted(known_groups)},gate)
             if not clean or outcome_failed:
                 print('RESULT INTERRUPTED: cleanup uncertain; lease retained',flush=True);return 75
@@ -593,6 +715,19 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
             transition_lease(path,{**base,'pgid':child.pid,'remaining':live,'known':known,'known_groups':sorted(known_groups),'phase':'unresolved'},gate)
             print('RESULT INTERRUPTED: managed descendants remain; lease retained',flush=True);return 75
         with Gate(wait=30):
+            if helper_kind==helper_protocol.COOPERATIVE_PROTOCOL:
+                ids=set(known)|{child.pid,start['guardian_pid'],start['child_pid'],start['worker_pid']}
+                groups=set(known_groups)|ids
+                def absent():
+                    rows=proc_table()
+                    return not mark_scope(rows) and bool(rows) and not any(pid in ids or row[0] in ids or row[1] in groups
+                                                  for pid,row in rows.items())
+                if not absent() or not absent():
+                    write_lease(path,{**base,'phase':'unresolved','pgid':child.pid,'remaining':known,
+                                      'known':known,'known_groups':sorted(known_groups)})
+                    sync_directory(path.parent)
+                    print('RESULT INTERRUPTED: cooperative absence uncertain; lease retained',flush=True)
+                    return 75
             if not reason and final_check:reason=final_check()
             if interrupted[0] and not reason:reason='signal '+str(interrupted[0])
             path.unlink()
@@ -601,8 +736,11 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
         rc=child.returncode
         print('RESULT '+('COMPLETED' if rc==0 else 'FAILED')+' child_exit='+str(rc),flush=True)
         return rc if rc>=0 else 128-rc
-    except BaseException:
+    except BaseException as exc:
         if child is None:
+            if isinstance(exc,AtomicStateWriteHeld):
+                print('RESULT INTERRUPTED: state write uncertain; lease retained if present',flush=True)
+                return 75
             if helper_intent:
                 # Guardian may have been spawned; retain the durable starting
                 # fence and intent even if the subsequent payload never began.
@@ -626,8 +764,10 @@ def supervise(cmd,slot,fd,gate,monitor=None,task=None,created=None,final_check=N
                 except (OSError,Deferred):pass
             gate.close()
             if guardian is not None:guardian.close()
-            clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap)
+            clean=cleanup_owned(child,known,known_groups,base.get('leader_birth'),on_reap=record_reap,
+                                    on_observe=mark_scope if helper_kind==helper_protocol.COOPERATIVE_PROTOCOL else None)
             if guardian is not None and guardian.completed() is None:clean=False
+            if base.get('cooperative_scope_uncertain'):clean=False
             try:emergency_fence(slot,{**base,'pgid':child.pid,'known':known,'known_groups':sorted(known_groups),'cleanup_observed':clean})
             except (OSError,ValueError,Deferred):pass
             try:

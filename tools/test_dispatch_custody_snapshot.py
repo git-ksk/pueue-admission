@@ -213,13 +213,14 @@ class SnapshotTests(unittest.TestCase):
             with self.subTest(parked=parked):
                 t=self.transport();observations=[]
                 self.p.locked=False
-                def recovery():
+                def recovery(gate):
+                    self.assertIsNotNone(gate.fd)
                     self.assertIsNone(t._dispatch_custody)
                     observations.append("recovery")
-                def snapshot(records):
-                    self.assertIsNotNone(t._dispatch_custody)
+                def inspect(transport,gate,controller,records,deadline,report):
+                    self.assertIs(transport,t)
+                    self.assertIsNone(t._dispatch_custody)
                     observations.append("inspect")
-                    return {"tasks":{}}
                 records={"1":{"phase":"parked"}} if parked else {}
                 with patch.object(rt,"SOURCE_DELIVERY",t),patch.object(rt,"lock"), \
                      patch.object(rt,"Gate"),patch.object(rt,"ensure_current_config"), \
@@ -228,7 +229,7 @@ class SnapshotTests(unittest.TestCase):
                      patch.object(park,"tick_budget"),patch.object(park,"journal_exists",return_value=False), \
                      patch.object(park.markers,"present",return_value=False),patch.object(park,"read",return_value=records), \
                      patch.object(park.recovery,"recover_locked",side_effect=recovery), \
-                     patch.object(park,"reconciled_snapshot",side_effect=snapshot):
+                     patch.object(park,"_protected_tick",side_effect=inspect):
                     self.assertIsNone(park.tick())
                 self.assertEqual(observations,["recovery","inspect"] if parked else ["recovery"])
                 self.assertIsNone(t._dispatch_custody)
@@ -239,6 +240,30 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsNone(dispatch.dispatch_once(state,records,[],(40,1,(1,1)),
             self.fail,self.fail,refresh=lambda:state,recheck=lambda _:"2",report=reasons.append))
         self.assertEqual(reasons,["admission-changed"])
+
+    def test_worker_locked_snapshot_keeps_legacy_fallback_and_normalizes_scope_errors(self):
+        for transport,installed in ((None,False),(object(),False),(object(),True)):
+            with self.subTest(installed=installed,transport=transport):
+                with patch.object(rt,"SOURCE_DELIVERY",transport),patch.object(rt,"INSTALLED",installed), \
+                     patch.object(rt,"state",return_value={"tasks":{}}) as state:
+                    if installed:
+                        with self.assertRaises(rt.Deferred):rt.state_locked(self.gate)
+                        state.assert_not_called()
+                    else:
+                        self.assertEqual(rt.state_locked(self.gate),{"tasks":{}})
+                        state.assert_called_once_with()
+        t=self.transport()
+        with patch.object(rt,"SOURCE_DELIVERY",t):
+            self.gate.fd=None
+            for gate in (None,self.gate,object()):
+                with patch.object(rt,"state") as state,self.assertRaisesRegex(rt.Deferred,"protected queue observation unavailable"):
+                    rt.state_locked(gate)
+                state.assert_not_called()
+            self.gate.fd=1
+            with patch.object(rt,"state",side_effect=RecursionError("secret=fixture")), \
+                 self.assertRaisesRegex(rt.Deferred,"^protected queue observation unavailable$"):
+                rt.state_locked(self.gate)
+            self.assertIsNone(t._dispatch_custody)
 
     def test_worker_claim_refuses_any_accidental_cached_view(self):
         t=self.transport()

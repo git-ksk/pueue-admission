@@ -9,8 +9,9 @@ def fingerprint(task):
     if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.fingerprint(task)
     return ad.command_digest(task)
 
-def record_state(rec,t):
-    if rec.get('phase')!='parked' or rec.get('version')!=2 or not rt.identity(t) or rec.get('fingerprint')!=fingerprint(t):return 'changed'
+def record_state(rec,t,*,digest=None):
+    digest=digest or fingerprint
+    if rec.get('phase')!='parked' or rec.get('version')!=2 or not rt.identity(t) or rec.get('fingerprint')!=digest(t):return 'changed'
     status=t.get('status',{});words=rt.words(t)
     try:
         idx=words.index('--'); opts=words[2:idx]; opt=opts.index('--parked')
@@ -27,10 +28,10 @@ def record_state(rec,t):
     if not rt.config_options_current(opts):return 'stale'
     return 'eligible' if ad.task_info(t) else 'changed'
 
-def eligible_record(rec,t):
-    return record_state(rec,t)=='eligible'
+def eligible_record(rec,t,*,digest=None):
+    return (record_state(rec,t) if digest is None else record_state(rec,t,digest=digest))=='eligible'
 
-def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None):
+def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None,*,digest=None):
     """Select one eligible task per scan. Admission is repeated by its worker.
     A queued or starting task consumes its group reservation. Age ordering provides
     opportunistic backfill, not a promised start time or starvation freedom.
@@ -44,7 +45,7 @@ def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None):
         if record.get('phase')=='dispatching':return none('authority-hold')
         if record.get('phase')=='dispatched':
             task=s['tasks'].get(key)
-            if not task or record.get('fingerprint')!=fingerprint(task):return none('authority-hold')
+            if not task or record.get('fingerprint')!=(digest or fingerprint)(task):return none('authority-hold')
             status=task.get('status')
             if (not isinstance(status,dict) or len(status)!=1
                     or not set(status)<= {'Queued','Running','Done'}):return none('authority-hold')
@@ -60,7 +61,7 @@ def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None):
     for i,rec in ordered:
         younger-=rec.get('phase') in ('dispatching','dispatched')
         t=tasks.get(i)
-        if not t or not eligible_record(rec,t):continue
+        if not t or not (eligible_record(rec,t) if digest is None else eligible_record(rec,t,digest=digest)):continue
         kind,token,disk,floor=ad.task_info(t);g=t['group']
         try:
             if g in blocked_groups or counts[g]>=s['groups'][g]['parallel_tasks']:

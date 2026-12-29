@@ -177,7 +177,8 @@ class Release(unittest.TestCase):
             index = state / "resource-registration-index.json"
             with patch.object(rt, "INSTALLED", True), patch.object(park, "ROOT", root), patch.object(park, "INDEX", index):
                 self.assertEqual(park.read(), {})
-                record = {"id": "1", "phase": "parked", "created": 1, "request_id": "unique"}
+                record = {"id": "1", "phase": "parked", "created": 1, "request_id": "unique",
+                          "request_hash": "b"*64, "token": "a"*32, "fingerprint": "c"*64}
                 park.save("1", record)
                 rt.write_lease(index, park.registration_index({"1": record}))
                 self.assertEqual(park.read()["1"], record)
@@ -251,7 +252,7 @@ class Release(unittest.TestCase):
                             archive(entries,link=member)):
                     with self.assertRaises(ValueError):pkg.parse_artifact(bad,pkg.digest(bad),revision)
             previous={n:sources[n] for n in pkg.RELEASED_SOURCE_FILES}
-            previous_meta={**metadata,"version":pkg.PREVIOUS_VERSION,"source":pkg.source_record(previous)}
+            previous_meta={**metadata,"version":pkg.LEGACY_VERSION,"source":pkg.source_record(previous)}
             previous_entries={"package.json":pkg.canonical(previous_meta),
                               **{"source/"+n:v for n,v in previous.items()},
                               **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}}
@@ -263,16 +264,28 @@ class Release(unittest.TestCase):
                                         "resource_compatible_upgrade.py","resource_registration_recovery.py"})
             self.assertFalse(additions.intersection(old_result))
             migrated={n:sources[n] for n in pkg.PREVIOUS_ROUTE_SOURCE_FILES}
-            migrated_meta={**metadata,"version":pkg.PREVIOUS_VERSION,"source":pkg.source_record(migrated)}
+            migrated_meta={**metadata,"version":pkg.LEGACY_VERSION,"source":pkg.source_record(migrated)}
             migrated_entries={"package.json":pkg.canonical(migrated_meta),**{"source/"+n:v for n,v in migrated.items()},
                               **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}}
             old_migrated=archive(migrated_entries)
             old_meta,old_files=pkg.parse_artifact(old_migrated,pkg.digest(old_migrated),revision)
-            self.assertEqual(old_meta["version"],pkg.PREVIOUS_VERSION)
+            self.assertEqual(old_meta["version"],pkg.LEGACY_VERSION)
             self.assertNotIn("resource_compatible_upgrade.py",old_files)
-            # Never accept mislabeled current/old inventory pairs.
+            # The complete v0.1.2 and v0.1.3 inventories have the same
+            # filenames, but each package retains its externally pinned
+            # artifact digest, source revision and declared exact version.
+            full_previous={**metadata,"version":pkg.PREVIOUS_VERSION}
+            prev_full=archive({**entries,"package.json":pkg.canonical(full_previous)})
+            prev_meta,prev_files=pkg.parse_artifact(prev_full,pkg.digest(prev_full),revision)
+            self.assertEqual(prev_meta["version"],"0.1.2")
+            self.assertEqual(prev_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES}, "release.zip":prev_full})
+            # Legacy-only inventories cannot claim either modern version;
+            # full modern inventory cannot claim the legacy version, nor
+            # can any inventory authorize an unknown version.
             for wrong in (archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.VERSION})}),
-                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.PREVIOUS_VERSION})})):
+                          archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.PREVIOUS_VERSION})}),
+                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.LEGACY_VERSION})}),
+                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"0.1.4"})})):
                 with self.assertRaises(ValueError):pkg.parse_artifact(wrong,pkg.digest(wrong),revision)
             # Even a self-consistent manifest may not authorize a partially
             # shipped migration capability, including a maintenance-only or

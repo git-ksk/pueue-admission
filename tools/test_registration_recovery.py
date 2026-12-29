@@ -17,6 +17,7 @@ import resource_park as park
 import resource_runtime as rt
 from resource_payload import CustodyScope,Payload
 from test_dispatch_custody_snapshot import Provider
+from test_registration_index import history_at_size
 
 
 class RecoveryTests(unittest.TestCase):
@@ -42,6 +43,7 @@ class RecoveryTests(unittest.TestCase):
         self.endpoint.payload_allowed.return_value=True
         self.queue={"groups":{k:{"parallel_tasks":v} for k,v in ad.CAP.items()},"tasks":{}}
         self.calls=[]
+        self.historical={}
         def native(args):
             self.calls.append(args[0])
             if args==["status","--json"]:return json.dumps(self.queue).encode()
@@ -84,10 +86,17 @@ class RecoveryTests(unittest.TestCase):
             save(i,r)
         def stopped_index(p,v):
             if p==self.index and mode=="before-index":raise OSError("fixture")
+            if p==self.index and mode in ("atomic-before-index","atomic-after-index"):
+                replace=os.replace
+                def lost(*args,**kwargs):
+                    if mode=="atomic-after-index":replace(*args,**kwargs)
+                    raise OSError("fixture atomic index replacement response lost")
+                with patch.object(rt.os,"replace",side_effect=lost):
+                    return write(p,v)
             return write(p,v)
         sync=park.sync_state
         def stopped_sync():
-            if mode=="after-index" and json.loads(self.index.read_text()):
+            if mode=="after-index" and "16" in json.loads(self.index.read_text()):
                 raise OSError("fixture")
             return sync()
         with patch.object(park,"save",side_effect=stopped_save),patch.object(rt,"write_lease",side_effect=stopped_index),patch.object(park,"sync_state",side_effect=stopped_sync):
@@ -114,7 +123,9 @@ class RecoveryTests(unittest.TestCase):
             park.main()
         self.assertEqual(out.getvalue(),"16\n")
         self.assertFalse(self.journal.exists())
-        self.assertEqual(list(park.read()),["16"])
+        actual=park.read()
+        self.assertEqual(set(actual),set(self.historical)|{"16"})
+        self.assertEqual({k:v for k,v in actual.items() if k!="16"},self.historical)
         self.assertEqual(self.calls.count("add"),1)
         self.assertEqual(set(self.calls),{"status","add"})
         record=park.read()["16"]
@@ -140,6 +151,106 @@ class RecoveryTests(unittest.TestCase):
 
     def test_registry_and_index_committed(self):
         self.interrupt("after-index");self.recover()
+
+    def test_atomic_index_replace_fault_keeps_journal_before_replace(self):
+        self.interrupt("atomic-before-index")
+        self.assertTrue((self.registry/"16.json").exists())
+        self.assertEqual(json.loads(self.index.read_text()),{})
+        self.recover()
+
+    def test_atomic_index_replace_fault_keeps_journal_after_replace(self):
+        self.interrupt("atomic-after-index")
+        record=json.loads((self.registry/"16.json").read_text())
+        self.assertEqual(json.loads(self.index.read_text()),park.registration_index({"16":record}))
+        self.recover()
+
+    def seed_historical_index(self,size,*,published_candidate=False):
+        # The target's real authenticated protected custody/native receipt
+        # remains untouched. Only unrelated pre-accepted records are a
+        # memory-backed inventory (no tens of thousands of disk files).
+        # Simulates the prior release having accepted this history already.
+        self.historical=history_at_size(size)
+        records=park._read_records
+        p=patch.object(park,"_read_records",side_effect=lambda private=None:
+                      {**self.historical,**records(private)})
+        p.start();self.addCleanup(p.stop)
+        index=park.registration_index(park._read_records() if published_candidate else self.historical)
+        self.put(self.index,index)
+        return index
+
+    def test_recovery_above_old_one_mib_decoder_before_index(self):
+        # The new admission remains eligible, and only the index write is
+        # interrupted. Unlike the old 1 MiB decoder, recovery must succeed.
+        self.seed_historical_index(1024*1024-1)
+        self.interrupt("before-index")
+        self.recover()
+
+    def test_new_admission_capacity_refusal_never_creates_native_or_intent(self):
+        self.seed_historical_index(4*1024*1024-1)
+        with rt.Gate(wait=1),self.assertRaisesRegex(rt.Deferred,"capacity"):
+            park.register_locked("unit","synthetic label",512,15.0,
+                ["/bin/true","password=synthetic-only"],self.work,rt.state(),
+                park.read(),request_id=self.ctx.request_alias)
+        self.assertEqual(self.calls.count("add"),0)
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.registry/"16.json").exists())
+
+    def test_post_native_id_discrepancy_keeps_exact_recovery_authority(self):
+        add=self.transport.add_parked
+        def wrong_id(*args,**kwargs):
+            add(*args,**kwargs)
+            return "9"*21
+        with patch.object(self.transport,"add_parked",side_effect=wrong_id):
+            with rt.Gate(wait=1),self.assertRaises(rt.Deferred):
+                park.register_locked("unit","synthetic label",512,15.0,
+                    ["/bin/true","password=synthetic-only"],self.work,rt.state(),
+                    park.read(),request_id=self.ctx.request_alias)
+        self.assertTrue(self.journal.exists())
+        self.assertEqual(self.calls.count("add"),1)
+        self.assertEqual(list(self.registry.iterdir()),[])
+        self.assertEqual(json.loads(self.index.read_text()),{})
+        self.recover()
+
+    def test_post_native_size_discrepancy_keeps_exact_recovery_authority(self):
+        size=park._index_size
+        def wrong_size(index):
+            return park.REGISTRATION_INDEX_LIMIT+1 if "16" in index else size(index)
+        with patch.object(park,"_index_size",side_effect=wrong_size):
+            with rt.Gate(wait=1),self.assertRaises(rt.Deferred):
+                park.register_locked("unit","synthetic label",512,15.0,
+                    ["/bin/true","password=synthetic-only"],self.work,rt.state(),
+                    park.read(),request_id=self.ctx.request_alias)
+        self.assertTrue(self.journal.exists())
+        self.assertEqual(self.calls.count("add"),1)
+        self.assertEqual(list(self.registry.iterdir()),[])
+        self.assertEqual(json.loads(self.index.read_text()),{})
+        self.recover()
+
+    def test_recovery_above_new_admission_limit_before_index(self):
+        # Simulate historical in-flight registration from prior release.
+        # Actual target bound/stashed exactly once, index missing target.
+        self.interrupt("before-index")
+        self.seed_historical_index(4*1024*1024+1)
+        self.recover()
+
+    def test_recovery_above_new_admission_limit_after_index(self):
+        self.interrupt("after-index")
+        self.seed_historical_index(4*1024*1024-1,published_candidate=True)
+        self.assertGreater(self.index.stat().st_size,4*1024*1024)
+        original=self.index.read_bytes()
+        self.recover()
+        self.assertEqual(self.index.read_bytes(),original)
+
+    def test_recovery_old_index_record_missing_preserves_journal(self):
+        self.interrupt("before-index")
+        self.seed_historical_index(1024*1024)
+        self.put(self.index,park.registration_index(park._read_records()))
+        (self.registry/"16.json").unlink()
+        original=self.index.read_bytes()
+        with self.assertRaises(rt.Deferred):park.reconcile_registration(self.request)
+        self.assertTrue(self.journal.exists())
+        self.assertEqual(self.index.read_bytes(),original)
+        self.assertEqual(self.calls.count("add"),1)
 
     def test_recovery_fault_preserves_journal_then_same_id(self):
         self.interrupt()

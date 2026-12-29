@@ -18,7 +18,7 @@ import traceback
 HERE=Path(__file__).resolve();REPO=HERE.parents[1]
 sys.path.insert(0,str(REPO))
 from resource_payload import CustodyScope,ManagedLane,ManagedBinding,ManagedAttempt,decode_managed_context
-from resource_payload_fixture import MockCustody,LEGACY_PRIMARY_CODE
+from resource_payload_fixture import MockCustody,LEGACY_PRIMARY_CODE,LEGACY_PHYSICAL_FLOOR_GIB
 from resource_delivery import NATIVE_LABEL
 from resource_diagnostics import DiagnosticWriter,_MAGIC
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -204,6 +204,47 @@ def parked(q):
     scan(q)
 
 
+def recover_pre_release(q):
+    setup(q)
+    # Real isolated Pueue + authenticated histories at 38 rows without
+    # launching 37 unrelated payloads. The older registrations are revoked
+    # through the existing deny-only entrypoint and remain native stashes.
+    # The separate synthetic scaling tests cover dispatched/Done histories.
+    older={}
+    for n in range(37):
+        old=generic(q,request=REQUEST+"-scale-"+str(n))
+        old_row=q.status(old,"Stashed")
+        revoked=subprocess.run([PYTHON,"-B",str(REPO/"resource_park.py"),"revoke",old],
+            cwd=q.root,env=q.env,capture_output=True,timeout=30)
+        D["absent_metadata"](revoked.stdout+revoked.stderr,CANARIES)
+        require(revoked.returncode==0 and P["rec"](q,old)["phase"]=="revoked" and q.tasks()[old]==old_row,
+                "isolated historical revoke changed native task")
+        older[old]=old_row
+    ident=generic(q,request=REQUEST);row=q.status(ident,"Stashed");token=native_token(row)
+    require(len(q.tasks())==38,"native history scale not reached")
+    flag=q.root/"fixture-stop-before-release";private_file(flag,b"stop\n")
+    tick(q,75)
+    require(P["rec"](q,ident)["phase"]=="dispatching","interrupted intent not held")
+    require(q.tasks()[ident]==row and not (q.root/"envelopes"/(token+".release")).exists(),"interrupted intent released")
+    flag.unlink()
+    start=time.monotonic()
+    require(tick(q)=="" and P["rec"](q,ident)["phase"]=="parked","exact pre-release intent not recovered")
+    recovery_elapsed=time.monotonic()-start
+    require(q.tasks()[ident]==row and len(q.tasks())==38 and not (q.root/"executions.txt").exists(),"recovery tick enqueued or added")
+    start=time.monotonic()
+    require(tick(q)==ident,"normal next tick did not dispatch same native ID")
+    dispatch_elapsed=time.monotonic()-start
+    token,result=terminal(q,ident)
+    require(generic(q,request=REQUEST)==ident and len(q.tasks())==38,"recovery duplicated registration")
+    after=q.tasks()
+    require({key:after[key] for key in older}==older,"unrelated native history changed")
+    require((q.root/"executions.txt").read_bytes()==b"executed\n","recovery replayed payload")
+    print("NATIVE_DISPATCH_SCALE "+json.dumps({"rows":38,"revoked_stashes":37,
+        "recovery_cli_seconds":round(recovery_elapsed,3),"dispatch_cli_seconds":round(dispatch_elapsed,3),
+        "recovery_enqueue":0,"normal_enqueue":1,"payload":1}),flush=True)
+    replay(q,ident,token,result);scan(q)
+
+
 def lost(q,case):
     setup(q)
     if case=="add":
@@ -300,12 +341,121 @@ def legacy_wrappers(q):
     return bin_dir/"resource-submit"
 
 
+def guard_denials(raw):
+    # Only classify exact existing Guard/worker denial strings. Never emit
+    # argv, arbitrary task output, paths, request identities or log bytes.
+    known={b"disk below minimum",b"critical memory pressure",b"sustained high load",
+           b"resource preflight unavailable",b"resource guard"}
+    found=set()
+    for line in raw.splitlines():
+        if not line.startswith(b"BLOCK: "):continue
+        parts=line[len(b"BLOCK: "):].split(b", ")
+        if parts and all(part in known for part in parts):found.update(parts)
+    return sorted(part.decode("ascii") for part in found)
+
+def fixture_headroom():
+    # Read-only actual host observation, same Data-volume / pressure / load
+    # probes as the real Guard; no new admission policy or simulated capacity.
+    from resource_platform import MacOSPlatform
+    from resource_config import Thresholds
+    try:
+        host=MacOSPlatform();thresholds=Thresholds();free=host.disk_free_bytes()/2**30
+        load=host.load_averages()
+        return {"free_gib":round(free,1),"pressure":host.pressure(),
+                "sustained_high_load":load[0]>thresholds.local_load_max and load[1]>thresholds.local_load_max}
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):return {"headroom":"unavailable"}
+
+def legacy_guard_preflight(q,cwd):
+    # Wait only on the exact sustained-load refusal before any raw fixture
+    # is enqueued. A real successful Guard is still required, and the worker
+    # repeats its unchanged real Guard. No retry of a native job is allowed.
+    deadline=time.monotonic()+120
+    waits=0
+    while True:
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            print("LEGACY_FIXTURE_HOLD "+json.dumps({"stage":"physical_preflight",
+                  "guard_denials":["sustained high load"],"wait_exhausted":True,
+                  "waits":waits,**fixture_headroom()},sort_keys=True),flush=True)
+            raise RuntimeError("legacy synthetic fixture physical Guard wait expired")
+        try:
+            result=subprocess.run([PYTHON,"-B",str(REPO/"resource-guard"),"--min-free-gib",str(LEGACY_PHYSICAL_FLOOR_GIB),"check"],
+                                   cwd=cwd,env=q.env,capture_output=True,timeout=min(12,remaining))
+        except (OSError,subprocess.SubprocessError):
+            print("LEGACY_FIXTURE_HOLD "+json.dumps({"stage":"physical_preflight","exit":None,
+                  "guard_denials":["resource preflight unavailable"],"waits":waits,
+                  **fixture_headroom()},sort_keys=True),flush=True)
+            raise RuntimeError("legacy synthetic fixture physical Guard unavailable") from None
+        if result.returncode==0 and time.monotonic()<deadline:
+            if waits:print("LEGACY_FIXTURE_GUARD_READY "+json.dumps({"waits":waits}),flush=True)
+            return
+        raw=result.stdout+result.stderr
+        blocks=[line for line in raw.splitlines() if line.startswith(b"BLOCK:")]
+        # Unknown/multiple/mixed denials, timeouts and other exits never wait.
+        if (result.returncode==75 and blocks==[b"BLOCK: sustained high load"]
+                and time.monotonic()<deadline):
+            waits+=1
+            if waits==1:
+                print("LEGACY_FIXTURE_GUARD_WAIT "+json.dumps({"stage":"physical_preflight",
+                      "guard_denials":["sustained high load"],**fixture_headroom()},sort_keys=True),flush=True)
+            time.sleep(min(5,max(0,deadline-time.monotonic())))
+            continue
+        print("LEGACY_FIXTURE_HOLD "+json.dumps({"stage":"physical_preflight","exit":result.returncode,
+              "guard_denials":guard_denials(raw),"wait_exhausted":time.monotonic()>=deadline,
+              "waits":waits,**fixture_headroom()},sort_keys=True),flush=True)
+        raise RuntimeError("legacy synthetic fixture physical Guard held")
+
+def await_legacy_primary(q,ident,legacy):
+    lease=q.root/"home/.local/state/resource-heavy-lease.json";phase="native_running"
+    try:
+        row=q.status(ident,"Running");phase="worker_readiness"
+        def ready():
+            if not (legacy/"primary-started").exists() or not lease.exists():return None
+            value=json.loads(lease.read_text())
+            return value if value.get("phase")=="running" else None
+        return row,POC["wait_for"](ready,"legacy primary not established")
+    except (RuntimeError,OSError,ValueError,KeyError,subprocess.SubprocessError):
+        # Failure trace is never dumped. Preserve categorical evidence before
+        # the isolated native fixture and synthetic log are deleted.
+        evidence={"stage":phase,"marker_present":(legacy/"primary-started").exists(),"lease_present":lease.exists(),
+                  "native_state":"unavailable","native_result":None,"lease_phase":None,"guard_log_observed":False,"guard_denials":[]}
+        try:
+            status=q.tasks().get(ident,{}).get("status",{})
+            kind=next(iter(status)) if len(status)==1 else None
+            if kind in ("Stashed","Queued","Running","Paused","Done"):evidence["native_state"]=kind
+            if kind=="Done":
+                result=status["Done"].get("result")
+                if result=="Success":evidence["native_result"]="Success"
+                elif isinstance(result,dict) and set(result)=={"Failed"} and type(result["Failed"]) is int:
+                    evidence["native_result"]={"Failed":result["Failed"]}
+                else:evidence["native_result"]="other"
+        except (RuntimeError,OSError,ValueError,KeyError,subprocess.SubprocessError):pass
+        try:
+            value=json.loads(D["read_private"](lease,1024*1024))
+            if value.get("phase") in ("starting","running","stopping","unresolved"):evidence["lease_phase"]=value["phase"]
+        except (RuntimeError,OSError,ValueError,KeyError,AttributeError):pass
+        try:
+            require(ident.isascii() and ident.isdecimal(),"invalid synthetic native ID")
+            path=q.root/"data/task_logs"/(ident+".log")
+            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,"rb") as log:
+                import stat
+                st=os.fstat(log.fileno())
+                require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1 and 0<=st.st_size<=65536,
+                        "synthetic task log unavailable")
+                raw=log.read(65537);require(len(raw)<=65536,"synthetic task log unavailable")
+                evidence["guard_denials"]=guard_denials(raw);evidence["guard_log_observed"]=True
+        except (RuntimeError,OSError,ValueError):pass
+        print("LEGACY_FIXTURE_HOLD "+json.dumps({**evidence,**fixture_headroom()},sort_keys=True),flush=True)
+        raise
+
 def parallel(q,primary_ends=False,same_repo=False):
     provider,scope,_=setup(q)
     worker=legacy_wrappers(q)
     legacy=q.root/"legacy-work" if not same_repo else q.root
     if not legacy.exists():legacy.mkdir(mode=0o700)
-    done_review=q.add(str(worker),"review-run","--token",secrets.token_hex(16),"--min-free-gib","15","--","/usr/bin/true",
+    legacy_guard_preflight(q,legacy)
+    done_review=q.add(str(worker),"review-run","--token",secrets.token_hex(16),"--min-free-gib",str(LEGACY_PHYSICAL_FLOOR_GIB),"--","/usr/bin/true",
                      options=("--group","default","--label","legacy-review","--working-directory",str(legacy)))
     old_done=q.status(done_review,"Done","Success")
     args=("--alongside",done_review,"--memory-mib","128","--reason",REASON)
@@ -313,15 +463,11 @@ def parallel(q,primary_ends=False,same_repo=False):
     require(q.tasks()=={done_review:old_done},"invalid terminal primary admitted")
     # Existing real legacy heavy supervisor; only the owned synthetic
     # child waits for its explicit marker. It uses the actual Guard.
-    primary=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib","15","--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
+    legacy_guard_preflight(q,legacy)
+    primary=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib",str(LEGACY_PHYSICAL_FLOOR_GIB),"--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
                   options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(legacy)))
-    primary_row=q.status(primary,"Running")
+    primary_row,lease=await_legacy_primary(q,primary,legacy)
     heavy_lease=q.root/"home/.local/state/resource-heavy-lease.json"
-    def ready():
-        if not (legacy/"primary-started").exists() or not heavy_lease.exists():return None
-        value=json.loads(heavy_lease.read_text())
-        return value if value.get("phase")=="running" else None
-    lease=POC["wait_for"](ready,"legacy primary not established")
     args=("--alongside",primary,"--memory-mib","128","--reason",REASON)
     if same_repo:
         generic(q,"parallel",flags=args,parallel=True,expected=75)
@@ -465,7 +611,8 @@ def raw_guard(q):
     setup(q);worker=legacy_wrappers(q)
     cwd=q.root/"legacy-work";cwd.mkdir(mode=0o700)
     marker=cwd/"forbidden-marker"
-    ident=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib","15",
+    legacy_guard_preflight(q,cwd)
+    ident=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib",str(LEGACY_PHYSICAL_FLOOR_GIB),
                 "--","/usr/bin/touch",str(marker),options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(cwd)))
     q.status(ident,"Done",{"Failed":75})
     require(not marker.exists(),"unsupported source raw worker executed")
@@ -548,7 +695,8 @@ def historical_token_reuse(q):
     ident=generic(q,request=REQUEST);row=q.status(ident,"Stashed");token=native_token(row)
     q.cli("remove",ident);require(not q.tasks(),"owned protected native row was not removed")
     # Exact historical protected token remains independently reserved.
-    raw=q.add(str(worker),"heavy-run","--token",token,"--min-free-gib","15","--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
+    legacy_guard_preflight(q,cwd)
+    raw=q.add(str(worker),"heavy-run","--token",token,"--min-free-gib",str(LEGACY_PHYSICAL_FLOOR_GIB),"--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
               options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(cwd)))
     q.status(raw,"Done",{"Failed":75})
     require(not (cwd/"primary-started").exists() and not (q.root/"executions.txt").exists(),
@@ -626,7 +774,8 @@ def marker_and_observer(q):
     require(status.returncode==1 and json.loads(status.stdout)["recovery"]["queue_observation"]=="unavailable",
             "lost activation marker fell back to raw status")
     cwd=q.root/"legacy-work";cwd.mkdir(mode=0o700)
-    raw=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib","15","--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
+    legacy_guard_preflight(q,cwd)
+    raw=q.add(str(worker),"heavy-run","--token",secrets.token_hex(16),"--min-free-gib",str(LEGACY_PHYSICAL_FLOOR_GIB),"--",PYTHON,"-B","-c",LEGACY_PRIMARY_CODE,
               options=("--group","heavy","--label","legacy-heavy-primary","--working-directory",str(cwd)))
     q.status(raw,"Done",{"Failed":75})
     require(not (cwd/"primary-started").exists(),"lost activation marker allowed raw worker")
@@ -719,7 +868,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
     a=p.parse_args()
     scenarios=(("direct",direct),("parked rotation",parked),("legacy collision",legacy_collision),("lost add",lambda q:lost(q,"add")),
-               ("lost enqueue",lambda q:lost(q,"enqueue")),("lost direct enqueue",lambda q:lost(q,"direct")),
+               ("lost enqueue",lambda q:lost(q,"enqueue")),("pre-release intent recovery",recover_pre_release),("lost direct enqueue",lambda q:lost(q,"direct")),
                ("readonly",readonly),("deploy success",lambda q:deploy(q,"success")),
                ("deploy failure",lambda q:deploy(q,"failure")),("deploy drift",lambda q:deploy(q,"drift")),
                ("parallel success",parallel),("parallel primary ending",lambda q:parallel(q,True)),

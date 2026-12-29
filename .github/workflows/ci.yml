@@ -50,7 +50,7 @@ jobs:
           for wheel in WHEELS.values():
               assert importlib.metadata.version(wheel["name"]) == wheel["version"]
           PYTHON
-          PATH="$lab/venv/bin:$PATH" ./run-custody-tests.sh
+          PATH="$lab/venv/bin:$PATH" RECOVERY_BASELINE_MEASURE=1 ./run-custody-tests.sh
   native-pueue:
     runs-on: macos-15
     timeout-minutes: 5
@@ -110,7 +110,7 @@ jobs:
           umask 077
           lab="$(mktemp -d "$RUNNER_TEMP/pueue-compatible.XXXXXXXX")"
           lab="$(cd "$lab" && pwd -P)"
-          trap 'if [ -d "$lab/old" ]; then git worktree remove "$lab/old" || true; fi; rm -rf -- "$lab"' EXIT
+          trap 'rm -rf -- "$lab"' EXIT
           mkdir "$lab/wheels"
           # The actual runtime pins this Homebrew path. Provision the hosted
           # runner rather than weakening the installed interpreter validator.
@@ -137,17 +137,46 @@ jobs:
             --disable-pip-version-check --no-cache-dir --index-url https://pypi.org/simple \
             --timeout 20 --retries 2 --only-binary=:all: --require-hashes --no-deps \
             --dest "$lab/wheels" -r requirements-encryption-macos-arm64.txt
-          # Exact reviewed old post-release source inventory, not the public
-          # v0.1.1 tag. Its runtime bytes match the prior host-route package;
-          # the hosted test uses its own artifact/revision, no real host state.
-          old=b57e744a7eeb24b9ec036572c9a5d781507fd843
+          # Use the same already downloaded hash-pinned wheels for the
+          # actual cooperative native regression; no system install.
+          "$lab/venv/bin/python" -I -B -m pip --isolated install \
+            --disable-pip-version-check --no-index --no-cache-dir --only-binary=:all: --require-hashes --no-deps \
+            --find-links "$lab/wheels" -r requirements-encryption-macos-arm64.txt
+          "$lab/venv/bin/python" -I -B -m pip --isolated check
+          # Exact published v0.1.2 asset, not a rebuilt substitute: the
+          # embedded pre-squash revision and tagged source tree are pinned.
+          tag=90442151fe5c4a85941fba8383d3f49d19d7f58d
+          old=18a20ed779c495d17d04d3c60117182d9aa9a0dc
           new="$(git rev-parse HEAD)"
-          git worktree add --detach "$lab/old" "$old"
-          "$py" -B "$lab/old/resource_package.py" --repo "$lab/old" --revision "$old" \
-            --wheelhouse "$lab/wheels" --output "$lab/old.zip"
+          old_sha=06fb049e091b0e00d3f9c398013cd80963a93ae8a0e0f75f02333e4b5ddb0f3d
+          test "$(git rev-parse refs/tags/v0.1.2^{commit})" = "$tag"
+          test "$(git rev-parse refs/tags/v0.1.2^{tree})" = 6c552224b0914d375fc102cbd97ac931dc697ede
+          git merge-base --is-ancestor "$tag" "$new"
+          verify_tag(){
+            test "$(git ls-remote --exit-code --refs https://github.com/git-ksk/pueue-admission.git refs/tags/v0.1.2 | cut -f1)" = "$tag"
+          }
+          verify_tag
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
+            'https://github.com/git-ksk/pueue-admission/releases/download/v0.1.2/pueue-admission-0.1.2-macos-arm64-cpython3.14.zip' --output "$lab/old.zip"
+          test "$(wc -c < "$lab/old.zip" | tr -d ' ')" = 4898240
+          test "$(shasum -a 256 "$lab/old.zip" | awk '{print $1}')" = "$old_sha"
+          chmod 400 "$lab/old.zip"
+          "$py" -I -B - "$PWD" "$lab/old.zip" "$old_sha" "$old" "$tag" <<'PYTHON'
+          import hashlib, subprocess, sys
+          from pathlib import Path
+          repo, archive, sha, old, tag = sys.argv[1:]
+          sys.path.insert(0, repo)
+          from resource_package import parse_artifact, PREVIOUS_SOURCE_FILES
+          manifest, files = parse_artifact(Path(archive).read_bytes(), sha, old)
+          assert manifest["version"] == "0.1.2" and manifest["revision"] == old
+          assert len(manifest["source"]) == 38 and set(manifest["source"]) == set(PREVIOUS_SOURCE_FILES)
+          for name, record in manifest["source"].items():
+              assert hashlib.sha256(files[name]).hexdigest() == record["sha256"]
+              assert files[name] == subprocess.check_output(["git", "show", tag + ":" + name], cwd=repo)
+          print("PUBLISHED_PREVIOUS_ASSET_SOURCE_MATCH 38/38", flush=True)
+          PYTHON
           "$py" -B resource_package.py --repo "$PWD" --revision "$new" \
             --wheelhouse "$lab/wheels" --output "$lab/new.zip"
-          old_sha="$(shasum -a 256 "$lab/old.zip" | awk '{print $1}')"
           new_sha="$(shasum -a 256 "$lab/new.zip" | awk '{print $1}')"
           base=https://github.com/Nukesor/pueue/releases/download/v4.0.5
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
@@ -162,6 +191,18 @@ jobs:
               shasum -a 256 --check -
           )
           chmod 700 "$lab/pueue" "$lab/pueued"
-          "$py" -B tools/native-pueue-compatible-upgrade.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
+          mkdir -m 700 "$lab/cooperative-home" "$lab/cooperative-home/.local" \
+            "$lab/cooperative-home/.local/bin" "$lab/cooperative-home/.local/state" \
+            "$lab/cooperative-home/Library" "$lab/cooperative-home/Library/Logs"
+          for name in protected-output protected-delivery owned-helper; do
+            HOME="$lab/cooperative-home" "$lab/venv/bin/python" -B "tools/native-pueue-$name.py" \
+              --pueue "$lab/pueue" --pueued "$lab/pueued"
+          done
+          HOME="$lab/cooperative-home" "$lab/venv/bin/python" -B tools/native-pueue-owned-helper.py \
+            --pueue "$lab/pueue" --pueued "$lab/pueued" --cooperative
+          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-package.py --repo "$PWD" \
+            --pueue "$lab/pueue" --pueued "$lab/pueued" --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
+          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-compatible-upgrade.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
             --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
             --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
+          verify_tag

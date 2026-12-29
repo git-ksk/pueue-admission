@@ -63,6 +63,133 @@ def invoke(q,home,*args,expected=0):
     return result.stdout.strip().decode("utf-8")
 
 
+# Read the actual pinned installed legacy admission, not the current source
+# or a fake physical sample. This child never acquires a writing gate, starts
+# a job or changes state; it requires an exact empty-active fixture first.
+OLD_ADMISSION_PROBE="""import json,sys
+from pathlib import Path
+legacy=Path(sys.argv[1]);ident=sys.argv[2]
+expected=json.load(sys.stdin)
+sys.path.insert(0,str(legacy))
+import resource_runtime as rt, resource_admission as ad, resource_park as park
+import resource_dispatch as dispatch
+assert rt.INSTALLED and Path(rt.__file__).resolve().parent==legacy.resolve()
+assert rt.H==Path.home() and rt.B.resolve()==legacy.resolve() and rt.S==rt.H/".local/state"
+assert rt.P==str(rt.H/"private-client")
+rt.ensure_current_config()
+s=rt.state();records=park.read()
+assert s["tasks"]==expected and len(expected)==2 and all(set(t["status"])=={"Stashed"} for t in expected.values())
+assert set(records)=={ident} and dispatch.eligible_record(records[ident],s["tasks"][ident])
+assert ad.group_ok(s) and not park.pending_groups(s)
+assert not rt.lease_names() and not rt.exists_strict(park.REGISTRATION) and not park.journal_exists()
+assert not park.markers.present(park.FREEZE)
+rt.check_emergency()
+t=s["tasks"][ident];info=ad.task_info(t)
+assert info[0]=="unit" and info[2:]==(128,10) and t["path"]==str(Path.cwd())
+sample=ad.snapshot();free,pressure,load=sample
+try:
+    ad.evaluate(info[0],info[2],info[3],t["path"],[],sample)
+except ad.RetryAdmission as err:
+    reason=str(err)
+    q=ad.THRESHOLDS
+    # The actual old evaluator coalesces disk and sustained load. Wait only
+    # when the same sample proves green memory and adequate disk/reserve.
+    if (reason=="local resource headroom insufficient" and pressure==1
+            and free>=max(q.critical_free_gib,q.local_free_gib,info[3])
+            and free-info[2]/1024>=q.shared_reserve_gib and min(load)>q.local_load_max):
+        decision="sustained_high_load"
+    elif reason in ("critical resource pressure","local resource headroom insufficient",
+                    "projected disk reserve insufficient","memory warning with insufficient stable headroom"):
+        decision=reason
+    else:decision="other_admission_hold"
+else:decision="ready"
+print(json.dumps({"decision":decision,"free_gib":round(free,1),"pressure":pressure}))
+"""
+
+def await_legacy_admission(q,home,ident,expected):
+    legacy=(home/".local/bin").resolve()
+    require(install.verify(legacy) is None,"unexpected legacy fixture generation")
+    before=snapshot_state(home);deadline=time.monotonic()+120;waits=0
+    while time.monotonic()<deadline:
+        try:
+            result=subprocess.run([PYTHON,"-I","-B","-c",OLD_ADMISSION_PROBE,str(legacy),ident],
+                cwd=q.root/"work",env=q.env,input=json.dumps(expected).encode(),capture_output=True,
+                timeout=min(20,max(.001,deadline-time.monotonic())))
+            if result.returncode:raise RuntimeError("old probe failed")
+            evidence=json.loads(result.stdout)
+            decision=evidence["decision"]
+            if (set(evidence)!={"decision","free_gib","pressure"} or type(evidence["free_gib"]) not in (int,float)
+                    or not 0<=evidence["free_gib"]<10**12 or type(evidence["pressure"]) is not int
+                    or evidence["pressure"] not in (1,2,4)):
+                raise RuntimeError("old probe returned invalid evidence")
+            if decision not in {"ready","sustained_high_load","critical resource pressure",
+                "local resource headroom insufficient","projected disk reserve insufficient",
+                "memory warning with insufficient stable headroom","other_admission_hold"}:
+                raise RuntimeError("old probe returned unknown decision")
+        except (OSError,ValueError,KeyError,TypeError,RuntimeError,subprocess.SubprocessError):
+            print("OLD_ADMISSION_HOLD "+json.dumps({"decision":"unavailable"}),flush=True)
+            raise RuntimeError("old fixture read-only admission unavailable") from None
+        require(snapshot_state(home)==before and q.tasks()==expected and (home/".local/bin").resolve()==legacy,
+                "old probe fixture changed")
+        if decision=="ready" and time.monotonic()<deadline:
+            print("OLD_ADMISSION_READY "+json.dumps({**evidence,"waits":waits}),flush=True)
+            return
+        if decision!="sustained_high_load":
+            print("OLD_ADMISSION_HOLD "+json.dumps({**evidence,"waits":waits,
+                  "wait_exhausted":time.monotonic()>=deadline}),flush=True)
+            raise RuntimeError("old fixture admission held")
+        waits+=1
+        if waits==1:print("OLD_ADMISSION_WAIT "+json.dumps(evidence),flush=True)
+        time.sleep(min(5,max(0,deadline-time.monotonic())))
+    print("OLD_ADMISSION_HOLD "+json.dumps({"decision":"sustained_high_load","wait_exhausted":True,"waits":waits}),flush=True)
+    raise RuntimeError("old fixture sustained-load wait expired")
+
+
+def dispatch_legacy_once(q,home,ident,expected,launched):
+    state=home/".local/state";before=snapshot_state(home)
+    binary=home/".local/bin"
+    result=None
+    try:
+        result=subprocess.run([PYTHON,"-I","-B","-c",
+            "import sys;sys.path.insert(0,sys.argv.pop(1));import resource_park as p;p.main()",
+            str(binary),"service-tick"],cwd=q.root/"work",env=q.env,capture_output=True,timeout=30)
+        if result.returncode==0 and result.stdout.strip()==("DISPATCH "+ident).encode():return
+    except (OSError,subprocess.SubprocessError):pass
+    # Retain the original one-shot failure. Never invoke service-tick again.
+    reasons={b"DISPATCH HOLD tick budget exhausted",b"DISPATCH HOLD Deferred",
+             b"DISPATCH HOLD OSError",b"DISPATCH HOLD ValueError",b"DISPATCH HOLD TimeoutExpired",
+             b"DISPATCH HOLD CalledProcessError",b"DISPATCH HOLD SubprocessError"}
+    stderr=result.stderr.strip() if result is not None else b""
+    evidence={"exit":result.returncode if result is not None else None,
+              "stdout":"empty" if result is not None and not result.stdout.strip() else "other",
+              "stderr":stderr.decode("ascii") if stderr in reasons else ("empty" if not stderr else "other"),
+              "native":"unavailable","other_native_unchanged":None,"registry_phase":"unavailable",
+              "private_state_unchanged":None,"lease_present":None,"emergency_present":None,
+              "registration_present":None,"reconcile_present":None,"freeze_present":None,
+              "payload_marker":launched.exists()}
+    try:
+        actual=q.tasks()
+        status=actual.get(ident,{}).get("status",{})
+        kind=next(iter(status)) if len(status)==1 else None
+        evidence["native"]="exact_stashed" if actual==expected else (
+            kind if kind in {"Stashed","Queued","Running","Paused","Done"} else "changed")
+        evidence["other_native_unchanged"]={k:v for k,v in actual.items() if k!=ident}=={
+            k:v for k,v in expected.items() if k!=ident}
+        value=json.loads((state/"resource-parked"/(ident+".json")).read_text())
+        phase=value.get("phase")
+        if phase in {"parked","dispatching","dispatched","held","revoked"}:evidence["registry_phase"]=phase
+        evidence["private_state_unchanged"]=snapshot_state(home)==before
+        names=set(os.listdir(state))
+        evidence["lease_present"]=any(n.startswith("resource-") and n.endswith("-lease.json") for n in names)
+        evidence["emergency_present"]=any(n.startswith("resource-") and n.endswith("-emergency.json") for n in names)
+        evidence["registration_present"]="resource-park-registration.json" in names
+        evidence["reconcile_present"]="resource-park-reconcile.json" in names
+        evidence["freeze_present"]="resource-park-dispatch-frozen" in names
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError,subprocess.SubprocessError):pass
+    print("OLD_DISPATCH_HOLD "+json.dumps(evidence,sort_keys=True),flush=True)
+    raise RuntimeError("original owned dispatch missing")
+
+
 def freeze(q,home):
     invoke(q,home,"park","freeze")
     # Existing real controller acquires its lock, but the freeze prevents
@@ -118,7 +245,9 @@ def scenario(q,artifact,sha,revision,repo):
     guarded(q,home,upgrade)
     require(not launched.exists(),"parked task executed during package hold")
     (state/"resource-park-dispatch-frozen").unlink() # exact owned fixture marker only
-    require("DISPATCH "+ident in invoke(q,home,"park","service-tick"),"original owned dispatch missing")
+    expected={ident:initial,manual:manual_initial}
+    await_legacy_admission(q,home,ident,expected)
+    dispatch_legacy_once(q,home,ident,expected,launched)
     q.status(ident,"Running")
     N["wait_for"](lambda:True if launched.exists() else None,"owned payload did not launch")
     freeze(q,home)
@@ -210,8 +339,61 @@ def scenario(q,artifact,sha,revision,repo):
     guarded(q,home,upgrade) # never implicitly ignore a prior interrupted operation
     pending_stages[0].rmdir() # explicit cleanup of our empty synthetic stage only
     original_replace=Path.replace
+    switch_probe={"stage":"before_upgrade","exception":None,"interrupt_reached":False,
+                  "selfcheck_returncode":None,"selfcheck_output_verified":None,
+                  "selfcheck_error_class":None}
+    # Trace the real calls only in this one synthetic pre-switch fault case.
+    # No raw exception text, child output, path, environment or identity is emitted.
+    def fixed_exception(err):
+        name=type(err).__name__
+        return name if name in {"OSError","PermissionError","FileNotFoundError","ValueError",
+                                "RuntimeError","ImportError","ModuleNotFoundError",
+                                "TimeoutExpired","CalledProcessError","UnicodeDecodeError"} else "other"
+    def checked_call(stage,fn,*args,**kwargs):
+        switch_probe.update(stage=stage+"_entered",exception=None)
+        try:result=fn(*args,**kwargs)
+        except Exception as err:
+            switch_probe["exception"]=fixed_exception(err)
+            raise
+        switch_probe["stage"]=stage+"_completed"
+        return result
+    original_populate=pkg.populate
+    original_selfcheck=pkg.package_selfcheck
+    original_verify=install.verify
+    original_run=subprocess.run
+    def observe_populate(*args,**kwargs):
+        return checked_call("populate",original_populate,*args,**kwargs)
+    def observe_selfcheck(folder,home):
+        stage="staging_selfcheck" if folder.name.startswith(".pending-") else "selected_selfcheck"
+        switch_probe.update(selfcheck_returncode=None,selfcheck_output_verified=None,selfcheck_error_class=None)
+        def observe_run(*args,**kwargs):
+            result=original_run(*args,**kwargs)
+            switch_probe["selfcheck_returncode"]=result.returncode
+            switch_probe["selfcheck_output_verified"]=result.stdout.startswith(b"Verified isolated dependencies:")
+            # Classify the final traceback line only against a fixed allowlist.
+            raw=result.stderr
+            if raw and len(raw)<=65536:
+                last=raw.rstrip().splitlines()[-1] if raw.strip() else b""
+                label=last.partition(b":")[0]
+                allowed={b"ValueError",b"ImportError",b"ModuleNotFoundError",b"OSError",
+                         b"PermissionError",b"FileNotFoundError",b"RuntimeError",b"AttributeError",
+                         b"TypeError",b"UnicodeDecodeError",b"AssertionError"}
+                switch_probe["selfcheck_error_class"]=label.decode("ascii") if label in allowed else "other"
+            elif raw:switch_probe["selfcheck_error_class"]="other"
+            return result
+        with patch.object(pkg.subprocess,"run",observe_run):
+            return checked_call(stage,original_selfcheck,folder,home)
+    def observe_verify(folder):
+        return checked_call("legacy_verify" if folder==legacy else "selected_verify",original_verify,folder)
+    def observe_upgrade():
+        try:return upgrade()
+        except Exception as err:
+            switch_probe["exception"]=fixed_exception(err)
+            raise
     def interrupt_switch(self,target):
-        if self.name.startswith(".switch-"):raise OSError("synthetic pre-switch interruption")
+        if self.name.startswith(".switch-"):
+            switch_probe.update(stage="interrupt_switch",exception="OSError",interrupt_reached=True)
+            raise OSError("synthetic pre-switch interruption")
         return original_replace(self,target)
     def checked_switch_cleanup(expect_marker=True):
         switches=list(local.glob(".switch-*"))
@@ -227,8 +409,15 @@ def scenario(q,artifact,sha,revision,repo):
             marker.unlink()
         else:require(not marker.exists(),"unexpected switch commit marker")
         switches[0].unlink();pkg.sync_dir(local)
-    with patch.object(Path,"replace",interrupt_switch):
-        guarded(q,home,upgrade)
+    try:
+        with (patch.object(Path,"replace",interrupt_switch),patch.object(pkg,"populate",observe_populate),
+              patch.object(pkg,"package_selfcheck",observe_selfcheck),patch.object(install,"verify",observe_verify)):
+            guarded(q,home,observe_upgrade)
+        require(switch_probe["interrupt_reached"],"synthetic pre-switch fault was not reached")
+    except Exception:
+        print("PACKAGE_PRE_SWITCH_HOLD "+json.dumps(switch_probe,sort_keys=True),flush=True)
+        raise
+    print("PACKAGE_PRE_SWITCH_REACHED "+json.dumps(switch_probe,sort_keys=True),flush=True)
     guarded(q,home,upgrade)
     checked_switch_cleanup()
     # A config/state authority change during package preparation must

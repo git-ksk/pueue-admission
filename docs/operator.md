@@ -66,6 +66,34 @@ and registry exactly once. Missing or mismatched history blocks intake.
 Preserve both with the entire private namespace. Never restore stale
 snapshots over a newer daemon or reuse IDs after losing state.
 
+New v0.1.3 keyed registrations are bounded by a 4 MiB serialized identity
+index budget (in addition to the parked-job limit). The prospective entry,
+including the maximum native ID size, is reserved before native add. Exact
+existing request acknowledgements precede this capacity check. Existing
+larger histories can be read or an already-accepted registration can be
+explicitly reconciled only when the validated registry gives an exact,
+finite bound; no history is removed, truncated or replayed. A new task
+cannot be accepted at that capacity. Larger histories outside the legacy
+migration reader's 4 MiB budget remain an offline migration HOLD; do not
+delete evidence to make them fit.
+
+The protected dispatcher uses two independently authenticated selection reads
+within the existing eight-second tick. If too little time remains to begin
+the durable phase change it reports `WAIT budget-before-phase` without
+writing a dispatch intent. It verifies the exact current native row, registry,
+custody and authority before release, without re-projecting the entire
+history per record. A fixed stage name can accompany a tick timeout.
+
+A protected `dispatching` record is still a fence. Automatic recovery is
+limited to one exact unscheduled, authenticated native stash with matching
+registration and two independent current observations that establish no
+release, invocation, entry, claim, diagnostic, lease or outcome evidence.
+Only its phase changes back to `parked` (`WAIT pre-release-intent-recovered`);
+that tick does not add or enqueue anything. The next ordinary tick must
+select the same accepted native ID with fresh admission. Any release witness,
+unknown evidence, changed authority or raw legacy dispatch intent remains
+HOLD, even if the native task looks stashed. Do not manually replay it.
+
 Use a new non-secret stable ID per logical operation. Save it before
 calling. A numeric response identifies the accepted native task. Retry
 only an identical keyed call after timeout or lost acknowledgement.
@@ -258,6 +286,19 @@ were independently verified. Negative values represent signal termination.
 pre-launch deferral, an unreaped child, unavailable/corrupt evidence or
 interrupted publication); do not infer success from a native queue result.
 
+
+Through the protected migration facade, `observe protected status|log|wait <id>`
+returns the same fixed successful summary. A failed observation returns 75
+with a fixed reason: `ROUTE_UNAVAILABLE` (selector/authority or invocation),
+`OBSERVER_TIMEOUT` (capture or 25-second wait budget),
+`OBSERVER_UNAVAILABLE` (selected observer failed), or `INVALID_RECEIPT`
+(malformed/nonmatching success response). No raw child output or error is
+printed. These failures describe the read, not the task; observe the original
+task ID again rather than replaying it. Each capture remains at most 10 seconds.
+Explicit protected task reads use a short, shared lock on the existing
+start-gate inode and one verified snapshot; they never create a lock or
+grant admission authority. Ordinary global status is unchanged.
+
 A payload can report 0 while the wrapper/Pueue task indicates failure (75)
 and its cleanup fence is still present. Do not rerun it on that basis.
 `FENCE_OBSERVED`, `NO_FENCE_OBSERVED` and `UNKNOWN` describe only the
@@ -284,13 +325,17 @@ result between native task identities or generations. This is an isolated accept
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
 
 
-## Compatible protected package update (v0.1.2 candidate)
+## Compatible protected package update (v0.1.3 candidate)
 
 Ordinary upgrade, rollback and uninstall still refuse protected state. The
 separate `install.py upgrade-protected-compatible` action is deliberately
-limited to a verified post-release v0.1.1 package with the host route and an
-exact v0.1.2 artifact. It is not a general migration, a queue reset, or a
-method for changing custody, configuration, worker wire, or the daemon.
+limited to a verified v0.1.2 package with the host route and an exact
+v0.1.3 artifact after its release/acceptance gates. The previous v0.1.2
+candidate supported the verified post-release v0.1.1 host-route package as
+its upgrade source; v0.1.3 retains the validated historical v0.1.1 reader,
+but does not authorize a direct v0.1.1 → v0.1.3 compatible update. It is not
+a general migration, a queue reset, or a method for changing custody,
+configuration, worker wire, or the daemon.
 Unknown/raw native history, even fixed-maintenance history, maintenance
 receipts, unverified stashes, active jobs, ambiguous registrations, leases
 and emergency evidence remain HOLD. Only terminal protected history,

@@ -52,3 +52,15 @@ recovery. Run within the host resource policy:
 It does not signal a PID obtained from the native queue or a process sample,
 change the real installation, replay the actual upload, or establish
 ownership of an arbitrary third-party descendant.
+
+
+The opt-in cooperative protocol uses the same isolated native scenario with a
+separate-session worker and voluntary shutdown:
+
+    python3 -B tools/native-pueue-owned-helper.py --pueue /opt/homebrew/bin/pueue --pueued /opt/homebrew/bin/pueued --cooperative
+
+Unit fixtures exercise the real guardian and cooperative worker, fake readiness,
+guardian loss, incomplete and conflicting proof and residual/reused identity
+fences. The native scenario retains the original payload outcome and verifies
+waiting-task resumption and same-request idempotence. It does not simulate
+cooperation by an actual third-party uploader.

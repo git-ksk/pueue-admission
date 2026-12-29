@@ -83,6 +83,8 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((sha,revision),(self.newsha,self.newrev))
             self.put(stage/"resource_registration_recovery.py",b"synthetic verified helper")
             self.put(stage/"resource_compatible_upgrade.py",b"synthetic verified updater")
+            for child in stage.iterdir():child.chmod(0o400)
+            stage.chmod(0o500)
         patches=[patch.object(route,"login_home",return_value=self.login),patch.object(Path,"home",return_value=self.login),
                  patch.object(pkg,"verify_generation",side_effect=manifest),patch.object(pkg,"populate",side_effect=populate),
                  patch.object(pkg,"package_selfcheck"),patch.object(pkg,"parse_artifact",return_value=({"version":pkg.VERSION},{})),
@@ -96,6 +98,29 @@ class UpgradeTests(unittest.TestCase):
                 revision=self.newrev if name=="switch" else None,compatible_plan=self.plan_path,
                 compatible_plan_sha=self.plan_sha,compatible_phase=name,confirm_recover=recover)
         return out.getvalue()
+
+    def test_inactive_publication_failure_retains_old_active_and_blocks_switch(self):
+        self.configure(pending=False)
+        real=os.rename
+        def rename(source,destination,**kwargs):
+            if isinstance(source,str) and source.startswith(".pending-") and kwargs.get("src_dir_fd") is not None:
+                raise PermissionError("synthetic inactive generation rename failure")
+            return real(source,destination,**kwargs)
+        with patch.object(pkg.os,"rename",side_effect=rename) as renamed:
+            with self.assertRaisesRegex(ValueError,"^compatible protected update held; inspect selector and progress$"):
+                self.phase("switch")
+            renamed.assert_called_once()
+        self.assertEqual(self.selector.read_bytes(),self.old_selection)
+        self.assertEqual((self.manager/".local/bin").resolve(),self.old)
+        self.assertFalse(self.progress.exists())
+        markers=list(self.packages.glob(".pending-publication-*.json"))
+        self.assertEqual(len(markers),1)
+        record=pkg.strict_json(markers[0].read_bytes())
+        self.assertTrue((self.packages/record["from"]).is_dir())
+        self.assertFalse((self.packages/record["to"]).exists())
+        with self.assertRaises(ValueError):self.phase("switch")
+        self.assertEqual(self.selector.read_bytes(),self.old_selection)
+        self.assertEqual((self.manager/".local/bin").resolve(),self.old)
 
     def test_partial_same_id_recovery_then_final_open(self):
         self.configure()
@@ -120,6 +145,19 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse(self.progress.exists());self.assertTrue((self.routes/("compatible-upgrade-complete-"+new.name+".json")).exists())
         update.actor_files(self.login,self.plan,self.old,new,updated=True)
         self.assertTrue(self.old.exists());self.assertEqual(len(self.probes),5)
+
+    def test_legacy_version_reader_is_not_a_direct_upgrade_source(self):
+        self.configure(pending=False)
+        prior_verify=pkg.verify_generation.side_effect
+        def legacy_manifest(generation):
+            row=prior_verify(generation)
+            if generation==self.old:row={**row,"version":pkg.LEGACY_VERSION}
+            return row
+        with patch.object(pkg,"verify_generation",side_effect=legacy_manifest),self.assertRaises(ValueError):
+            self.phase("switch")
+        self.assertEqual(self.selector.read_bytes(),self.old_selection)
+        self.assertEqual((self.manager/".local/bin").resolve(),self.old)
+        self.assertFalse(self.progress.exists())
 
     def test_interrupted_actor_write_stays_closed(self):
         self.configure(pending=False)

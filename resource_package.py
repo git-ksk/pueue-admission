@@ -20,8 +20,9 @@ import sys
 import sysconfig
 import zipfile
 
-VERSION="0.1.2"
-PREVIOUS_VERSION="0.1.1"
+VERSION="0.1.3"
+PREVIOUS_VERSION="0.1.2"
+LEGACY_VERSION="0.1.1"
 TARGET="macos-arm64-cpython3.14"
 COMMANDS=("resource-submit","resource-status","resource-guard","resource-telemetry","resource-parallel","resource-output","resource-protected-setup","resource-owned-helper")
 LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config.py","resource_dispatch.py",
@@ -30,13 +31,14 @@ LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py","resource_diagnostics.py","resource_delivery.py","resource_output.py","resource_file_custody.py","resource_protected.py","resource_owned_helper.py",
     "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
 # Only exact version/inventory pairs: shipped v0.1.1, its complete
-# post-release host route + maintenance generation, and full v0.1.2.
+# post-release host route + maintenance generation, and full v0.1.2/v0.1.3.
 # No partial capability or unknown intermediate inventory.
 RELEASED_SOURCE_FILES=SOURCE_FILES
 COMMANDS=COMMANDS+("disk-maintenance","resource-migration-route")
 PREVIOUS_ROUTE_SOURCE_FILES=RELEASED_SOURCE_FILES+("disk-maintenance","resource_maintenance.py",
                                   "resource-migration-route","resource_migration_route.py","resource_legacy_routing.py")
-SOURCE_FILES=PREVIOUS_ROUTE_SOURCE_FILES+("resource_compatible_upgrade.py","resource_registration_recovery.py")
+PREVIOUS_SOURCE_FILES=PREVIOUS_ROUTE_SOURCE_FILES+("resource_compatible_upgrade.py","resource_registration_recovery.py")
+SOURCE_FILES=PREVIOUS_SOURCE_FILES
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,
@@ -237,7 +239,8 @@ def parse_artifact(raw,expected_sha,revision):
     # Exact historical inventory/version pairs only. Never infer a version
     # from a subset or allow an unknown provider/metadata schema.
     inventories=((SOURCE_FILES,) if version==VERSION else
-                 (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==PREVIOUS_VERSION else ())
+                 (PREVIOUS_SOURCE_FILES,) if version==PREVIOUS_VERSION else
+                 (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==LEGACY_VERSION else ())
     for inventory in inventories:
         expected={"package.json",*("source/"+n for n in inventory),*("wheels/"+n for n in WHEELS)}
         if set(entries)==expected:selected=inventory;break
@@ -289,6 +292,119 @@ def populate(folder,raw,external_sha,revision):
         private_dir(directory,0o700);directory.chmod(0o500);sync_dir(directory)
     verify_generation(folder)
     return manifest
+
+
+def publish_generation(packages_fd,staging,destination,artifact_sha256,revision):
+    """Publish an inactive generation before any command-link/selector switch.
+
+    The caller holds the existing exclusive package directory lock. Darwin
+    may reject renaming a 0500 directory even with a writable parent. Only
+    this staging root is temporarily writable; its children stay sealed.
+    The durable .pending-* marker uses both installers' existing hold gate.
+    """
+    parent=staging.parent
+    if (destination.parent!=parent or not re.fullmatch(r"[0-9a-f]{32}",destination.name)
+            or staging.name!=".pending-"+destination.name):
+        raise stop()
+    identity=lambda st:(st.st_dev,st.st_ino,st.st_uid)
+    parent_id=identity(os.fstat(packages_fd))
+    def check_dir(st,expected,mode):
+        if (identity(st)!=expected or not stat.S_ISDIR(st.st_mode)
+                or st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=mode):
+            raise stop()
+    def check_parent():
+        check_dir(os.fstat(packages_fd),parent_id,0o700)
+        check_dir(parent.lstat(),parent_id,0o700)
+    def at(name):
+        return os.stat(name,dir_fd=packages_fd,follow_symlinks=False)
+    def absent(name):
+        try:at(name)
+        except FileNotFoundError:return True
+        return False
+    check_parent()
+    if not absent(destination.name):raise stop()
+    stage_fd=os.open(staging.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=packages_fd)
+    try:
+        stage_id=identity(os.fstat(stage_fd))
+        def check_stage(name,mode):
+            check_parent()
+            check_dir(os.fstat(stage_fd),stage_id,mode)
+            check_dir(at(name),stage_id,mode)
+        check_stage(staging.name,0o500)
+        expected=verify_generation(staging)
+        if expected["artifact_sha256"]!=artifact_sha256 or expected["revision"]!=revision:raise stop()
+        check_stage(staging.name,0o500)
+        marker=parent/(".pending-publication-"+destination.name+".json")
+        marker_data=canonical({"schema":1,"from":staging.name,"to":destination.name,
+                               "artifact_sha256":artifact_sha256,"revision":revision,
+                               "root":[stage_id[0],stage_id[1]]})
+        def create_marker():
+            check_parent()
+            fd=os.open(marker.name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,
+                       0o600,dir_fd=packages_fd)
+            with os.fdopen(fd,"wb") as f:
+                f.write(marker_data);f.flush();os.fchmod(f.fileno(),0o600);os.fsync(f.fileno())
+                owned=mark_id(os.fstat(f.fileno()))
+            os.fsync(packages_fd)
+            return owned
+        mark_id=lambda st:(st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink,
+                          st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        def check_marker(expected_id):
+            check_parent()
+            if (mark_id(at(marker.name))!=expected_id or
+                    private_file(marker,4096,0o600)!=marker_data or
+                    mark_id(at(marker.name))!=expected_id):raise stop()
+        # Marker remains recognizable even after the pending staging name
+        # has disappeared. Any crash before retirement blocks later installs.
+        marker_id=create_marker()
+        check_marker(marker_id)
+        unsealed=False;retiring=False
+        try:
+            check_stage(staging.name,0o500)
+            if not absent(destination.name):raise stop()
+            unsealed=True
+            os.fchmod(stage_fd,0o700)
+            check_stage(staging.name,0o700)
+            if not absent(destination.name):raise stop()
+            os.rename(staging.name,destination.name,src_dir_fd=packages_fd,dst_dir_fd=packages_fd)
+            check_stage(destination.name,0o700)
+            if not absent(staging.name):raise stop()
+            os.fchmod(stage_fd,0o500)
+            check_stage(destination.name,0o500)
+            os.fsync(stage_fd);unsealed=False
+            if verify_generation(destination)!=expected:raise stop()
+            check_stage(destination.name,0o500)
+            os.fsync(packages_fd)
+            check_marker(marker_id)
+            retiring=True
+            os.unlink(marker.name,dir_fd=packages_fd)
+            os.fsync(packages_fd)
+            if not absent(marker.name):raise stop()
+            check_stage(destination.name,0o500)
+            return expected
+        except BaseException:
+            # No selector/link changes have occurred in either caller. At
+            # most reseal our own exact held root, never rename it back or
+            # delete a generation. The marker protects any uncertainty.
+            if unsealed:
+                try:
+                    check_parent()
+                    names=[name for name in (staging.name,destination.name) if not absent(name)]
+                    if len(names)==1:
+                        mode=stat.S_IMODE(os.fstat(stage_fd).st_mode)
+                        if mode in (0o500,0o700):
+                            check_stage(names[0],mode)
+                            if mode==0o700:os.fchmod(stage_fd,0o500)
+                            check_stage(names[0],0o500);os.fsync(stage_fd)
+                except (OSError,ValueError):pass
+            if retiring:
+                try:
+                    check_parent()
+                    if absent(marker.name):check_marker(create_marker())
+                    else:os.fsync(packages_fd)
+                except (OSError,ValueError):pass
+            raise
+    finally:os.close(stage_fd)
 
 
 def verify_generation(folder):

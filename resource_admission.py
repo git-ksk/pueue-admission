@@ -185,7 +185,7 @@ def evaluate(kind,disk,floor,path,active,sample,profile=None):
     if kind!='review' and pressure==2:
         if kind not in ('unit','build') or builds+units or not stable_swap():
             raise RetryAdmission('memory warning with insufficient stable headroom')
-def active_jobs(s,own_id,admitted_leases=None):
+def active_jobs(s,own_id,admitted_leases=None,*,digest=None):
     # Called under global start gate: pending managed tasks cannot launch children.
     rt.check_emergency()
     for old in ('heavy','extra'):
@@ -209,7 +209,7 @@ def active_jobs(s,own_id,admitted_leases=None):
                 raise ValueError('identity mismatch')
             profile=review_profile(t)
             if l.get('review_profile') is not None:
-                if l['review_profile']!=REVIEW_PROFILE or profile!=REVIEW_PROFILE or l.get('command_digest')!=command_digest(t):raise ValueError('review launch identity changed')
+                if l['review_profile']!=REVIEW_PROFILE or profile!=REVIEW_PROFILE or l.get('command_digest')!=(digest or command_digest)(t):raise ValueError('review launch identity changed')
             else:profile=None # legacy leases cannot qualify
             leases[i]=(info[0],info[2],t.get('path'),profile) if profile else (info[0],info[2],t.get('path'))
             if admitted_leases is not None:admitted_leases.add(name)

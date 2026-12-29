@@ -1,7 +1,7 @@
 """Explicit pilot intake and one-shot dispatcher for cooperative Pueue jobs.
 No restart command, no queue reset, no automatically adopted manual stashes.
 """
-import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib
+import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib,threading
 import resource_runtime as rt, resource_admission as ad, resource_dispatch as dispatch
 import resource_markers as markers
 import resource_recovery as recovery
@@ -10,9 +10,74 @@ REGISTRATION=rt.S/'resource-park-registration.json'
 ROOT=rt.S/'resource-parked'; JOURNAL=rt.S/'resource-park-reconcile.json'; FREEZE=rt.S/'resource-park-dispatch-frozen'; P=rt.P
 ENV={k:v for k,v in os.environ.items() if k in ('HOME','USER','LOGNAME','PATH','SHELL','TMPDIR','LANG','LC_ALL','LC_CTYPE','TERM')}
 INDEX=rt.S/'resource-registration-index.json'
+# Match the existing install/legacy migration index budget. A larger already
+# accepted history is readable only against its exact validated registry.
+REGISTRATION_INDEX_LIMIT=4*1024*1024
+_INDEX_ID=re.compile(r'(?:0|[1-9][0-9]{0,19})',re.ASCII)
+_INDEX_TOKEN=re.compile(r'[0-9a-f]{32}',re.ASCII)
+_INDEX_HASH=re.compile(r'[0-9a-f]{64}',re.ASCII)
+_INDEX_REQUEST=re.compile(r'[A-Za-z0-9._-]{1,128}',re.ASCII)
+# CPython JSON's longest finite binary64 spelling (incl. sign and exponent).
+_MAX_CREATED_JSON_BYTES=24
 def registration_index(records):
  # Phase changes must not erase an accepted identity.
  return {i:[r.get(k) for k in ('token','fingerprint','request_id','request_hash','created')] for i,r in records.items()}
+
+def _index_matches(pattern,value):
+ return type(value) is str and pattern.fullmatch(value) is not None
+
+def _validate_index(index):
+ # Validate before deriving a historical read bound. No arbitrary extension
+ # from the index's own untrusted file size, and no numeric bool equivalence.
+ if type(index) is not dict:raise rt.Deferred('invalid registration index')
+ for ident,entry in index.items():
+  if (not _index_matches(_INDEX_ID,ident) or type(entry) is not list or len(entry)!=5
+      or not _index_matches(_INDEX_TOKEN,entry[0]) or not _index_matches(_INDEX_HASH,entry[1])
+      or not ((entry[2] is None and entry[3] is None) or
+              (_index_matches(_INDEX_REQUEST,entry[2]) and _index_matches(_INDEX_HASH,entry[3])))
+      or type(entry[4]) not in (int,float) or entry[4]<=0):
+   raise rt.Deferred('invalid registration index entry')
+  try:finite=math.isfinite(entry[4])
+  except OverflowError:finite=False
+  if not finite:raise rt.Deferred('invalid registration index creation')
+ return index
+
+def _index_size(index):
+ # Same JSON encoder/default spacing as rt.write_lease; ordering does not
+ # affect byte length. Validated text fields consist entirely of ASCII.
+ return len(json.dumps(index,ensure_ascii=True,allow_nan=False).encode('ascii'))
+
+def _exact_index(a,b):
+ return a==b and all(type(a[i][4]) is type(b[i][4]) for i in b)
+
+def _read_index(expected,*,recovery=False):
+ from resource_package import private_file,strict_json
+ # Never use the observed file's length as authority. Only previously
+ # validated registry entries can extend the finite read budget, including
+ # during recovery when the published index may omit the candidate record.
+ limit=REGISTRATION_INDEX_LIMIT
+ if INDEX.lstat().st_size>limit:limit=max(limit,_index_size(expected))
+ try:
+  return _validate_index(strict_json(private_file(INDEX,limit,mode=0o600 if recovery else None)))
+ except (OSError,ValueError,TypeError,RecursionError):
+  raise rt.Deferred('registration index unavailable') from None
+
+def _check_index_capacity(records,request_id):
+ index=_validate_index(registration_index(records))
+ if request_id is not None and not _index_matches(_INDEX_REQUEST,request_id):
+  raise rt.Deferred('invalid registration request identity')
+ # Independent member contribution, not a fake key inserted into the old
+ # dict (a collision could hide the size increment). A native ID has at most
+ # 20 ASCII digits; the actual request ID length is already known.
+ # -1.7976931348623157e+308 is the conservative finite float example.
+ maximum={'9'*20:['f'*32,'f'*64,request_id,'f'*64 if request_id is not None else None,
+                  -1.7976931348623157e+308]}
+ member=_index_size(maximum)-2
+ # The example occupies 24 bytes on CPython; do not rely on a shorter
+ # implementation spelling if the encoder changes.
+ member+=max(0,_MAX_CREATED_JSON_BYTES-len(json.dumps(maximum['9'*20][4])))
+ if _index_size(index)+member+(2 if index else 0)>REGISTRATION_INDEX_LIMIT:
+  raise rt.Deferred('registration index capacity reached; no task registered')
 
 def root():
  if not rt.INSTALLED:ROOT.mkdir(mode=0o700,exist_ok=True)
@@ -32,17 +97,23 @@ def _read_records(private=None):
   if not p.stem.isdigit():raise rt.Deferred('invalid parked registry name')
   s=p.lstat()
   if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_nlink!=1 or s.st_mode&0o077:raise rt.Deferred('unsafe parked registry record')
-  r=json.loads(p.read_text()) if private is None else private(p)
-  if r.get('id')!=p.stem or r.get('phase') not in ('parked','dispatching','dispatched','held','revoked') or not isinstance(r.get('created'),(int,float)) or not math.isfinite(r['created']):raise rt.Deferred('invalid parked record')
+  if private is not None:r=private(p)
+  elif rt.INSTALLED:
+   from resource_package import strict_json
+   try:r=strict_json(p.read_text())
+   except (ValueError,TypeError,RecursionError):raise rt.Deferred('invalid parked record') from None
+  else:r=json.loads(p.read_text())
+  if type(r) is not dict or r.get('id')!=p.stem or r.get('phase') not in ('parked','dispatching','dispatched','held','revoked') or not isinstance(r.get('created'),(int,float)):raise rt.Deferred('invalid parked record')
+  try:finite=math.isfinite(r['created'])
+  except OverflowError:finite=False
+  if not finite:raise rt.Deferred('invalid parked record')
   records[p.stem]=r
  return records
 def read():
  records=_read_records()
  if rt.INSTALLED:
-  st=INDEX.lstat()
-  if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
-   raise rt.Deferred('unsafe registration index')
-  if json.loads(INDEX.read_text())!=registration_index(records):
+  expected=_validate_index(registration_index(records))
+  if not _exact_index(_read_index(expected),expected):
    raise rt.Deferred('registration history changed; reconcile offline')
  return records
 def register(kind,label,disk,floor,cmd):
@@ -95,6 +166,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  transport=rt.SOURCE_DELIVERY
  protected=transport is not None and hasattr(transport,'preflight_token') and getattr(transport,'ctx',None) is not None
  if rt.INSTALLED and not protected:raise rt.Deferred('protected submission required')
+ if rt.INSTALLED:_check_index_capacity(records,request_id)
  token=transport.new_token() if protected else uuid.uuid4().hex
  if protected:transport.preflight_token(token)
  elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
@@ -116,16 +188,22 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
    i=rt.SOURCE_DELIVERY.add_parked(token,kind,label,disk,floor,cmd,cwd,argv)
   else:
    i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
-  if not i.isdigit() or i in records:raise rt.Deferred('ambiguous parked registration')
+  if not i.isdigit() or i in records or (rt.INSTALLED and not _index_matches(_INDEX_ID,i)):raise rt.Deferred('ambiguous parked registration')
   if stage is not None:stage('post-bind-snapshot')
   t=rt.state()['tasks'][i];rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':dispatch.fingerprint(t),'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
   if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t):raise rt.Deferred('parked identity mismatch')
   if request_id is not None:rec.update(request_id=request_id,request_hash=request_hash(kind,label,disk,floor,cmd,cwd))
+  if rt.INSTALLED:
+   index=_validate_index(registration_index({**records,i:rec}))
+   # If this contradicts the proven prospective bound, never publish a
+   # record/index or retire the journal after an ambiguous external add.
+   if _index_size(index)>REGISTRATION_INDEX_LIMIT:
+    raise rt.Deferred('registration index size exceeds reserved capacity')
   if stage is not None:stage('registry-commit')
   save(i,rec)
   if rt.INSTALLED:
    if stage is not None:stage('index-commit')
-   rt.write_lease(INDEX,registration_index({**records,i:rec}))
+   rt.write_lease(INDEX,index)
    sync_state()
   if protected:
    if stage is not None:stage('commit-confirmation')
@@ -169,7 +247,8 @@ def reconcile_registration(request_id):
               for k in ('payload_hash','request_id'))):
     raise rt.Deferred('invalid registration intent')
    records=_read_records(private)
-   index=private(INDEX)
+   expected_index=_validate_index(registration_index(records))
+   index=_read_index(expected_index,recovery=True)
    with transport.dispatch_read_scope(gate):
     i,rec,raw=transport.registration_recovery_proof(intent,request_id,records)
     # Only the candidate's own write may be missing from the index.
@@ -186,8 +265,10 @@ def reconcile_registration(request_id):
     others={k:v for k,v in records.items() if k!=i}
     candidate={**others,i:rec}
     def exact(a,b):return json.dumps(a,sort_keys=True,allow_nan=False)==json.dumps(b,sort_keys=True,allow_nan=False)
-    if (not exact(index,registration_index(others)) and
-        (previous is None or not exact(index,registration_index(candidate)))):
+    previous_index=_validate_index(registration_index(others))
+    candidate_index=_validate_index(registration_index(candidate))
+    if (not _exact_index(index,previous_index) and
+        (previous is None or not _exact_index(index,candidate_index))):
      raise rt.Deferred('registration index changed')
     if sum(r['phase']=='parked' for r in others.values())>=MAX_PARKED:
      raise rt.Deferred('parked capacity reached')
@@ -205,9 +286,9 @@ def reconcile_registration(request_id):
     if previous is None:save(i,rec)
     # Existing record may reflect an interrupted directory fsync.
     rt.sync_directory(ROOT)
-    if not exact(index,registration_index(candidate)):rt.write_lease(INDEX,registration_index(candidate))
+    if not _exact_index(index,candidate_index):rt.write_lease(INDEX,candidate_index)
     sync_state()
-    if not exact(_read_records(private),candidate) or not exact(private(INDEX),registration_index(candidate)):
+    if not exact(_read_records(private),candidate) or not _exact_index(_read_index(candidate_index,recovery=True),candidate_index):
      raise rt.Deferred('registration recovery verification failed')
     transport._reconfirm_dispatch()
     unchanged()
@@ -335,17 +416,274 @@ def reconciled_snapshot(records):
  JOURNAL.unlink();sync_state()
  return s
 
+# Protected dispatch uses two independent full reads, then only target and
+# authority witnesses. The existing eight-second alarm remains authoritative.
+DISPATCH_SECONDS=8
+DISPATCH_COMMIT_RESERVE=2
+
+def _exact_dispatch(value):
+ return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)
+
+def dispatch_lock_pin(gate,controller):
+ def lock_identity(path,fd):
+  if type(fd) is not int:raise rt.Deferred('dispatch lock unavailable')
+  st=os.fstat(fd);pin=registration_identity(st)
+  if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1
+      or st.st_mode&0o077 or registration_identity(path.lstat())!=pin):
+   raise rt.Deferred('dispatch lock changed')
+  return pin
+ return (id(gate),gate.fd,controller,lock_identity(rt.START,gate.fd),
+         lock_identity(rt.S/'resource-park-controller.lock',controller))
+
+def _dispatch_witness(*,leases=True):
+ # Privately pin the registry filenames, inodes and contents by metadata,
+ # plus the immutable index and lease inventory. The canonical record read
+ # below also checks every record and the exact accepted identity index.
+ def file(path):
+  st=path.lstat()
+  if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077:
+   raise rt.Deferred('dispatch registry witness unavailable')
+  return (*registration_identity(st),st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+ root()
+ directory=registration_identity(ROOT.lstat())
+ names=tuple(sorted((name,file(ROOT/name)) for name in os.listdir(ROOT)))
+ if registration_identity(ROOT.lstat())!=directory:raise rt.Deferred('dispatch registry changed')
+ try:index=file(INDEX)
+ except FileNotFoundError:
+  if rt.INSTALLED:raise
+  index=None
+ lease_pin=tuple(sorted((name,file(rt.S/name)) for name in rt.lease_names())) if leases else None
+ return directory,names,index,lease_pin
+
+def _dispatch_registry(expected=None,*,leases=True):
+ first=_dispatch_witness(leases=leases)
+ current=read()
+ if _dispatch_witness(leases=leases)!=first or expected is not None and _exact_dispatch(current)!=_exact_dispatch(expected):
+  raise rt.Deferred('dispatch registry changed')
+ return current,first
+
+def _dispatch_fence():
+ rt.ensure_current_config();rt.check_emergency()
+ if markers.present(FREEZE) or rt.exists_strict(REGISTRATION) or journal_exists():
+  raise rt.Deferred('dispatch authority changed')
+
+def _phase_witness(previous,current,ident):
+ # The target file can be atomically replaced; all other entries, index
+ # and lease authority must stay exact. Never infer commit from a path.
+ name=ident+'.json'
+ def without(pin):
+  if sum(entry[0]==name for entry in pin[1])!=1:raise rt.Deferred('dispatch target missing')
+  return (pin[0],tuple(entry for entry in pin[1] if entry[0]!=name),*pin[2:])
+ if without(previous)!=without(current):raise rt.Deferred('dispatch registry phase drift')
+
+def _held_plan(s,records,digest):
+ changes={}
+ for ident,record in records.items():
+  if record['phase']!='parked':continue
+  task=s['tasks'].get(ident)
+  state=dispatch.record_state(record,task,digest=digest) if task else 'changed'
+  if state=='changed':
+   changes[ident]={**record,'phase':'held','reason':'identity or stash changed'};continue
+  token=record.get('token','')
+  if not re.fullmatch('[0-9a-f]{32}',token):raise rt.Deferred('invalid parked token')
+  if rt.exists_strict(rt.S/'resource-waiting'/(token+'.json')) or rt.exists_strict(rt.lease_path('v2-'+token)):
+   changes[ident]={**record,'phase':'held','reason':'previous execution evidence'}
+ return changes
+
+def _persist_held_plan(records,pin,changes):
+ # No read-only custody view survives this mutation. Retain the existing
+ # durable reconciliation journal contract only when writing held records.
+ _dispatch_fence()
+ if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
+ fd=os.open(JOURNAL,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+ with os.fdopen(fd,'w') as f:
+  json.dump({'phase':'reconciling','ids':[i for i,r in records.items() if r['phase']=='parked'],'time':time.time()},f)
+  f.flush();os.fsync(f.fileno())
+ sync_state()
+ for ident,record in changes.items():save(ident,record)
+ if _exact_dispatch(read())!=_exact_dispatch({**records,**changes}):raise rt.Deferred('dispatch reconciliation changed')
+ JOURNAL.unlink();sync_state()
+
+def _protected_read(transport,gate,controller,expected):
+ _dispatch_fence()
+ records,pin=_dispatch_registry(expected)
+ observation=transport.capture_dispatch(gate,controller)
+ if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
+ _dispatch_fence()
+ return observation,pin
+
+def _choose_protected(observation,records,report):
+ s=observation.state;digest=observation.fingerprint
+ if not ad.group_ok(s):raise rt.Deferred('queue topology mismatch')
+ eligible=[i for i,r in records.items() if i in s['tasks']
+           and dispatch.eligible_record(r,s['tasks'][i],digest=digest)]
+ if not eligible:report('no-authorized-candidate');return None
+ blocked=pending_groups(s)
+ if all(s['tasks'][i].get('group') in blocked for i in eligible):report('resource-postpone');return None
+ active=ad.active_jobs(s,'-1',digest=digest)
+ return dispatch.choose(s,records,active,ad.snapshot(),blocked,report=report,digest=digest)
+
+def _remaining_dispatch(deadline,report):
+ if deadline-time.monotonic()<=DISPATCH_COMMIT_RESERVE:
+  report('budget-before-phase');return False
+ return True
+
+def _recover_dispatch_intent(transport,gate,controller,records,deadline,report):
+ intents=[i for i,r in records.items() if r['phase']=='dispatching']
+ if len(intents)!=1 or sum(r['phase']=='parked' for r in records.values())>=MAX_PARKED:
+  report('authority-hold');return None
+ ident=intents[0];original=records[ident]
+ try:
+  witnesses=[]
+  for _ in range(2):
+   report('protected-recovery-read')
+   obs,pin=_protected_read(transport,gate,controller,records)
+   # Never turn an unknown, released, manually scheduled or reused native
+   # row into a new admission. Other unresolved registered rows still HOLD.
+   if not ad.group_ok(obs.state):raise rt.Deferred('queue topology mismatch')
+   for key,row in obs.state['tasks'].items():
+    words=rt.words(row);options=words[:words.index('--')] if '--' in words else []
+    if key not in records and (row.get('_protected_route')=='park' or '--parked' in options):
+     raise rt.Deferred('unregistered parked task')
+   for key,record in records.items():
+    if record['phase']!='dispatched':continue
+    row=obs.state['tasks'].get(key)
+    if (not row or obs.fingerprint(row)!=record['fingerprint']
+        or len(row['status'])!=1 or not set(row['status'])<={'Queued','Running','Done'}):
+     raise rt.Deferred('dispatch history changed')
+   target=obs.target(ident,original,'dispatching')
+   if not dispatch.eligible_record({**original,'phase':'parked'},obs.state['tasks'][ident],digest=obs.fingerprint):
+    raise rt.Deferred('dispatch identity changed')
+   transport.assert_unreleased_registration(target.bound.token)
+   witnesses.append((target,pin));del obs
+  first,pin=witnesses[0];second,fresh_pin=witnesses[1]
+  if (first.bound!=second.bound or first.pin!=second.pin or pin!=fresh_pin
+      or first.record!=second.record):raise rt.Deferred('dispatch recovery evidence changed')
+  second.take()
+  _dispatch_fence()
+  if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
+  transport.recheck_dispatch_target(second)
+  if not _remaining_dispatch(deadline,report):return None
+  report('protected-recovery-phase')
+  replacement={**original,'phase':'parked'}
+  save(ident,replacement)
+  expected={**records,ident:replacement}
+  _,after=_dispatch_registry(expected);_phase_witness(pin,after,ident)
+  _dispatch_fence()
+  # Never enqueue or add in the recovery tick. The next normal tick must
+  # independently select this same accepted native ID under fresh admission.
+  report('pre-release-intent-recovered');return None
+ except (rt.Deferred,RuntimeError,ValueError,TypeError,KeyError,AttributeError):
+  # Only proof failure is downgraded to a finite fixed reason: the durable
+  # state write, if attempted, remains uncertain on an I/O/deadline failure.
+  report('authority-hold');return None
+
+def _protected_tick(transport,gate,controller,records,deadline,report):
+ if any(r['phase']=='dispatching' for r in records.values()):
+  return _recover_dispatch_intent(transport,gate,controller,records,deadline,report)
+ report('protected-initial-read')
+ obs,pin=_protected_read(transport,gate,controller,records)
+ changes=_held_plan(obs.state,records,obs.fingerprint)
+ if changes:
+  del obs;_persist_held_plan(records,pin,changes);report('authority-hold');return None
+ ident=_choose_protected(obs,records,report)
+ if ident is None:return None
+ raw_route=not obs.state['tasks'][ident].get('_protected_delivery')
+ del obs
+ report('protected-fresh-read')
+ obs,pin=_protected_read(transport,gate,controller,records)
+ changes=_held_plan(obs.state,records,obs.fingerprint)
+ if changes:
+  del obs;_persist_held_plan(records,pin,changes);report('authority-hold');return None
+ if _choose_protected(obs,records,report)!=ident:
+  report('admission-changed');return None
+ original=records[ident];lock_pin=obs.evidence['lock'];owner=obs.owner
+ if raw_route!= (not obs.state['tasks'][ident].get('_protected_delivery')):
+  report('admission-changed');return None
+ if raw_route:
+  # Mixed endpoint raw candidate: ordinary existing exact raw authorization
+  # is unchanged; never provide a protected recovery permit for raw work.
+  raw_pin=obs.evidence['raw'];target=None
+ else:
+  target=obs.target(ident,original,'parked')
+  transport.assert_unreleased_registration(target.bound.token)
+ del obs
+ _dispatch_fence()
+ if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
+ if not _remaining_dispatch(deadline,report):return None
+ if target is not None:transport.recheck_dispatch_target(target)
+ else:transport.recheck_raw_dispatch(ident,raw_pin)
+ if not _remaining_dispatch(deadline,report):return None
+ _dispatch_fence()
+ if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
+ if not _remaining_dispatch(deadline,report):return None
+ report('protected-phase-write')
+ intent={**original,'phase':'dispatching'}
+ save(ident,intent)
+ expected={**records,ident:intent}
+ _,after=_dispatch_registry(expected);_phase_witness(pin,after,ident)
+ def registry_fence():
+  _dispatch_fence()
+  if _dispatch_registry(expected)[1]!=after:raise rt.Deferred('dispatch registry changed')
+ registry_fence()
+ ack_expected=_dispatch_registry(expected,leases=False)[1]
+ if ack_expected[:3]!=after[:3]:raise rt.Deferred('dispatch registry changed')
+ report('protected-release')
+ if target is not None:transport.release_dispatch_target(target,intent,registry_fence)
+ else:
+  transport.recheck_raw_dispatch(ident,raw_pin)
+  with transport.dispatch_read_scope(gate):
+   transport.enqueue_parked(ident)
+ # Native acknowledgement was successful. A naturally starting/ending
+ # unrelated worker can now change leases, native status or emergency
+ # state; those are future-admission fences, not grounds to erase a known
+ # enqueue acknowledgement. Still require our exact registry and locks.
+ rt.ensure_current_config();transport.endpoint.verify()
+ if (owner!=(os.getpid(),threading.get_ident()) or dispatch_lock_pin(gate,controller)!=lock_pin
+     or _dispatch_registry(expected,leases=False)[1]!=ack_expected):
+  raise rt.Deferred('dispatch acknowledgement registry changed')
+ # Successful native acknowledgement only; failed publication leaves the
+ # existing dispatching fence if it has not durably committed.
+ completed={**intent,'phase':'dispatched'}
+ save(ident,completed)
+ _,committed=_dispatch_registry({**records,ident:completed},leases=False)
+ _phase_witness(ack_expected,committed,ident)
+ return ident
+
+def _legacy_dispatch_tick(gate,records,report):
+ def none(reason):
+  report(reason);return None
+ scope=getattr(rt.SOURCE_DELIVERY,'dispatch_read_scope',None)
+ with scope(gate) if scope is not None else contextlib.nullcontext():
+  s=reconciled_snapshot(records)
+  eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
+  if not eligible:return none("no-authorized-candidate")
+  blocked=pending_groups(s)
+  if all(s['tasks'][i].get('group') in blocked for i in eligible):return none("resource-postpone")
+  active=ad.active_jobs(s,'-1')
+  def enqueue(i):
+   if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.enqueue_parked(i)
+   subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
+  def refresh():return reconciled_snapshot(records)
+  sample=ad.snapshot()
+  return dispatch.dispatch_once(s,records,active,sample,save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,recheck=lambda fresh:dispatch.choose(fresh,records,ad.active_jobs(fresh,'-1'),ad.snapshot(),pending_groups(fresh),report=report),fence=rt.ensure_current_config,report=report)
+
 def tick(report=lambda reason:None):
  def none(reason):
   report(reason);return None
- with rt.lock(rt.S/'resource-park-controller.lock'),tick_budget():
+ protected=False
+ if rt.SOURCE_DELIVERY is not None:
+  from resource_delivery import NativeDelivery
+  protected=isinstance(rt.SOURCE_DELIVERY,NativeDelivery)
+ deadline=time.monotonic()+DISPATCH_SECONDS
+ with rt.lock(rt.S/'resource-park-controller.lock') as controller,tick_budget():
   # Avoid a native snapshot or start-gate acquisition on idle, lease-free
   # ticks. An orphan may remain even when there is no parked work to dispatch.
   if markers.present(FREEZE):return none("frozen")
   if rt.exists_strict(REGISTRATION):raise rt.Deferred('uncertain registration; manual review required')
   if journal_exists():raise rt.Deferred('interrupted reconciliation; manual review required')
   records=read()
-  if not any(r['phase']=='parked' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
+  if not any(r['phase']=='parked' or protected and r['phase']=='dispatching' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
   with rt.Gate(wait=1) as gate:
    rt.ensure_current_config()
    if markers.present(FREEZE):return none("frozen")
@@ -356,26 +694,13 @@ def tick(report=lambda reason:None):
    if parked>MAX_PARKED:raise rt.Deferred('pilot parked capacity exceeded')
    # Recovery/archive is a separate mutation authority, not read-only
    # dispatch inspection. Keep its independent custody observations fresh.
-   recovery.recover_locked()
+   recovery.recover_locked(gate)
    # With no registered work, do not reconcile the registry or enqueue a
    # native task. Recovery remains the same bounded, cooperative check.
+   if protected and (parked or any(r['phase']=='dispatching' for r in records.values())):
+    return _protected_tick(rt.SOURCE_DELIVERY,gate,controller,records,deadline,report)
    if not parked:return none("idle")
-   scope=getattr(rt.SOURCE_DELIVERY,'dispatch_read_scope',None)
-   with scope(gate) if scope is not None else contextlib.nullcontext():
-    s=reconciled_snapshot(records)
-    eligible=[i for i,r in records.items() if i in s['tasks'] and dispatch.eligible_record(r,s['tasks'][i])]
-    if not eligible:return none("no-authorized-candidate")
-    blocked=pending_groups(s)
-    if all(s['tasks'][i].get('group') in blocked for i in eligible):return none("resource-postpone")
-    active=ad.active_jobs(s,'-1')
-    def enqueue(i):
-     if rt.SOURCE_DELIVERY is not None:return rt.SOURCE_DELIVERY.enqueue_parked(i)
-     subprocess.run([P,'enqueue',i],check=True,env=ENV,timeout=3,capture_output=True)
-    def refresh():
-     fresh=reconciled_snapshot(records)
-     return fresh
-    sample=ad.snapshot()
-    return dispatch.dispatch_once(s,records,active,sample,save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,recheck=lambda fresh:dispatch.choose(fresh,records,ad.active_jobs(fresh,'-1'),ad.snapshot(),pending_groups(fresh),report=report),fence=rt.ensure_current_config,report=report)
+   return _legacy_dispatch_tick(gate,records,report)
 
 def pending_groups(s):
  # Ordinary waiting wrappers reserve their own class, not every class.
@@ -425,7 +750,9 @@ def main():
    else:diagnostic('WAIT '+(reason[-1] if reason else 'idle'))
   except rt.LockBusy:diagnostic('WAIT lock-busy')
   except ad.RetryAdmission:diagnostic('WAIT resource-postpone')
-  except TickExpired:diagnostic('HOLD tick-budget')
+  except TickExpired:
+   stage=next((value for value in reversed(reason) if value in ('protected-initial-read','protected-fresh-read','protected-phase-write','protected-release','protected-recovery-read','protected-recovery-phase')),None)
+   diagnostic('HOLD tick-budget'+(' stage='+stage if stage else ''))
   except (OSError,subprocess.SubprocessError):diagnostic('HOLD io')
   except (rt.Deferred,RuntimeError,ValueError,TypeError,KeyError,AttributeError):diagnostic('HOLD authority')
  elif a.action=='revoke':

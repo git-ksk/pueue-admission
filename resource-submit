@@ -304,7 +304,7 @@ def main(_opaque=None):
         if log_is_configured():
             with configured_log(write=False):pass
         try:
-            with rt.Gate():recovery.recover_locked()
+            with rt.Gate() as gate:recovery.recover_locked(gate)
         except rt.Deferred:pass
         return audit()
     if a.kind=='freeze-build':
@@ -343,14 +343,14 @@ def main(_opaque=None):
                         retry='start gate busy before launch'
                     if retry is None:
                         rt.ensure_current_config()
-                        s=rt.state();k,t=ad.own(s,kind,token)
+                        s=rt.state_locked(gate);k,t=ad.own(s,kind,token)
                         if t.get('_protected_delivery') and _opaque is None:return block('protected worker activation required')
                         if rt.config_digest() is not None and rt.words(t)[1:]!=sys.argv[1:]:
                             return block('configured worker argv mismatch')
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib):return block('v2 arguments mismatch')
                         if pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 cwd mismatch')
-                        recovery.recover_locked()
-                        s=rt.state();k,t=ad.own(s,kind,token)
+                        recovery.recover_locked(gate)
+                        s=rt.state_locked(gate);k,t=ad.own(s,kind,token)
                         if t.get('_protected_delivery') and _opaque is None:return block('protected worker activation required')
                         if ad.task_info(t)!=(kind,token,a.disk_mib,a.min_free_gib) or pathlib.Path.cwd().resolve()!=pathlib.Path(t['path']).resolve():return block('v2 identity changed after recovery')
                         if (digest is not None or rt.config_digest() is not None) and rt.words(t)[1:]!=sys.argv[1:]:
@@ -384,14 +384,18 @@ def main(_opaque=None):
                                 return None
                             # No retry around supervise: once launched, even exit 75 is final.
                             filters={'exec_env':{**ENV, **cloud_run.SDK_ENV},'quiet_child':True} if digest is not None else {}
+                            claim_options={}
                             if _opaque is not None:
+                                # The older source fixture retains its no-argument claim API.
+                                from resource_delivery import NativeDelivery
+                                if isinstance(_opaque,NativeDelivery):claim_options={'gate':gate}
                                 if digest:launch_cmd=_opaque.deploy_launch(launch_cmd)
                                 filters.update(exec_env={**_opaque.execution_environment(),
                                     **({os.fsencode(x):os.fsencode(y) for x,y in cloud_run.SDK_ENV.items()} if digest else {})},quiet_child=True,
                                     diagnostic_capture=_opaque.diagnostics())
                             if a.review_profile:filters.update(review_profile=a.review_profile,command_digest=ad.command_digest(t))
                             def read_payload_identity():
-                                current_id,current=ad.own(rt.state(),kind,token)
+                                current_id,current=ad.own(rt.state_locked(gate),kind,token)
                                 if (current_id!=k or type(current.get('id')) is not int or str(current['id'])!=k
                                         or rt.identity(current)!=receipt['created_at']
                                         or waiting.native_attempt(current.get('status'))!=(receipt.get('native_enqueued_at'),receipt.get('native_start'))
@@ -402,12 +406,12 @@ def main(_opaque=None):
                             def verify_payload_identity():
                                 read_payload_identity()
                                 if _opaque is not None:
-                                    try:_opaque.claim()
+                                    try:_opaque.claim(**claim_options)
                                     except (RuntimeError,ValueError,TypeError,OSError,KeyError,AttributeError):raise rt.Deferred('protected payload claim held') from None
                             def recheck_payload_identity():
                                 read_payload_identity()
                                 if _opaque is None:raise rt.Deferred('protected payload claim held')
-                                try:_opaque.recheck_claim()
+                                try:_opaque.recheck_claim(**claim_options)
                                 except (RuntimeError,ValueError,TypeError,OSError,KeyError,AttributeError):raise rt.Deferred('protected payload claim held') from None
                             result=rt.supervise(launch_cmd,slot,fd,gate,monitor,k,rt.identity(t),admitted_leases=admitted_leases,payload_identity=receipt,verify_payload_identity=verify_payload_identity,recheck_payload_identity=recheck_payload_identity,**filters)
                             if receipt is not None:

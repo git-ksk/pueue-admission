@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import select
+import struct
 import subprocess
 import sys
 import time
@@ -24,7 +26,7 @@ def require(ok, message):
 
 
 def actual(role,arg):
-    expected=HELPER_ARG if role=="--helper-run" else MAIN_ARG
+    expected=MAIN_ARG if role=="--main-run" else HELPER_ARG
     require(os.fsencode(arg)==expected,"owned command argv mismatch")
     cwd=Path.cwd()
     require(cwd.name==FIXTURE_CWD+"-generic" and cwd.parent.parent==Path("/tmp").resolve()
@@ -33,9 +35,32 @@ def actual(role,arg):
     # reference spawn. Compare the complete effective environment, including
     # any Darwin/Python injection, and every explicitly supplied entry.
     reference=(cwd.parent/"fixture-env-reference").read_bytes()
-    fingerprint=hashlib.sha256(b"\0".join(k+b"="+v for k,v in sorted(os.environb.items()))).hexdigest().encode("ascii")
+    coop_names={b"RESOURCE_COOPERATIVE_"+x+b"_FD" for x in (b"STOP",b"READY",b"ACK")} if role.startswith("--cooperative-") else set()
+    fingerprint=hashlib.sha256(b"\0".join(k+b"="+v for k,v in sorted(os.environb.items()) if k not in coop_names)).hexdigest().encode("ascii")
     require(all(os.environb.get(k)==v for k,v in FIXTURE_ENV.items())
             and fingerprint==reference,"owned command env mismatch")
+    if role.startswith("--cooperative-"):
+        fds=tuple(int(os.environ["RESOURCE_COOPERATIVE_"+x+"_FD"]) for x in ("STOP","READY","ACK"))
+        if role=="--cooperative-launch":
+            child=subprocess.Popen([sys.executable,"-B",str(HERE),"--cooperative-worker",arg],
+                                   start_new_session=True,pass_fds=fds,stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            for fd in fds:os.close(fd)
+            return child.wait(timeout=25)
+        stop,report,ack=fds
+        os.write(report,struct.pack(">I",os.getpid()));os.close(report)
+        ready=select.select([stop,ack],[],[],8)[0]
+        require(bool(ready),"cooperative ready timeout")
+        if stop in ready:
+            require(os.read(stop,1)==b"","unexpected stop contents")
+            return 0
+        require(os.read(ack,1)==b"A","cooperative acknowledgement invalid")
+        os.close(ack)
+        (cwd/"helper-ready").write_bytes(b"ready\n")
+        require(bool(select.select([stop],[],[],25)[0]),"cooperative EOF timeout")
+        require(os.read(stop,1)==b"","unexpected stop bytes")
+        os.close(stop)
+        return 0
     if role=="--helper-run":
         signal.signal(signal.SIGTERM,signal.SIG_IGN)
         (cwd/"helper-ready").write_bytes(b"ready\n")
@@ -62,7 +87,7 @@ def wait_for(fn, message, seconds=15):
     raise RuntimeError(message)
 
 
-def scenario(q,d):
+def scenario(q,d,cooperative=False):
     import resource_platform
     d["setup"](q)
     private=d["private_file"];python=d["PYTHON"]
@@ -77,7 +102,8 @@ def scenario(q,d):
     env={**q.env,**{os.fsdecode(k):os.fsdecode(v) for k,v in FIXTURE_ENV.items()}}
     command=["unit","--fixture-protected","--label",FIXTURE_LABEL+"-owned",
              "--request-id","owned-helper-stable-fixture","--disk-mib","128","--min-free-gib","15","--",
-             str(marker),"--helper",python,"-B",str(HERE),"--helper-run",os.fsdecode(HELPER_ARG),"--",
+             str(marker),"--cooperative-helper" if cooperative else "--helper",python,"-B",str(HERE),
+             "--cooperative-launch" if cooperative else "--helper-run",os.fsdecode(HELPER_ARG),"--",
              python,"-B",str(HERE),"--main-run",os.fsdecode(MAIN_ARG)]
     try:
         first=d["call"](q,command,cwd,env)
@@ -93,6 +119,10 @@ def scenario(q,d):
         require(start["guardian_pid"]!=start["child_pid"] and rows[start["child_pid"]][1]==start["child_pid"]
                 and rows[start["guardian_pid"]][1]==start["guardian_pid"],
                 "fixture helper wasn't owned independent session")
+        if cooperative:
+            require(start["protocol"]==2 and start["worker_pgid"]==start["worker_pid"]
+                    and rows[start["worker_pid"]][:2]==(start["child_pid"],start["worker_pgid"]),
+                    "cooperative worker not separate direct session")
         waiting=d["generic"](q,request="owned-helper-waited-fixture")
         waiting_row=q.status(waiting,"Stashed")
         require(d["tick"](q)=="" and q.status(waiting,"Stashed")==waiting_row,
@@ -132,7 +162,8 @@ def scenario(q,d):
         def helper_absent():
             if not (outcome/(token+"-helper-done.json")).is_file():return False
             rows=resource_platform.MacOSPlatform().process_rows()
-            return start["guardian_pid"] not in rows and start["child_pid"] not in rows
+            return start["guardian_pid"] not in rows and start["child_pid"] not in rows and (
+                not cooperative or start["worker_pid"] not in rows)
         wait_for(helper_absent,"owned helper termination proof/absence missing",seconds=12)
         if transition_rc==75:
             final_tick=audit()
@@ -142,10 +173,11 @@ def scenario(q,d):
         require(after["created_at"]==waiting_row["created_at"] and (q.root/"executions.txt").read_bytes()==b"executed\n",
                 "waiter identity or launch count changed")
         proof=json.loads((outcome/(token+"-helper-done.json")).read_text())
-        require(proof["exit_code"]==-9 and proof["stop_reason"]=="eof" and not lease.exists(),
+        require(proof["exit_code"]==(0 if cooperative else -9) and proof["stop_reason"]=="eof" and not lease.exists(),
                 "owned helper termination/lease recovery proof missing")
         rows=resource_platform.MacOSPlatform().process_rows()
-        require(start["guardian_pid"] not in rows and start["child_pid"] not in rows and other.poll() is None,
+        require(start["guardian_pid"] not in rows and start["child_pid"] not in rows
+                and (not cooperative or start["worker_pid"] not in rows) and other.poll() is None,
                 "owned helper remained or unrelated helper was terminated")
         archives=list(state.glob("resource-v2-lease-recovered-"+first+"-"+token+"-*-evidence.json"))
         require(len(archives)==1,"expected one recovery archive")
@@ -163,7 +195,8 @@ def scenario(q,d):
                 "helper_stop_reason":proof["stop_reason"],"guardian_and_child_absent":True,
                 "waiter_native_result":"Success","waiter_same_id_once":True,"matching_recovery_samples":2,
                 "lease_archived":True,"unrelated_helper_live":True,"manual_stash_preserved":True,
-                "native_replay_prevented":True,"plaintext_canary_absent":True}
+                "native_replay_prevented":True,"plaintext_canary_absent":True,
+                "cooperative_worker_absent":cooperative}
     finally:
         # Test harness owns this direct Popen only. Actual managed guardian
         # has its own bounded EOF path and no numeric PID signals.
@@ -176,17 +209,18 @@ def main():
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
+    p.add_argument("--cooperative",action="store_true")
     a=p.parse_args()
     d=runpy.run_path(str(HERE.with_name("native-pueue-protected-delivery.py")))
     with d["POC"]["queue"](d["POC"]["executable"](a.pueue),d["POC"]["executable"](a.pueued)) as q:
-        evidence=scenario(q,d)
+        evidence=scenario(q,d,a.cooperative)
     print(json.dumps(evidence,sort_keys=True))
     print("Native protected owned-helper PASS: main exit0, supervisor loss, EOF direct reaped, same keyed waiter once, unrelated live")
 
 
 if __name__=="__main__":
     try:
-        if len(sys.argv)==3 and sys.argv[1] in ("--helper-run","--main-run"):
+        if len(sys.argv)==3 and sys.argv[1] in ("--helper-run","--main-run","--cooperative-launch","--cooperative-worker"):
             sys.exit(actual(*sys.argv[1:]))
         if sys.argv[1:]==["--unrelated"]:
             time.sleep(40);sys.exit(0)

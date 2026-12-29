@@ -344,7 +344,7 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
                     staging.mkdir(mode=0o700)
                     pkg.populate(staging,raw,artifact_sha256,revision)
                     pkg.package_selfcheck(staging,home)
-                    staging.rename(version);pkg.sync_dir(packages)
+                    pkg.publish_generation(fd,staging,version,artifact_sha256,revision)
                 else:
                     version.mkdir(mode=0o700)
                     (version / "__pycache__").mkdir(mode=0o700)

@@ -28,6 +28,15 @@ class Held(ValueError):
     pass
 
 
+class ObservationHeld(Held):
+    # Fixed public reason only; never forward child stderr, exception text,
+    # task arguments, or native command/status data.
+    def __init__(self, reason):
+        if reason not in ("OBSERVER_TIMEOUT","OBSERVER_UNAVAILABLE","INVALID_RECEIPT"):
+            raise Held("migration route held")
+        self.reason=reason
+
+
 def need(condition):
     if not condition:
         raise Held("migration route held")
@@ -204,19 +213,21 @@ def fixed_python(path=Path("/opt/homebrew/bin/python3")):
     return path
 
 
-def run(manager,generation,program,args,lock_fd, *, capture=False):
+def run(manager,generation,program,args,lock_fd, *, capture=False, timeout=10):
     env={k:v for k,v in os.environb.items() if k in ENV_NAMES}
     env[b"HOME"]=os.fsencode(manager)
     env.setdefault(b"PATH",b"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
     # No shell, no caller Python/import overrides, no stdin prompt.
     return subprocess.run([str(fixed_python()),str(generation/program),*args],env=env,stdin=subprocess.DEVNULL,
-                          capture_output=capture,check=False,timeout=10 if capture else None,pass_fds=(lock_fd,))
+                          capture_output=capture,check=False,timeout=timeout if capture else None,pass_fds=(lock_fd,))
 
 
 def protected_receipt(result, ident):
     need(result.returncode==0 and type(result.stdout) is bytes and len(result.stdout)<=legacy.MAX_BYTES)
     obj=package.strict_json(result.stdout)["payload_observation"]
-    need(type(obj) is dict and obj.get("task_id")==ident
+    need(type(obj) is dict and set(obj)=={"task_id","pueue_state","wrapper_result",
+                                       "payload_state","payload_exit_code","cleanup_fence"}
+         and obj.get("task_id")==ident
          and obj.get("pueue_state") in ("Running","Queued","Paused","Stashed","Done")
          and obj.get("payload_state") in ("UNKNOWN","EXIT_OBSERVED")
          and obj.get("cleanup_fence") in ("UNKNOWN","FENCE_OBSERVED","NO_FENCE_OBSERVED"))
@@ -227,7 +238,12 @@ def protected_receipt(result, ident):
     need(wrapper in (None,"Success","Killed","Errored","DependencyFailed","Failed","FailedToSpawn"))
     code=obj.get("payload_exit_code");need(code is None or type(code) is int and -(2**31)<=code<2**31)
     need((obj["payload_state"]=="EXIT_OBSERVED")==(code is not None))
-    return {"epoch":"protected","task_id":ident,"native_state":obj["pueue_state"],
+    state=obj["pueue_state"]
+    # Match the status producer: only a terminal native task has a wrapper
+    # result, and only a native started attempt can carry a payload exit.
+    need(state=="Done" or wrapper is None)
+    need(state in ("Running","Paused","Done") or code is None)
+    return {"epoch":"protected","task_id":ident,"native_state":state,
             "wrapper_result":wrapper,"wrapper_code":wrapper_code,"payload_state":obj["payload_state"],
             "payload_exit_code":code,"cleanup_fence":obj["cleanup_fence"]}
 
@@ -245,17 +261,31 @@ def observe(args, view, manager, generation, verify,lock_fd):
         deadline=time.monotonic()+25
         while True:
             verify()
-            receipt=protected_receipt(run(manager,generation,"resource-status",["--json","--task",ident],lock_fd,capture=True),ident)
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise ObservationHeld("OBSERVER_TIMEOUT")
+            try:
+                observed=run(manager,generation,"resource-status",["--json","--task",ident],
+                             lock_fd,capture=True,timeout=min(10,remaining))
+            except subprocess.TimeoutExpired:
+                raise ObservationHeld("OBSERVER_TIMEOUT") from None
+            except (OSError,subprocess.SubprocessError):
+                raise ObservationHeld("OBSERVER_UNAVAILABLE") from None
+            if observed.returncode!=0:raise ObservationHeld("OBSERVER_UNAVAILABLE")
+            try:receipt=protected_receipt(observed,ident)
+            except (ValueError,TypeError,KeyError,IndexError,AttributeError,RuntimeError,RecursionError,OverflowError):
+                raise ObservationHeld("INVALID_RECEIPT") from None
+            verify()
+            if verb=="wait" and time.monotonic()>=deadline:
+                raise ObservationHeld("OBSERVER_TIMEOUT")
             if verb!="wait" or receipt["native_state"]=="Done":break
-            need(time.monotonic()<deadline)
             time.sleep(min(1,max(0,deadline-time.monotonic())))
     print(json.dumps(receipt,separators=(",",":")))
     return 0
 
 
 def main(argv=None, *, account=login_home):
+    args=sys.argv[1:] if argv is None else argv
     try:
-        args=sys.argv[1:] if argv is None else argv
         login=account()
         with select_lock(login) as (root,lock,stable,lock_fd):
             raw,data,manager,generation=read_active(root,lock,login)
@@ -274,7 +304,11 @@ def main(argv=None, *, account=login_home):
             result=run(manager,generation,program,forward,lock_fd)
             # Keep exact child status; never retry or silence intake 75.
             return result.returncode if result.returncode>=0 else 75
+    except ObservationHeld as error:
+        print("HOLD: observation "+error.reason,file=sys.stderr)
+        return 75
     except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError,RuntimeError,RecursionError,
             OverflowError,subprocess.SubprocessError):
-        print("HOLD: migration route unavailable",file=sys.stderr)
+        message="HOLD: observation ROUTE_UNAVAILABLE" if args and args[0]=="observe" else "HOLD: migration route unavailable"
+        print(message,file=sys.stderr)
         return 75

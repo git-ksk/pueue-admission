@@ -5,6 +5,14 @@ class Auto(unittest.TestCase):
  def test_empty_registry_no_snapshot(self):
   with patch.object(p,'read',return_value={}),patch.object(r,'lock'),patch.object(p,'tick_budget'),patch.object(p,'journal_exists',return_value=False),patch.object(p,'reconciled_snapshot',side_effect=lambda records: (lambda state:(p.reconcile(state,records),state)[1])(r.state())),patch.object(r,'Gate') as g,patch.object(r,'state') as s,patch.object(r,'exists_strict',return_value=False):
    self.assertIsNone(p.tick());s.assert_not_called()
+ def test_legacy_tick_does_not_import_optional_crypto(self):
+  import builtins
+  original=builtins.__import__
+  def deny_optional(name,*args,**kwargs):
+   if name=="resource_delivery" or name.startswith("cryptography"):raise AssertionError("optional protected import on legacy route")
+   return original(name,*args,**kwargs)
+  with patch.object(r,'SOURCE_DELIVERY',None),patch.object(builtins,'__import__',side_effect=deny_optional),patch.object(r,'lock'),patch.object(p,'tick_budget'),patch.object(p,'journal_exists',return_value=False),patch.object(p.markers,'present',return_value=False),patch.object(r,'exists_strict',return_value=False),patch.object(r,'Gate'),patch.object(r,'ensure_current_config'),patch.object(p,'read',return_value={'1':{'phase':'parked'}}),patch.object(p.recovery,'recover_locked'),patch.object(p,'_legacy_dispatch_tick',return_value='1') as legacy:
+   self.assertEqual(p.tick(),'1');legacy.assert_called_once()
  def test_frozen_no_snapshot(self):
   with patch.object(r,'lock'),patch.object(p,'tick_budget'),patch.object(p,'journal_exists',return_value=False),patch.object(p,'reconciled_snapshot',side_effect=lambda records: (lambda state:(p.reconcile(state,records),state)[1])(r.state())),patch.object(r,'Gate'),patch.object(p.markers,'present',return_value=True),patch.object(r,'state') as s:
    self.assertIsNone(p.tick());s.assert_not_called()
