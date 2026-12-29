@@ -320,6 +320,73 @@ Explicit protected task reads use a short, shared lock on the existing
 start-gate inode and one verified snapshot; they never create a lock or
 grant admission authority. Ordinary global status is unchanged.
 
+### Counting observed success in automation
+
+The facade's `wait` exit 0 acknowledges the observation, not task success.
+Set `PROTECTED_TASK_ID` to the native ID from the already accepted protected
+submission record (not a guessed ID, a legacy epoch ID, or an ID read back
+from the observation itself). A caller can use the following as a single
+success check. The example's exit 0 is PASS; exit 1 is HOLD, meaning success
+was not established. HOLD is not permission to resubmit or to clear a fence.
+The 30-second observation timeout is a caller-side bound, not a job timeout.
+
+<!-- protected-wait-success-example -->
+```sh
+/opt/homebrew/bin/python3 - "${PROTECTED_TASK_ID-}" <<'PY'
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+def hold():
+    print("HOLD: protected success not verified; do not resubmit", file=sys.stderr)
+    raise SystemExit(1)
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+def reject_constant(value):
+    raise ValueError("non-JSON number")
+
+if len(sys.argv) != 2 or re.fullmatch(r"(?:0|[1-9][0-9]{0,19})", sys.argv[1], re.ASCII) is None:
+    hold()
+task_id = sys.argv[1]
+try:
+    route = Path.home() / ".local" / "bin" / "resource-migration-route"
+    observed = subprocess.run(
+        [str(route), "observe", "protected", "wait", task_id],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=30, check=False,
+    )
+    if observed.returncode != 0 or type(observed.stdout) is not bytes or len(observed.stdout) > 4096:
+        hold()
+    receipt = json.loads(observed.stdout.decode("utf-8"),
+                         object_pairs_hook=unique_object, parse_constant=reject_constant)
+    expected = {
+        "epoch": "protected", "task_id": task_id, "native_state": "Done",
+        "wrapper_result": "Success", "wrapper_code": None,
+        "payload_state": "EXIT_OBSERVED", "payload_exit_code": 0,
+        "cleanup_fence": "NO_FENCE_OBSERVED",
+    }
+    if type(receipt) is not dict or receipt != expected or type(receipt["payload_exit_code"]) is not int:
+        hold()
+except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, RecursionError):
+    hold()
+print("PASS: protected success observed")
+raise SystemExit(0)
+PY
+```
+<!-- end-protected-wait-success-example -->
+
+Even PASS is an observation of those conditions, not independent verification
+of the payload's external side effects. On HOLD retain the original epoch
+and task ID for any later separately chosen observation. Do not submit again
+solely because the read failed or cleanup remains uncertain.
+
 A payload can report 0 while the wrapper/Pueue task indicates failure (75)
 and its cleanup fence is still present. Do not rerun it on that basis.
 `FENCE_OBSERVED`, `NO_FENCE_OBSERVED` and `UNKNOWN` describe only the
