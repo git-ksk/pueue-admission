@@ -730,7 +730,12 @@ class NativeDelivery:
                 # the authenticated read; verify its signature separately.
                 name=native.token+".release"
                 if sum(n==name for n,_ in fresh[0][1])!=1:raise reject()
-                without=((fresh[0][0],tuple(item for item in fresh[0][1] if item[0]!=name)),*fresh[1:])
+                # Darwin/APFS can change a directory's link count when a
+                # regular entry is published. Only the history directory's
+                # link count may differ for this exact sole addition; retain
+                # device/inode/owner/mode and every preexisting file pin.
+                if fresh[0][0][:4]!=metadata[0][0][:4]:raise reject()
+                without=((metadata[0][0],tuple(item for item in fresh[0][1] if item[0]!=name)),*fresh[1:])
             else:without=fresh
             if without!=metadata:raise reject()
             return fresh

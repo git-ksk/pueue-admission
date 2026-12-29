@@ -206,18 +206,42 @@ def parked(q):
 
 def recover_pre_release(q):
     setup(q)
+    # Real isolated Pueue + authenticated histories at 38 rows without
+    # launching 37 unrelated payloads. The older registrations are revoked
+    # through the existing deny-only entrypoint and remain native stashes.
+    # The separate synthetic scaling tests cover dispatched/Done histories.
+    older={}
+    for n in range(37):
+        old=generic(q,request=REQUEST+"-scale-"+str(n))
+        old_row=q.status(old,"Stashed")
+        revoked=subprocess.run([PYTHON,"-B",str(REPO/"resource_park.py"),"revoke",old],
+            cwd=q.root,env=q.env,capture_output=True,timeout=30)
+        D["absent_metadata"](revoked.stdout+revoked.stderr,CANARIES)
+        require(revoked.returncode==0 and P["rec"](q,old)["phase"]=="revoked" and q.tasks()[old]==old_row,
+                "isolated historical revoke changed native task")
+        older[old]=old_row
     ident=generic(q,request=REQUEST);row=q.status(ident,"Stashed");token=native_token(row)
+    require(len(q.tasks())==38,"native history scale not reached")
     flag=q.root/"fixture-stop-before-release";private_file(flag,b"stop\n")
     tick(q,75)
     require(P["rec"](q,ident)["phase"]=="dispatching","interrupted intent not held")
     require(q.tasks()[ident]==row and not (q.root/"envelopes"/(token+".release")).exists(),"interrupted intent released")
     flag.unlink()
+    start=time.monotonic()
     require(tick(q)=="" and P["rec"](q,ident)["phase"]=="parked","exact pre-release intent not recovered")
-    require(q.tasks()[ident]==row and len(q.tasks())==1 and not (q.root/"executions.txt").exists(),"recovery tick enqueued or added")
+    recovery_elapsed=time.monotonic()-start
+    require(q.tasks()[ident]==row and len(q.tasks())==38 and not (q.root/"executions.txt").exists(),"recovery tick enqueued or added")
+    start=time.monotonic()
     require(tick(q)==ident,"normal next tick did not dispatch same native ID")
+    dispatch_elapsed=time.monotonic()-start
     token,result=terminal(q,ident)
-    require(generic(q,request=REQUEST)==ident and len(q.tasks())==1,"recovery duplicated registration")
+    require(generic(q,request=REQUEST)==ident and len(q.tasks())==38,"recovery duplicated registration")
+    after=q.tasks()
+    require({key:after[key] for key in older}==older,"unrelated native history changed")
     require((q.root/"executions.txt").read_bytes()==b"executed\n","recovery replayed payload")
+    print("NATIVE_DISPATCH_SCALE "+json.dumps({"rows":38,"revoked_stashes":37,
+        "recovery_cli_seconds":round(recovery_elapsed,3),"dispatch_cli_seconds":round(dispatch_elapsed,3),
+        "recovery_enqueue":0,"normal_enqueue":1,"payload":1}),flush=True)
     replay(q,ident,token,result);scan(q)
 
 

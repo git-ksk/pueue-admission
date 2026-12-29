@@ -1,7 +1,7 @@
 """Explicit pilot intake and one-shot dispatcher for cooperative Pueue jobs.
 No restart command, no queue reset, no automatically adopted manual stashes.
 """
-import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib
+import os,json,stat,pathlib,subprocess,uuid,time,sys,math,re,hashlib,signal,contextlib,threading
 import resource_runtime as rt, resource_admission as ad, resource_dispatch as dispatch
 import resource_markers as markers
 import resource_recovery as recovery
@@ -435,7 +435,7 @@ def dispatch_lock_pin(gate,controller):
  return (id(gate),gate.fd,controller,lock_identity(rt.START,gate.fd),
          lock_identity(rt.S/'resource-park-controller.lock',controller))
 
-def _dispatch_witness():
+def _dispatch_witness(*,leases=True):
  # Privately pin the registry filenames, inodes and contents by metadata,
  # plus the immutable index and lease inventory. The canonical record read
  # below also checks every record and the exact accepted identity index.
@@ -452,13 +452,13 @@ def _dispatch_witness():
  except FileNotFoundError:
   if rt.INSTALLED:raise
   index=None
- leases=tuple(sorted((name,file(rt.S/name)) for name in rt.lease_names()))
- return directory,names,index,leases
+ lease_pin=tuple(sorted((name,file(rt.S/name)) for name in rt.lease_names())) if leases else None
+ return directory,names,index,lease_pin
 
-def _dispatch_registry(expected=None):
- first=_dispatch_witness()
+def _dispatch_registry(expected=None,*,leases=True):
+ first=_dispatch_witness(leases=leases)
  current=read()
- if _dispatch_witness()!=first or expected is not None and _exact_dispatch(current)!=_exact_dispatch(expected):
+ if _dispatch_witness(leases=leases)!=first or expected is not None and _exact_dispatch(current)!=_exact_dispatch(expected):
   raise rt.Deferred('dispatch registry changed')
  return current,first
 
@@ -597,7 +597,7 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
   del obs;_persist_held_plan(records,pin,changes);report('authority-hold');return None
  if _choose_protected(obs,records,report)!=ident:
   report('admission-changed');return None
- original=records[ident]
+ original=records[ident];lock_pin=obs.evidence['lock'];owner=obs.owner
  if raw_route!= (not obs.state['tasks'][ident].get('_protected_delivery')):
   report('admission-changed');return None
  if raw_route:
@@ -616,6 +616,7 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
  if not _remaining_dispatch(deadline,report):return None
  _dispatch_fence()
  if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
+ if not _remaining_dispatch(deadline,report):return None
  report('protected-phase-write')
  intent={**original,'phase':'dispatching'}
  save(ident,intent)
@@ -625,15 +626,28 @@ def _protected_tick(transport,gate,controller,records,deadline,report):
   _dispatch_fence()
   if _dispatch_registry(expected)[1]!=after:raise rt.Deferred('dispatch registry changed')
  registry_fence()
+ ack_expected=_dispatch_registry(expected,leases=False)[1]
+ if ack_expected[:3]!=after[:3]:raise rt.Deferred('dispatch registry changed')
  report('protected-release')
  if target is not None:transport.release_dispatch_target(target,intent,registry_fence)
  else:
   transport.recheck_raw_dispatch(ident,raw_pin)
   with transport.dispatch_read_scope(gate):
    transport.enqueue_parked(ident)
- registry_fence()
- # Successful native acknowledgement only; failure leaves dispatching.
- save(ident,{**intent,'phase':'dispatched'})
+ # Native acknowledgement was successful. A naturally starting/ending
+ # unrelated worker can now change leases, native status or emergency
+ # state; those are future-admission fences, not grounds to erase a known
+ # enqueue acknowledgement. Still require our exact registry and locks.
+ rt.ensure_current_config();transport.endpoint.verify()
+ if (owner!=(os.getpid(),threading.get_ident()) or dispatch_lock_pin(gate,controller)!=lock_pin
+     or _dispatch_registry(expected,leases=False)[1]!=ack_expected):
+  raise rt.Deferred('dispatch acknowledgement registry changed')
+ # Successful native acknowledgement only; failed publication leaves the
+ # existing dispatching fence if it has not durably committed.
+ completed={**intent,'phase':'dispatched'}
+ save(ident,completed)
+ _,committed=_dispatch_registry({**records,ident:completed},leases=False)
+ _phase_witness(ack_expected,committed,ident)
  return ident
 
 def _legacy_dispatch_tick(gate,records,report):
@@ -657,8 +671,10 @@ def _legacy_dispatch_tick(gate,records,report):
 def tick(report=lambda reason:None):
  def none(reason):
   report(reason);return None
- from resource_delivery import NativeDelivery
- protected=isinstance(rt.SOURCE_DELIVERY,NativeDelivery)
+ protected=False
+ if rt.SOURCE_DELIVERY is not None:
+  from resource_delivery import NativeDelivery
+  protected=isinstance(rt.SOURCE_DELIVERY,NativeDelivery)
  deadline=time.monotonic()+DISPATCH_SECONDS
  with rt.lock(rt.S/'resource-park-controller.lock') as controller,tick_budget():
   # Avoid a native snapshot or start-gate acquisition on idle, lease-free

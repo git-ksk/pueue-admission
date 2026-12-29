@@ -140,6 +140,37 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(self.enqueued,[ident]);self.assertEqual(self.registry_bytes(ident),before)
         self.assertEqual(self.index.read_bytes(),index)
 
+    def test_expected_release_creation_allows_apfs_history_directory_nlink_change_only(self):
+        ident,token=self.parked(0,3)
+        pin=self.transport._snapshot_metadata_pin
+        def apfs_pin():
+            fresh=pin()
+            exists=any(name==token+".release" for name,_ in fresh[0][1])
+            # Model Darwin's regular-entry nlink semantics even if the
+            # fixture filesystem is not APFS. Other pins are unchanged.
+            history=((*fresh[0][0][:4],999+int(exists)),fresh[0][1])
+            return (history,*fresh[1:])
+        with patch.object(self.transport,"_snapshot_metadata_pin",side_effect=apfs_pin):
+            self.assertEqual(self.service(),("DISPATCH "+ident,""))
+        self.assertTrue((self.history/(token+".release")).exists())
+        self.assertEqual(self.enqueued,[ident])
+        self.assertEqual(park.read()[ident]["phase"],"dispatched")
+
+    def test_release_history_directory_identity_drift_is_not_nlink_exception(self):
+        ident,token=self.parked(0,3)
+        pin=self.transport._snapshot_metadata_pin
+        def changed():
+            fresh=pin()
+            if any(name==token+".release" for name,_ in fresh[0][1]):
+                history=((fresh[0][0][0],fresh[0][0][1]+1,*fresh[0][0][2:]),fresh[0][1])
+                return (history,*fresh[1:])
+            return fresh
+        with patch.object(self.transport,"_snapshot_metadata_pin",side_effect=changed):
+            self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
+        self.assertTrue((self.history/(token+".release")).exists())
+        self.assertEqual(self.enqueued,[])
+        self.assertEqual(park.read()[ident]["phase"],"dispatching")
+
     def test_custody_lost_after_phase_or_release_never_enqueues(self):
         ident,token=self.parked(0,3)
         save=park.save
@@ -160,6 +191,81 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(park.read()[ident]["phase"],"dispatching")
         self.assertEqual(self.service(),("","DISPATCH WAIT authority-hold"))
         self.assertEqual(self.enqueued,[]);self.assertNotIn("add",self.calls)
+
+    def test_confirmed_enqueue_records_dispatched_despite_unrelated_post_ack_lease_drift(self):
+        ident,token=self.parked(0,3)
+        endpoint=self.endpoint.call.side_effect
+        # Synthetic unrelated marker after native enqueue acknowledgement.
+        # It must not change the already confirmed enqueue into uncertainty.
+        lease=self.state/("resource-v2-"+"e"*32+"-lease.json")
+        def acknowledged(args):
+            result=endpoint(args)
+            if args[0]=="enqueue":
+                self.put(lease,{"phase":"running"})
+                self.put(self.state/"resource-v2-fixture-emergency.json",{"phase":"fixture"})
+                park.FREEZE.write_bytes(b"fixture-freeze");park.FREEZE.chmod(0o600)
+            return result
+        self.endpoint.call.side_effect=acknowledged
+        self.assertEqual(self.service(),("DISPATCH "+ident,""))
+        self.assertEqual(park.read()[ident]["phase"],"dispatched")
+        self.assertEqual(self.enqueued,[ident])
+        self.assertTrue((self.history/(token+".release")).exists())
+        self.assertEqual(lease.read_bytes(),json.dumps({"phase":"running"}).encode())
+        self.assertEqual((self.state/"resource-v2-fixture-emergency.json").read_bytes(),json.dumps({"phase":"fixture"}).encode())
+        self.assertEqual(park.FREEZE.read_bytes(),b"fixture-freeze")
+        self.assertEqual(self.service(),("","DISPATCH WAIT frozen"))
+        self.assertEqual(self.enqueued,[ident])
+
+    def _post_ack_drift(self,mode):
+        ident,token=self.parked(0,3)
+        endpoint=self.endpoint.call.side_effect
+        def acknowledged(args):
+            result=endpoint(args)
+            if args[0]=="enqueue":
+                if mode=="target":park.save(ident,park.read()[ident])
+                if mode=="index":rt.write_lease(self.index,json.loads(self.index.read_bytes()))
+            return result
+        self.endpoint.call.side_effect=acknowledged
+        def ensure():
+            if mode=="config" and self.enqueued:raise rt.Deferred("fixture config changed")
+        with patch.object(rt,"ensure_current_config",side_effect=ensure):
+            self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
+        self.assertEqual(park.read()[ident]["phase"],"dispatching")
+        self.assertEqual(self.enqueued,[ident])
+        self.assertTrue((self.history/(token+".release")).exists())
+        self.assertNotIn("add",self.calls)
+
+    def test_confirmed_enqueue_target_inode_drift_holds(self):self._post_ack_drift("target")
+
+    def test_confirmed_enqueue_index_inode_drift_holds(self):self._post_ack_drift("index")
+
+    def test_confirmed_enqueue_config_drift_holds(self):self._post_ack_drift("config")
+
+    def test_final_registry_scan_consuming_reserve_waits_without_phase_write(self):
+        ident,token=self.parked(0,3)
+        original=park._dispatch_registry
+        before=self.registry_bytes();native=json.dumps(self.queue,sort_keys=True)
+        # Advance only the logical deadline clock during the last registry
+        # scan after the final target proof. Actual SIGALRM remains intact.
+        class Clock:
+            now=0.
+            def monotonic(self):return self.now
+        clock=Clock();checks=[]
+        recheck=self.transport.recheck_dispatch_target
+        def proof(*args,**kwargs):
+            result=recheck(*args,**kwargs);checks.append(True);return result
+        def registry(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if checks:clock.now=7.
+            return result
+        fake_time=__import__("types").SimpleNamespace(monotonic=clock.monotonic)
+        with patch.object(park,"time",fake_time),patch.object(self.transport,"recheck_dispatch_target",side_effect=proof),              patch.object(park,"_dispatch_registry",side_effect=registry):
+            self.assertEqual(self.service(),("","DISPATCH WAIT budget-before-phase"))
+        self.assertTrue(checks)
+        self.assertEqual(self.registry_bytes(),before)
+        self.assertEqual(json.dumps(self.queue,sort_keys=True),native)
+        self.absent_release(token);self.assertEqual(self.enqueued,[])
+        self.assertFalse(park.journal_exists())
 
     def test_negative_never_released_recovery_keeps_exact_intent(self):
         ident,token=self.parked(0,3,"dispatching")
