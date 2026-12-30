@@ -225,6 +225,24 @@ class PostBindIntake(unittest.TestCase):
         self.assertFalse(self.journal.exists())
         self.assertEqual(self.calls.count('add'),1);self.assertNotIn('enqueue',self.calls)
 
+    def test_native_forward_peer_transition_requires_strict_enqueue_start_and_terminal(self):
+        verify=delivery.NativeDelivery._verify_intake_queue
+        stamp='2026-12-30T01:02:03+00:00'
+        def raw(status):
+            return {'groups':{},'tasks':{'1':{'id':1,'status':status},'2':{'id':2,'status':{'Stashed':{'enqueue_at':None}}}}}
+        queued={'Queued':{'enqueued_at':stamp}}
+        running={'Running':{'enqueued_at':stamp,'start':stamp}}
+        done={'Done':{'enqueued_at':stamp,'start':stamp,'end':stamp,'result':'Success'}}
+        verify(raw(queued),raw(running),'2')
+        verify(raw(running),raw(done),'2')
+        for old,new in ((queued,{'Running':{'enqueued_at':stamp}}),
+                        (queued,{'Running':{'enqueued_at':stamp,'start':'bad'}}),
+                        ({'Queued':{'enqueued_at':'bad'}},running),
+                        ({'Running':{'enqueued_at':stamp}},done),
+                        (running,{'Done':{'enqueued_at':stamp,'start':stamp,'end':stamp,'result':'unknown'}})):
+            with self.subTest(old=old,new=new),self.assertRaises((PayloadUnavailable,RuntimeError,ValueError)):
+                verify(raw(old),raw(new),'2')
+
     def test_actual_prebind_drift_holds_original_unbound_stash_without_replay(self):
         self.seed(0,2)
         t=self.transport;native=t.native

@@ -938,8 +938,13 @@ class NativeDelivery:
             if new_phase not in {"Queued":{"Running","Done"},"Running":{"Done"}}.get(phase,set()):raise reject()
             old_data,new_data=before[phase],after[new_phase]
             if type(old_data) is not dict or type(new_data) is not dict:raise reject()
-            # Existing strict native terminal-result/timestamp validation;
-            # no new parsing or optimistic interpretation of a receipt.
+            # Reuse existing strict native enqueue/start and terminal
+            # evidence checks; no optimistic interpretation of a peer.
+            from resource_package import valid_stamp
+            from resource_waiting import native_attempt
+            if (phase=="Queued" and not valid_stamp(old_data.get("enqueued_at"))
+                    or phase=="Running" and native_attempt(before) is None
+                    or native_attempt(after) is None):raise reject()
             if new_phase=="Done":
                 from resource_legacy_routing import _native_status
                 _native_status(after)
