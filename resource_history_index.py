@@ -157,9 +157,12 @@ def _finite_time(value):
 
 def _terminal_facts(value, binding, terminal, state):
     """Typed sanitized C fact, independent of payload/argv/native authority."""
-    _need(_shape(value, ("schema", "proof_kind", "group", "telemetry"))
+    groups={"review":("cloud-review",),"unit":("unit",),"build":("heavy","build"),
+            "heavy":("heavy",),"emulator":("heavy",),"simulator":("heavy",),
+            "deploy":("heavy",),"parallel":("opportunistic",)}
+    _need(_shape(value, ("schema", "proof_kind", "kind", "group", "telemetry"))
           and type(value["schema"]) is int and value["schema"] == 1
-          and value["group"] in ("cloud-review", "unit", "heavy", "default", "opportunistic", "build"))
+          and type(value["kind"]) is str and value["kind"] in groups and value["group"] in groups[value["kind"]])
     kind=value["proof_kind"];fact=value["telemetry"]
     if state=="ABORTED":
         _need(kind=="ABORTED" and terminal is None and fact is None)
@@ -172,7 +175,7 @@ def _terminal_facts(value, binding, terminal, state):
               and fact["key"]==_sha((binding["task_id"]+"|"+binding["created_at"]).encode())
               and _finite_time(fact["created"]) and _finite_time(fact["ended"])
               and datetime.fromisoformat(binding["created_at"].replace("Z","+00:00")).timestamp()==fact["created"]
-              and fact["kind"] in ("review","unit","build","heavy","emulator","simulator","deploy","parallel")
+              and fact["kind"]==value["kind"]
               and all(_hex(fact[k],_HEX64) for k in ("repo_hash","command_hash"))
               and all(fact[k] is None or _finite_time(fact[k]) for k in ("enqueued","started","registry_created"))
               and fact["ended"]>=fact["created"])
@@ -533,7 +536,7 @@ class HistoryIndex:
         if not allow_intent:
             _need(_absent(afd, INTENT))
 
-    def _validate_shard(self, data, bucket, generation):
+    def _validate_shard(self, data, bucket, generation, *, c_enabled=False):
         _need(type(data) is dict and len(data) <= SHARD_ENTRIES)
         for key, value in data.items():
             kind, token, actual = _typed_key(key)
@@ -542,18 +545,20 @@ class HistoryIndex:
                 _alias_entry(value)
             else:
                 _token_entry(value, token, self.scope, self.identity_ref)
+                _need(("terminal_facts" in value)==(c_enabled and value["state"]!="HOT"))
                 self._check_generation(value, generation)
 
-    def _terminal_capacity(self, name, epoch, data):
+    def _terminal_reserve(self, size, data):
         # Reserve the maximum eventual terminal entry for EVERY HOT token in
-        # this shard, not merely the newly inserted one. This bounds skew and
-        # prevents an otherwise admissible registration from becoming forever
-        # unretirable because the terminal receipt is larger than the intent.
-        raw=self._encode(name,epoch,data,SHARD_LIMIT)
+        # this shard, not merely the newly inserted one. Reuse the verified
+        # encoded byte length when reading or committing; no duplicate MAC.
         reserve=sum(TERMINAL_RECORD_LIMIT-len(_canonical(v))
                     for k,v in data.items() if k.startswith("token:") and v["state"]=="HOT")
         _need(reserve>=0 and all(len(_canonical(v))<=TERMINAL_RECORD_LIMIT for k,v in data.items() if k.startswith("token:"))
-              and len(raw)+reserve<=SHARD_LIMIT)
+              and size+reserve<=SHARD_LIMIT)
+
+    def _terminal_capacity(self, name, epoch, data):
+        self._terminal_reserve(len(self._encode(name,epoch,data,SHARD_LIMIT)),data)
 
     def _shard(self, fd, root, bucket):
         name = _shard_name(bucket)
@@ -561,7 +566,9 @@ class HistoryIndex:
         descriptor = root["shards"][bucket]
         _need(_sha(raw) == descriptor["digest"])
         values = self._decode(name, root["epoch"], raw)
-        self._validate_shard(values, bucket, root["generation"])
+        c_enabled=_c_enabled(root.get("runtime"))
+        self._validate_shard(values, bucket, root["generation"], c_enabled=c_enabled)
+        if c_enabled:self._terminal_reserve(len(raw),values)
         _need(len(values) == descriptor["count"])
         return values, pin
 
@@ -573,10 +580,10 @@ class HistoryIndex:
                    (ref == current and value["key_proof"] == generation["key_proof"]))
               and (ref["version"] == current["version"] or ref["key_id"] != current["key_id"]))
 
-    def _all_pairs(self, shards, generation):
+    def _all_pairs(self, shards, generation, *, c_enabled=False):
         aliases, tokens, lineage, key_ids = {}, {}, {}, {}
         for bucket, data in enumerate(shards):
-            self._validate_shard(data, bucket, generation)
+            self._validate_shard(data, bucket, generation, c_enabled=c_enabled)
             for key, value in data.items():
                 kind, identity, _ = _typed_key(key)
                 destination = aliases if kind == "alias" else tokens
@@ -637,7 +644,7 @@ class HistoryIndex:
                     _need(key not in shards[bucket])
                     shards[bucket][key] = copy.deepcopy(entry)
                     _need(len(shards[bucket]) <= SHARD_ENTRIES)
-            pairs = self._all_pairs(shards, generation)
+            pairs = self._all_pairs(shards, generation, c_enabled=_c_enabled(runtime))
             _manifest(migration_manifest, self.scope, generation, native_tail, len(pairs), projection_digest(pairs))
             self._validate_tail_projection(pairs, native_tail, migration_manifest["inventory"]["native"]["count"])
             raw_manifest = self._encode(MANIFEST, epoch, migration_manifest, MANIFEST_LIMIT)
@@ -767,7 +774,7 @@ class HistoryIndex:
         for bucket in range(BUCKETS):
             data, pin = self._shard(fd, root, bucket)
             shards.append(data); pins.append((bucket, pin))
-        pairs = self._all_pairs(shards, root["generation"])
+        pairs = self._all_pairs(shards, root["generation"], c_enabled=_c_enabled(root.get("runtime")))
         raw, pin = _read(fd, MANIFEST, MANIFEST_LIMIT)
         _need(_sha(raw) == root["manifest_sha256"])
         manifest = self._decode(MANIFEST, root["epoch"], raw)
@@ -945,8 +952,10 @@ class HistoryIndex:
         for bucket, (data, pin) in sorted(loaded.items()):
             if change_buckets is not None and bucket not in change_buckets:
                 continue
-            self._validate_shard(data, bucket, generation)
+            c_enabled=_c_enabled(new_root.get("runtime"))
+            self._validate_shard(data, bucket, generation, c_enabled=c_enabled)
             raw = self._encode(_shard_name(bucket), root["epoch"], data, SHARD_LIMIT)
+            if c_enabled:self._terminal_reserve(len(raw),data)
             descriptor = {"digest": _sha(raw), "count": len(data)}
             new_root["shards"][bucket] = descriptor
             changed[bucket] = (raw, pin, descriptor)

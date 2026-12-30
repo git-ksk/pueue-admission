@@ -38,7 +38,7 @@ def fact(record,kind="STARTED_EXIT"):
     binding=record["binding"];birth=datetime.fromisoformat(binding["created_at"]).timestamp()
     term=record["terminal"];wrapper=term["wrapper_result"]
     result=wrapper if wrapper in ("Success","Failed","Killed","DependencyFailed") else "Other"
-    return {"schema":1,"proof_kind":kind,"group":"unit","telemetry":{
+    return {"schema":1,"proof_kind":kind,"kind":"unit","group":"unit","telemetry":{
         "task_id":binding["task_id"],"key":hi._sha((binding["task_id"]+"|"+binding["created_at"]).encode()),
         "created":birth,"kind":"unit","repo_hash":fixtures.sha("repo"),"command_hash":fixtures.sha("command"),
         "enqueued":birth,"started":birth if kind=="STARTED_EXIT" else None,"ended":birth+1,
@@ -76,12 +76,16 @@ class RetirementSchemaTests(unittest.TestCase):
         dep["terminal_facts"]=fact(dep,"VERIFIED_NO_START");hi._token_entry(dep,dep_t,fixtures.SCOPE,fixtures.IDENTITY)
         spawn_t,spawn=fixtures.pair(3,"ARCHIVED");spawn["terminal"].update(wrapper_result="FailedToSpawn",payload_state="UNKNOWN",payload_exit_code=None)
         spawn["terminal_facts"]=fact(spawn,"VERIFIED_NO_START");hi._token_entry(spawn,spawn_t,fixtures.SCOPE,fixtures.IDENTITY)
-        abort_t,abort=fixtures.pair(4,"ABORTED");abort["terminal_facts"]={"schema":1,"proof_kind":"ABORTED","group":"unit","telemetry":None}
+        abort_t,abort=fixtures.pair(4,"ABORTED");abort["terminal_facts"]={"schema":1,"proof_kind":"ABORTED","kind":"unit","group":"unit","telemetry":None}
         hi._token_entry(abort,abort_t,fixtures.SCOPE,fixtures.IDENTITY)
         for obj,key,wrong in ((r,"key","f"*64),(r,"task_id","2"),(r,"created",NOW+1),
                               (dep,"started",NOW),(dep,"exit_code",0),(spawn,"result","Success")):
             bad=copy.deepcopy(obj);bad["terminal_facts"]["telemetry"][key]=wrong
             self.assert_held(hi._token_entry,bad,bad["binding"]["token"],fixtures.SCOPE,fixtures.IDENTITY)
+        bad=copy.deepcopy(r);bad["terminal_facts"]["group"]="build"
+        self.assert_held(hi._token_entry,bad,t,fixtures.SCOPE,fixtures.IDENTITY)
+        bad=copy.deepcopy(abort);bad["terminal_facts"].pop("kind")
+        self.assert_held(hi._token_entry,bad,abort_t,fixtures.SCOPE,fixtures.IDENTITY)
         bad=copy.deepcopy(abort);bad["terminal_facts"]["telemetry"]=fact(r)["telemetry"]
         self.assert_held(hi._token_entry,bad,abort_t,fixtures.SCOPE,fixtures.IDENTITY)
         t,hot=fixtures.pair(5,bound=True);hot["terminal_facts"]=fact(r)
@@ -130,5 +134,45 @@ class RetirementSchemaTests(unittest.TestCase):
         legacy={k:v for k,v in rtime.items() if k not in hi._RUNTIME_C}
         hi._runtime_fields(legacy)
         legacy["retirement"]=None;self.assert_held(hi._runtime_fields,legacy)
+
+
+    def signed_shard_replace(self,store,index,anchor,token,update):
+        # Synthetic signed-but-structurally-invalid state reproduces failures
+        # at the selected-read boundary without an actual mutation authority.
+        bucket=int(token[:2],16);name=hi._shard_name(bucket)
+        with store._dirs() as (fd,afd):
+            snap=store._load(fd,afd);root=copy.deepcopy(snap[0]);data,_=store._shard(fd,root,bucket)
+        update(data["token:"+token])
+        raw=store._encode(name,root["epoch"],data,hi.SHARD_LIMIT)
+        root["shards"][bucket]={"digest":hi._sha(raw),"count":len(data)}
+        rr=store._encode(hi.ROOT,root["epoch"],root,hi.ROOT_LIMIT)
+        aa=store._encode(hi.ANCHOR,root["epoch"],store._anchor_value(root,rr),hi.ANCHOR_LIMIT,True)
+        (index/name).write_bytes(raw);(index/hi.ROOT).write_bytes(rr);(anchor/hi.ANCHOR).write_bytes(aa)
+
+    def test_selected_c_terminal_facts_required_legacy_facts_forbidden(self):
+        token,record=fixtures.pair(1,"ARCHIVED");record["terminal_facts"]=fact(record)
+        store,index,anchor,_=self.fixture([(token,record)],tail=fixtures.raw_tail())
+        self.assertEqual(store.lookup_token(token),record)
+        self.signed_shard_replace(store,index,anchor,token,lambda r:r.pop("terminal_facts"))
+        before=self.snapshot(index,anchor)
+        self.assert_held(store.lookup_token,token);self.assert_held(store.resolve_alias,record["alias"],record["contract"]);self.assert_held(store.audit)
+        self.assertEqual(self.snapshot(index,anchor),before)
+        legacy=fixtures.TestHistoryIndex();self.addCleanup(legacy.doCleanups)
+        token,record=fixtures.pair(2,"ARCHIVED")
+        store,index,anchor=legacy.fixture([(token,record)],tail=fixtures.raw_tail())
+        self.signed_shard_replace(store,index,anchor,token,lambda r:r.update(terminal_facts=fact(r)))
+        before=self.snapshot(index,anchor)
+        self.assert_held(store.lookup_token,token);self.assert_held(store.audit)
+        self.assertEqual(self.snapshot(index,anchor),before)
+
+    def test_selected_c_signed_shard_future_reserve_is_checked(self):
+        first=fixtures.pair(1,bound=True,alias_bucket=1,token_bucket=2)
+        second=fixtures.pair(2,bound=True,alias_bucket=3,token_bucket=2)
+        store,index,anchor,_=self.fixture([first,second],tail=fixtures.raw_tail())
+        self.assertLess((index/hi._shard_name(2)).stat().st_size,6000)
+        before=self.snapshot(index,anchor)
+        with patch.object(hi,"SHARD_LIMIT",6000):
+            self.assert_held(store.lookup_token,first[0]);self.assert_held(store.audit)
+        self.assertEqual(self.snapshot(index,anchor),before)
 
 if __name__=="__main__":unittest.main()
