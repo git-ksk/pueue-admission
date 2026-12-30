@@ -82,6 +82,45 @@ class RetirementTransactionTests(unittest.TestCase):
         self.held(self.store.begin_retirement,self.root,plan,self.hot)
         self.assertEqual(self.snapshot(),before)
 
+    def test_typed_projection_and_retained_facts_cannot_reencode(self):
+        original=self.snapshot()
+        projection=copy.deepcopy(self.projection)
+        projection["latest"][0][0]=int(projection["latest"][0][0])
+        self.assertEqual(projection,self.projection)
+        self.held(self.store.plan_retirement,self.root,self.token,self.archived,self.hot,self.cold,
+                  projection,self.before,self.after)
+        projection=copy.deepcopy(self.projection)
+        projection["days"][0]["max_end"]=int(projection["days"][0]["max_end"])
+        self.assertEqual(projection,self.projection)
+        self.held(self.store.plan_retirement,self.root,self.token,self.archived,self.hot,self.cold,
+                  projection,self.before,self.after)
+        self.assertEqual(original,self.snapshot())
+        root=self.archive();original=self.snapshot()
+        removed={**copy.deepcopy(self.archived),"native_presence":"REMOVED"}
+        removed["terminal_facts"]["telemetry"]["created"]=int(removed["terminal_facts"]["telemetry"]["created"])
+        self.assertEqual(removed,{**self.archived,"native_presence":"REMOVED"})
+        cold={"count":0,"digest":fixtures.sha("empty-retained")}
+        self.held(self.store.plan_retirement,root,self.token,removed,[],cold,self.projection,self.before,self.after)
+        removed={**self.archived,"native_presence":"REMOVED"}
+        self.held(self.store.plan_retirement,root,self.token,removed,[],cold,projection,self.before,self.after)
+        self.assertEqual(original,self.snapshot())
+
+    def test_projection_retains_partially_live_cutoff_day(self):
+        fact=copy.deepcopy(self.archived["terminal_facts"]["telemetry"])
+        day=int(fact["ended"]//86400);base=day*86400
+        fact["ended"]=base+30
+        prior={"latest":[],"days":[{"day":day,"count":2,"size":300,"digest":fixtures.sha("prior-day"),
+                   "max_end":base+20}],"watermark":base+hi.PROJECTION_RETENTION,
+               "omitted_max":None}
+        updated={"latest":[[fact["registry_created"],int(fact["task_id"])]],
+                 "days":[{"day":day,"count":3,"size":450,"digest":fixtures.sha("updated-day"),
+                          "max_end":base+30}],"watermark":base+hi.PROJECTION_RETENTION+10,"omitted_max":None}
+        hi._projection_advance(prior,updated,fact)
+        bad=copy.deepcopy(updated);bad["days"][0]["count"]=2
+        self.held(hi._projection_advance,prior,bad,fact)
+        bad=copy.deepcopy(updated);bad["omitted_max"]=base+1
+        self.held(hi._projection_advance,prior,bad,fact)
+
     def test_plan_only_orphan_is_denial_only_before_index_marker(self):
         plan=self.plan()
         with patch.object(self.store,"_commit_changes",side_effect=OSError("synthetic-before-index-marker")):

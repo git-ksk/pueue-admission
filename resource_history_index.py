@@ -297,21 +297,21 @@ def _projection_advance(old,new,fact):
     if created is not None:
         ident=int(fact["task_id"]);_need(all(x[1]!=ident for x in latest))
         latest=sorted(latest+[[created,ident]])[-8:]
-    _need(new["latest"]==latest)
+    _need(_canonical(new["latest"])==_canonical(latest))
     previous={d["day"]:d for d in old["days"] if d["max_end"]>=cutoff}
     omitted=[d["max_end"] for d in old["days"] if d["max_end"]<cutoff]
     if old["omitted_max"] is not None:omitted.append(old["omitted_max"])
     observed={d["day"]:d for d in new["days"]}
     if fact["ended"]<cutoff:
         omitted.append(fact["ended"])
-        _need(observed==previous)
+        _need(_canonical(new["days"])==_canonical(list(previous.values())))
     else:
         day=int(fact["ended"]//86400);prior=previous.get(day);current=observed.get(day)
         _need(current is not None and current["count"]==(1 if prior is None else prior["count"]+1)
-              and current["max_end"]==(fact["ended"] if prior is None else max(prior["max_end"],fact["ended"]))
+              and _canonical(current["max_end"])==_canonical(fact["ended"] if prior is None else max(prior["max_end"],fact["ended"]))
               and (prior is None or (current["digest"]!=prior["digest"] and current["size"]>prior["size"])))
-        _need({k:v for k,v in observed.items() if k!=day}=={k:v for k,v in previous.items() if k!=day})
-    _need(new["omitted_max"]==(max(omitted) if omitted else None))
+        _need(_canonical([v for k,v in observed.items() if k!=day])==_canonical([v for k,v in previous.items() if k!=day]))
+    _need(_canonical(new["omitted_max"])==_canonical(max(omitted) if omitted else None))
 
 
 def _retirement_marker(value):
@@ -1009,8 +1009,9 @@ class HistoryIndex:
             _projection_advance(runtime["projection"],plan["projection_after"],new["terminal_facts"]["telemetry"])
         else:
             _need(old["state"]=="ARCHIVED" and old["native_presence"]=="RETAINED"
-                  and new=={**old,"native_presence":"REMOVED"} and "terminal_facts" in old
-                  and plan["hot_after"]==runtime["hot"] and plan["projection_after"]==runtime["projection"]
+                  and _canonical(new)==_canonical({**old,"native_presence":"REMOVED"}) and "terminal_facts" in old
+                  and _canonical(plan["hot_after"])==_canonical(runtime["hot"])
+                  and _canonical(plan["projection_after"])==_canonical(runtime["projection"])
                   and plan["cold_after"]["count"]==runtime["cold"]["count"]-1)
         _need(len(_canonical(plan))<=RETIREMENT_PLAN_LIMIT-1024)
 
@@ -1041,7 +1042,7 @@ class HistoryIndex:
         _need(runtime_projection(pairs)==runtime["hot"])
         records=[r for token,r in pairs if token==plan["token"]]
         if plan["kind"]=="archive" and not applied:
-            _need(records==[plan["old_record"]])
+            _need(_canonical(records)==_canonical([plan["old_record"]]))
             _need(runtime_projection((t,r) for t,r in pairs if t!=plan["token"])==plan["hot_after"])
         else:_need(not records)
 
@@ -1090,9 +1091,9 @@ class HistoryIndex:
             _need(type(expected_root) is RootWitness and self._witness(root,snap[1])==expected_root)
             plan=copy.deepcopy(plan);self._validate_retirement(plan)
             _need(plan["prior"]=={"epoch":expected_root.epoch,"seq":expected_root.seq,"root_sha256":expected_root.root_sha256}
-                  and _canonical(plan["prior_runtime"])==_canonical(root.get("runtime")) and plan["tail"]==root["native_tail"]
+                  and _canonical(plan["prior_runtime"])==_canonical(root.get("runtime")) and _canonical(plan["tail"])==_canonical(root["native_tail"])
                   and plan["new_record"]["manager_config"]==root["config_digest"])
-            loaded={};_need(self._retirement_pair(fd,root,plan["token"],loaded)==plan["old_record"])
+            loaded={};_need(_canonical(self._retirement_pair(fd,root,plan["token"],loaded))==_canonical(plan["old_record"]))
             self._retirement_hot(plan,hot_pairs);self._retirement_preflight(root,plan,loaded)
             self._recheck(fd,afd,snap,[(b,v[1]) for b,v in loaded.items()])
             raw=self._encode(RETIREMENT_PLAN,root["epoch"],plan,RETIREMENT_PLAN_LIMIT,True)
@@ -1107,13 +1108,13 @@ class HistoryIndex:
               and _hex(plan_sha,_HEX64))
         journal=_read(afd,RETIREMENT_PLAN,RETIREMENT_PLAN_LIMIT);plan=self._decode(RETIREMENT_PLAN,root["epoch"],journal[0],True)
         self._validate_retirement(plan)
-        _need(plan["kind"]==kind and plan["prior"]["epoch"]==root["epoch"] and plan["tail"]==root["native_tail"]
+        _need(plan["kind"]==kind and plan["prior"]["epoch"]==root["epoch"] and _canonical(plan["tail"])==_canonical(root["native_tail"])
               and plan["new_record"]["manager_config"]==root["config_digest"]
               and _sha(_canonical(plan))==plan_sha and runtime["retirement"]==self._retirement_mark(plan,phase))
         applied=phase=="archive_committed";expected=self._retirement_runtime(plan,applied)
         _need(_canonical({**runtime,"retirement":None})==_canonical(expected))
         loaded={};record=self._retirement_pair(fd,root,plan["token"],loaded)
-        _need(record==(plan["new_record"] if applied else plan["old_record"]))
+        _need(_canonical(record)==_canonical(plan["new_record"] if applied else plan["old_record"]))
         self._recheck(fd,afd,snap,[(b,v[1]) for b,v in loaded.items()],allow_retirement=True,retirement_plan=journal)
         return snap,plan,journal,loaded
 
@@ -1160,7 +1161,7 @@ class HistoryIndex:
             # ordinary reads even if the plan file itself became absent.
             final=self._load(fd,afd,allow_retirement=True);pins={}
             _need(self._witness(final[0],final[1])==result
-                  and self._retirement_pair(fd,final[0],token,pins)==plan["new_record"])
+                  and _canonical(self._retirement_pair(fd,final[0],token,pins))==_canonical(plan["new_record"]))
             self._retirement_proof(plan,verify,stage)
             self._recheck(fd,afd,final,[(b,v[1]) for b,v in pins.items()],allow_retirement=True,retirement_plan=journal)
             _need(_read(afd,RETIREMENT_PLAN,RETIREMENT_PLAN_LIMIT)==journal)
