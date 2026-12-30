@@ -99,7 +99,12 @@ class RouteFixture(Fixture):
         return args
 
     def scenario(self,artifact,sha,revision):
-        self.stage="fresh-installed"
+        # This fixture tests the actual published legacy handoff contract,
+        # not the new independent v0.1.6 fresh-private history mode. Never
+        # manufacture schema1 host authority for a new schema3 activation.
+        need(revision=="b4f31e766b2e3d7ee99da8ce7de1bb25cd0a4730"
+             and sha=="01257f8c9ef4c9d480e24d2f0e60f084edbd76ad8757caa72029a72a8a36d09e")
+        self.stage="legacy-package-installed"
         (self.root/"fixture").write_bytes(b"payload-home-fixture\n")
         for path in (self.normal,self.root/"producer-tmp",self.root/"work-normal",self.root/"work-deploy-success"):
             path.mkdir(mode=0o700)
@@ -114,6 +119,8 @@ class RouteFixture(Fixture):
             self.cli("group","add",group,"--parallel",str(cap))
         self.cli("parallel","1")
         self.run([setup,"activate","--confirm-private","--client",self.client,"--daemon-pid",str(self.child.pid),"--enable-dispatch"])
+        need(json.loads((self.state/"resource-protected-delivery-v1.json").read_bytes())["schema"]==2
+             and not (self.state/"resource-history-fresh-required-v1.json").exists())
         stable={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in
                 (self.state/"resource-protected-delivery-v1.json",self.q/"queue.yml",
                  self.manager/".config/pueue-admission/config.json",self.q/"custody/keys-v1.json")}
@@ -196,13 +203,13 @@ class RouteFixture(Fixture):
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
-    for key in ("pueue","pueued","artifact","sha256","revision"):parser.add_argument("--"+key,required=True)
+    for key in ("pueue","pueued","old-artifact","old-sha256","old-revision"):parser.add_argument("--"+key,required=True)
     args=parser.parse_args()
     client=str(Path(args.pueue).resolve(strict=True));daemon=str(Path(args.pueued).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="pahome-",dir="/tmp") as name:
         f=RouteFixture(Path(name).resolve(),client,daemon)
         try:
-            proof=f.scenario(args.artifact,args.sha256,args.revision)
+            proof=f.scenario(args.old_artifact,args.old_sha256,args.old_revision)
             print(json.dumps(proof,sort_keys=True),flush=True)
         except BaseException as exc:
             import traceback
