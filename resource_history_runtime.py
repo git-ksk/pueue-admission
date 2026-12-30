@@ -248,15 +248,16 @@ def preselect(transport):
         selector=root/"selector.json"
         if _present(root):
             route.safe_home(root,private=True)
-            # Only genuine absent host root is negative evidence. Missing,
-            # unreadable, malformed selector or pending host transition is
-            # not legacy-disabled, even if every manager-local file vanished.
-            _need(_present(selector) and not _present(root/"compatible-upgrade-pending.json"))
-            data=strict_json(private_file(selector,16384,0o600))
+            root_pin=route.identity(root.lstat())
+            # Determine ownership before requiring the host transition to be
+            # ACTIVE. This is not authority to inspect an unrelated queue.
+            _need(_present(selector))
+            raw=private_file(selector,16384,0o600)
+            data=strict_json(raw)
             schema=data.get("schema") if type(data) is dict else None
             _need(type(schema) is int and schema in (1,2)
                   and set(data)==(route.FIXED|({"history"} if schema==2 else set()))
-                  and data["state"]=="PROTECTED_ACTIVE" and data["legacy_fenced"] is True
+                  and data["state"] in ("PROTECTED_ACTIVE","CLOSED") and data["legacy_fenced"] is True
                   and type(data["manager_home"]) is str and Path(data["manager_home"]).is_absolute()
                   and hi._hex(data["generation"],hi._HEX32) and hi._hex(data["revision"],hi._REV)
                   and all(hi._hex(data[k],hi._HEX64) for k in ("artifact_sha256","manager_config","activation_digest","legacy_digest"))
@@ -270,13 +271,29 @@ def preselect(transport):
                   and lock.st_uid==os.geteuid() and lock.st_nlink==1 and lock.st_size==0
                   and type(data["lock"]) is list and all(type(x) is int for x in data["lock"])
                   and data["lock"]==[lock.st_dev,lock.st_ino])
-            if data.get("manager_home")==str(t.rt.H):
-                _need(data.get("state")=="PROTECTED_ACTIVE")
-                with route.select_lock(root.parent.parent) as (actual,lock,stable,fd):
+            login=root.parent.parent
+            manager=Path(data["manager_home"])
+            _need(manager==route.safe_home(manager,private=True) and str(manager)==data["manager_home"]
+                  and manager!=login and manager not in login.parents
+                  and not manager.is_relative_to(login/".local/state") and not manager.is_relative_to(root))
+            if manager==t.rt.H:
+                _need(data["state"]=="PROTECTED_ACTIVE" and not _present(root/"compatible-upgrade-pending.json"))
+                with route.select_lock(login) as (actual,lock,stable,fd):
                     _need(actual==root)
-                    _,selected,manager,generation=route.read_active(root,lock,root.parent.parent)
-                    _need(manager==t.rt.H and generation==Path(t.rt.__file__).resolve().parent)
+                    active_raw,selected,manager,generation=route.read_active(root,lock,login)
+                    _need(active_raw==raw and manager==t.rt.H and generation==Path(t.rt.__file__).resolve().parent)
                     stable()
+            else:
+                own=route.safe_home(t.rt.H,private=True)
+                manager_pin=route.identity(manager.lstat())[:4]
+                own_pin=route.identity(own.lstat())[:4]
+                _need(manager_pin[:2]!=own_pin[:2] and manager not in own.parents and own not in manager.parents)
+                # A different manager never borrows this host lock or uses
+                # its state. Refuse a moving or unverified selector.
+                _need(private_file(selector,16384,0o600)==raw
+                      and route.identity(root.lstat())==root_pin
+                      and route.identity((root/"handoff.lock").lstat())==route.identity(lock)
+                      and route.identity(manager.lstat())[:4]==manager_pin and route.identity(own.lstat())[:4]==own_pin)
         if selected is None:
             _need(not local);return False
         if selected.get("schema")==1:

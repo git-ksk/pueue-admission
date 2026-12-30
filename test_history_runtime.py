@@ -201,7 +201,7 @@ class RuntimeIndexTests(unittest.TestCase):
                          endpoint=SimpleNamespace(root=endpoint))
         self.assertFalse(hr.RuntimeHistory.present(t))
         with patch.object(route,"login_home",return_value=login),patch.object(route,"read_active",
-                return_value=(b"",selected,home,home/"generation")):
+                return_value=(selector.read_bytes(),selected,home,home/"generation")):
             with self.assertRaises(hi.HistoryHeld):hr.preselect(t)
         self.assertFalse(hr.RuntimeHistory.present(t))
         # Present host root cannot be treated as absent on missing selector.
@@ -215,10 +215,65 @@ class RuntimeIndexTests(unittest.TestCase):
         with patch.object(route,"login_home",return_value=login):
             with self.assertRaises(hi.HistoryHeld):hr.preselect(t)
         pending.unlink()
+        (root/"unrelated").mkdir(mode=0o700)
         unrelated={**selected,"schema":1,"manager_home":str(root/"unrelated")}
         del unrelated["history"];selector.write_bytes(hi._canonical(unrelated))
         with patch.object(route,"login_home",return_value=login),patch.object(route,"read_active") as active:
             self.assertFalse(hr.preselect(t));active.assert_not_called()
+
+    def test_closed_pending_scope_in_fresh_isolated_python(self):
+        import fcntl,subprocess,sys
+        import resource_migration_route as route
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        root=Path(temp.name).resolve();login=root/"login";host=login/".local"/route.ROOT_NAME
+        a=root/"manager-a";b=root/"manager-b";inherited=root/"unrelated-inherited-home"
+        for p in (login,login/".local",host,a,a/".local",a/"state",b,b/".local",b/"state",inherited):
+            p.mkdir(mode=0o700)
+        lock=host/"handoff.lock";lock.write_bytes(b"");lock.chmod(0o600)
+        selected={"schema":1,"state":"CLOSED","manager_home":str(a),"generation":"c"*32,"revision":"d"*40,
+                  "artifact_sha256":"e"*64,"manager_config":"f"*64,"activation_digest":"1"*64,
+                  "legacy_digest":"2"*64,"quarantine_digest":None,"legacy_fenced":True,
+                  "lock":[lock.stat().st_dev,lock.stat().st_ino]}
+        pending=host/"compatible-upgrade-pending.json";pending.write_bytes(b"{}");pending.chmod(0o600)
+        selector=host/"selector.json";selector.touch(mode=0o600)
+        code = '''
+import os,pwd,sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+repo,fixture_login,home,allow=sys.argv[1:]
+assert sys.flags.isolated and sys.dont_write_bytecode
+assert os.environ["HOME"]!=pwd.getpwuid(os.getuid()).pw_dir
+sys.path.insert(0,repo)
+import resource_history_runtime as h, resource_migration_route as route
+t=NS(rt=NS(H=Path(home),S=Path(home)/"state",__file__=home+"/resource_runtime.py"),
+     endpoint=NS(root=Path(home)/"state"/"endpoint"))
+# Redirect only the login-home path inside this real child; never inherit a
+# parent-only mock, and never use its arbitrary environment HOME as authority.
+with patch.object(route,"login_home",return_value=Path(fixture_login)), patch.object(route,"select_lock",side_effect=AssertionError):
+    try:
+        allowed=h.preselect(t) is False
+    except (h.hi.HistoryHeld,ValueError,OSError):
+        allowed=False
+assert allowed==(allow=="yes")
+'''
+        def child(manager,allowed):
+            cp=subprocess.run([sys.executable,"-I","-B","-c",code,str(Path(__file__).resolve().parent),
+                               str(login),str(manager),"yes" if allowed else "no"],
+                              env={**os.environ,"HOME":str(inherited)},capture_output=True,timeout=10)
+            self.assertEqual(cp.returncode,0,cp.stderr.decode())
+        with lock.open("r+b") as held:
+            fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            for state in ("CLOSED","PROTECTED_ACTIVE"):
+                selector.write_bytes(hi._canonical({**selected,"state":state}))
+                child(a,False)
+                child(b,True)
+            for change in ({"manager_home":str(root/"absent")},{"lock":[0,0]},{"state":"UNKNOWN"}):
+                selector.write_bytes(hi._canonical({**selected,**change}))
+                child(b,False)
+            selector.write_bytes(hi._canonical(selected))
+            (b/".local"/hr.REQUIRED).touch(mode=0o600)
+            child(b,False)
 
     def test_unavailable_revoke_mode_sanitized_no_original_or_shadow_write(self):
         import io,sys,runpy,contextlib
