@@ -648,12 +648,6 @@ class NativeDelivery:
             if lane is None:raise reject()
             raw,cold,history_witness,history_root=self.history_runtime.partition(raw,lane)
             if cold_observation is not None:cold_observation.extend((cold,history_witness,history_root))
-            if evidence is not None:
-                import resource_history_index as hi
-                runtime=history_root["runtime"]
-                if hi._c_enabled(runtime):
-                    hi._projection(runtime["projection"])
-                    evidence["history_latest"]=tuple(tuple(v) for v in runtime["projection"]["latest"])
         self._hot_token_inventory(raw)
         known={}
         if (os.path.lexists(self.manager_root/_MANAGER_IDENTITY) or list(self.history.iterdir()) or list(self.diagnostic_root.iterdir())
@@ -729,8 +723,11 @@ class NativeDelivery:
         options={} if evidence is None or "metrics" not in evidence else {"metrics":evidence["metrics"]}
         if evidence is not None and "intake_target" in evidence:
             options["intake_target"]=evidence["intake_target"]
-        if evidence is not None and "cold_observation" in evidence:
-            options["cold_observation"]=evidence["cold_observation"]
+        if evidence is not None and self.history_runtime is not None:
+            # This is the *outer* read evidence. _snapshot's evidence
+            # argument below is strictly a native-id→row witness dictionary.
+            options["cold_observation"]=evidence.get("cold_observation",[])
+            if options["cold_observation"]:raise reject()
         if not has_history:
             result=self._snapshot(raw,evidence=None if evidence is None else evidence["rows"],**options)
         else:
@@ -743,6 +740,13 @@ class NativeDelivery:
         if self._snapshot_metadata_pin()!=pin:raise reject()
         self._reconfirm_dispatch()
         if evidence is not None:
+            if self.history_runtime is not None:
+                import resource_history_index as hi
+                _,_,history_root=options["cold_observation"]
+                runtime=history_root["runtime"]
+                if hi._c_enabled(runtime):
+                    hi._projection(runtime["projection"])
+                    evidence["history_latest"]=tuple(tuple(v) for v in runtime["projection"]["latest"])
             evidence.update(raw=_dispatch_digest(raw),metadata=pin,custody=self._dispatch_custody.witness())
         return result
 

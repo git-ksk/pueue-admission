@@ -141,11 +141,18 @@ class C2Projection(unittest.TestCase):
             with self.assertRaises(c.Held):c.from_verified_inventory(row,binding,malformed,proof_kind="STARTED_EXIT")
         no_start=dict(receipt,wrapper_result="DependencyFailed",wrapper_code=None,
                       payload_state="UNKNOWN",payload_exit_code=None)
-        row2=(*row[:5],("Done",NOW-80,None,NOW,"DependencyFailed",None))
+        row2=(*row[:5],("Done",NOW-80,NOW-10,NOW,"DependencyFailed",None))
         f2=c.from_verified_inventory(row2,binding,no_start,proof_kind="VERIFIED_NO_START")
-        self.assertIsNone(f2.started)
+        self.assertIsNone(f2.started);self.assertEqual(f2.reported_start,NOW-10)
+        self.assertEqual(c.fact_fields(f2)["reported_start"],NOW-10)
+        self.assertNotIn("reported_start",c.fact_fields(f))
+        s=c.bootstrap(NOW);b={};s=add(s,b,f2)
+        self.assertEqual(c.telemetry_jobs(s,NOW,b)[0][8],NOW-10)
+        with self.assertRaises(c.Held):
+            c.from_verified_inventory((*row2[:5],("Done",NOW-80,None,NOW,"DependencyFailed",None)),
+                binding,no_start,proof_kind="VERIFIED_NO_START")
         no_spawn=dict(no_start,wrapper_result="FailedToSpawn")
-        row3=(*row[:5],("Done",NOW-80,None,NOW,"Other",None))
+        row3=(*row[:5],("Done",NOW-80,NOW-10,NOW,"Other",None))
         self.assertEqual(c.from_verified_inventory(row3,binding,no_spawn,proof_kind="VERIFIED_NO_START").result,"Other")
         for proof in ("ABORTED","STARTED_EXIT","UNKNOWN"):
             with self.assertRaises(c.Held):c.from_verified_inventory(row2,binding,no_start,proof_kind=proof)
@@ -170,7 +177,7 @@ class C2Projection(unittest.TestCase):
             r=dict(receipt,wrapper_code=invalid)
             with self.assertRaises(c.Held):c.from_verified_inventory((*row[:5],(*row[5][:-1],invalid)),binding,r,proof_kind="STARTED_EXIT")
         no_start=dict(receipt,wrapper_result="FailedToSpawn",wrapper_code=None,payload_state="UNKNOWN",payload_exit_code=None)
-        row2=(*row[:5],("Done",NOW-80,None,NOW,"Other",None))
+        row2=(*row[:5],("Done",NOW-80,NOW-10,NOW,"Other",None))
         for bad in (dict(no_start,wrapper_code=0),dict(no_start,wrapper_code=False),
                     dict(no_start,payload_exit_code=0),dict(no_start,payload_exit_code=False)):
             with self.assertRaises(c.Held):c.from_verified_inventory(row2,binding,bad,proof_kind="VERIFIED_NO_START")
@@ -267,6 +274,37 @@ class C2Projection(unittest.TestCase):
                     with self.assertRaises(c.hi.HistoryHeld):
                         c.reclaim_obsolete(q,q.projection_after,lambda:True)
                 self.assertEqual(c.read_facts(h,q.projection_after,NOW)[-1][6],"Done")
+
+    def test_scoped_snapshot_keeps_latest_outside_native_row_evidence(self):
+        import contextlib
+        import resource_delivery as delivery
+        from unittest.mock import Mock
+        t=object.__new__(delivery.NativeDelivery)
+        t.history_runtime=object()
+        root={"runtime":{"pair_count":1,"native_count":1,"cold":{},"hot":{},"policy":"",
+                         "endpoint_config":"","pending_token":None,"raw":{},"raw_pending":None,
+                         "cold_registry_max_created":None,"retirement":None,"projection":
+                         c.serialized(c.bootstrap(NOW,dispatched_orders=((10,9),))),"removed_count":1,"aborted_count":0}}
+        t._snapshot_metadata_pin=lambda:((None,["owned"]),(None,[]),(None,[]))
+        t._reconfirm_dispatch=lambda:None
+        t._dispatch_custody=SimpleNamespace(witness=lambda:"custody")
+        lane=SimpleNamespace(snapshot_generation=contextlib.nullcontext,_current=lambda:None)
+        t.lane=lambda:lane
+        row=object()
+        def actual_boundary(raw,lane=None,*,evidence=None,cold_observation=None,**kwargs):
+            self.assertIs(lane,expected_lane)
+            evidence["16"]=row
+            self.assertEqual(set(evidence),{"16"})
+            cold_observation.extend(({},object(),root))
+            return raw
+        expected_lane=lane;t._snapshot=actual_boundary
+        for requested in (False,True):
+            outer={"rows":{}}
+            if requested:outer["cold_observation"]=[]
+            self.assertEqual(t._scoped_snapshot({"tasks":{}},evidence=outer),{"tasks":{}})
+            self.assertEqual(outer["rows"],{"16":row})
+            self.assertEqual(outer["history_latest"],((10,9),))
+            if requested:self.assertIs(outer["cold_observation"][2],root)
 
     def test_protected_scheduler_uses_retired_exact_latest8(self):
         import resource_dispatch as dispatch

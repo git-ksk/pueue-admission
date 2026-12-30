@@ -72,12 +72,30 @@ class Fact:
     # Numeric ordering uses an authenticated registry-created time, NOT
     # native birth, terminal time, enqueue time or the age at retirement.
     registry_created: float | None
+    # Native Done.start may be a reported placeholder on verified no-start.
+    # Keep that SQLite observation separate from evidence of actual start.
+    reported_start: float | None = None
+
+
+def fact_fields(f):
+    value=asdict(validate_fact(f))
+    if f.reported_start is None:del value["reported_start"]
+    return value
+
+
+def _fact_wire(f):
+    values=astuple(f)
+    return values[:-1] if f.reported_start is None else values
 
 def validate_fact(f):
     need(type(f) is Fact and ident(f.task_id) and hexdigest(f.key)
          and timestamp(f.created) and timestamp(f.ended)
          and type(f.kind) is str and f.kind in CLASSES and hexdigest(f.repo_hash) and hexdigest(f.command_hash)
-         and all(v is None or timestamp(v) for v in (f.enqueued,f.started,f.registry_created))
+         and all(v is None or timestamp(v) for v in (f.enqueued,f.started,f.registry_created,f.reported_start))
+         and ((f.started is not None and f.enqueued is not None) if f.reported_start is None
+              else f.started is None and f.result in ("DependencyFailed","Other")
+                   and f.created<=f.reported_start<=f.ended
+                   and (f.enqueued is None or f.enqueued<=f.reported_start))
          and f.ended>=f.created
          and all(a is None or b is None or a<=b for a,b in ((f.created,f.enqueued),(f.enqueued,f.started),
                     (f.enqueued,f.ended),(f.started,f.ended)))
@@ -109,16 +127,18 @@ def from_verified_inventory(fact, binding, terminal, *, proof_kind, registry_cre
              and result==expected and code==terminal["wrapper_code"]
              and ((int32(terminal["wrapper_code"]) and terminal["wrapper_code"]!=0 and int32(code))
                   if wrapper=="Failed" else terminal["wrapper_code"] is None and code is None))
+        reported=None
         if proof_kind=="STARTED_EXIT":
             need(wrapper not in ("DependencyFailed","FailedToSpawn") and terminal["payload_state"]=="EXIT_OBSERVED"
                  and int32(terminal["payload_exit_code"])
                  and (wrapper!="Success" or terminal["payload_exit_code"]==0))
         elif proof_kind=="VERIFIED_NO_START":
             need(wrapper in ("DependencyFailed","FailedToSpawn") and terminal["payload_state"]=="UNKNOWN"
-                 and terminal["payload_exit_code"] is None and start is None)
+                 and terminal["payload_exit_code"] is None and timestamp(start))
+            reported,start=start,None
         else:
             raise Held("terminal projection unavailable; hold")
-        return validate_fact(Fact(task_id,key,created,kind,repo_hash,command_hash,enq,start,end,result,code,registry_created))
+        return validate_fact(Fact(task_id,key,created,kind,repo_hash,command_hash,enq,start,end,result,code,registry_created,reported))
     except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
         raise Held("terminal projection unavailable; hold") from None
 
@@ -164,7 +184,7 @@ def rows_for_day(day, rows):
     need(all(validate_fact(f).ended//DAY==day for f in rows)
          and len({f.key for f in rows})==len(rows) and len({f.task_id for f in rows})==len(rows)
          and tuple(sorted(rows,key=lambda f:f.key))==rows)
-    data=canon([astuple(f) for f in rows])
+    data=canon([_fact_wire(f) for f in rows])
     need(len(data)<=BUCKET_BYTES)
     return Descriptor(day,len(rows),len(data),sha(data),max(f.ended for f in rows))
 
@@ -247,7 +267,7 @@ def telemetry_jobs(s,now,buckets,hot_jobs=()):
             # Exact existing telemetry Done row; payload_first=None is
             # intentional: SQLite COALESCE preserves prior Running sample.
             jobs.append((f.key,f.task_id,f.created,f.kind,f.repo_hash,f.command_hash,
-                         "Done",f.enqueued,f.started,f.ended,f.result,f.exit_code,None,now))
+                         "Done",f.enqueued,f.reported_start if f.reported_start is not None else f.started,f.ended,f.result,f.exit_code,None,now))
     return tuple(jobs)
 
 
@@ -294,9 +314,9 @@ def _read_rows(fd,d,*,with_pin=False):
     need(len(raw)==d.size and len(raw)<=BUCKET_BYTES and sha(raw)==d.digest)
     try:
         values=hi._parse(raw)
-        need(type(values) is list and len(values)==d.count and all(type(v) is list and len(v)==12 for v in values))
+        need(type(values) is list and len(values)==d.count and all(type(v) is list and len(v) in (12,13) for v in values))
         rows=tuple(Fact(*v) for v in values)
-        need(rows_for_day(d.day,rows)==d and canon([astuple(f) for f in rows])==raw)
+        need(rows_for_day(d.day,rows)==d and canon([_fact_wire(f) for f in rows])==raw)
         return (rows,pin) if with_pin else rows
     except (ValueError,TypeError,KeyError,OverflowError,RecursionError):
         raise Held("terminal projection unavailable; hold") from None
@@ -326,6 +346,7 @@ def prepare_append(history,root_descriptor,terminal_facts,now):
     try:f=validate_fact(Fact(**terminal_facts["telemetry"]))
     except (TypeError,ValueError,KeyError,OverflowError):
         raise Held("terminal projection unavailable; hold") from None
+    need((f.reported_start is not None)==(terminal_facts["proof_kind"]=="VERIFIED_NO_START"))
     target=None;day=int(f.ended//DAY)
     d=next((d for d in s.days if d.day==day and d.max_end>=now-RETENTION),None) if f.ended>=now-RETENTION else None
     with _directory(history) as fd:
@@ -334,7 +355,7 @@ def prepare_append(history,root_descriptor,terminal_facts,now):
     descriptor=raw=None
     if replacement is not None:
         descriptor=rows_for_day(*replacement)
-        raw=canon([astuple(v) for v in replacement[1]])
+        raw=canon([_fact_wire(v) for v in replacement[1]])
         with _directory(history) as fd:need(hi._absent(fd,_name(descriptor)))
     # Existing C1 independently checks the exact append descriptor.
     hi._projection_advance(root_descriptor,serialized(after),terminal_facts["telemetry"])
