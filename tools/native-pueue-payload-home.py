@@ -58,7 +58,9 @@ def entry(root,*args):
     def fixture_prefix(self,rt,ad,queue,prefix,worker_flags=()):
         need(isinstance(self,protected.InstalledEndpoint))
         return original(self,rt,ad,queue,(PY,"-I","-B",str(HERE),"--fixture-entry",str(root)),worker_flags)
-    sys.argv=[str(manager/".local/bin/resource-submit"),*args]
+    if args[:1]==("revoke",):
+        sys.argv=[str(generation/"resource_park.py"),*args]
+    else:sys.argv=[str(manager/".local/bin/resource-submit"),*args]
     with patch.object(protected.pwd,"getpwuid",return_value=SimpleNamespace(pw_dir=str(normal))), \
          patch.object(delivery.ConfiguredEndpoint,"__init__",fixture_prefix):
         runpy.run_path(sys.argv[0],run_name="__main__")
@@ -242,6 +244,17 @@ else:print("LEGACY_FIXTURE")
         self.stage="dispatch"
         need(self.installed("audit","--protected").strip()==ident.encode());complete=self.terminal(ident,"normal")
         need(self.submit("normal")==ident and len(self.rows())==1 and self.rows()[ident]==complete)
+        if fresh_history:
+            self.stage="fresh-revoke"
+            parked=self.installed("unit","--request-id","fresh-revoke","--label","fresh-revoke",
+                                  "--","/usr/bin/true",cwd=self.root/"work-normal").strip().decode("ascii")
+            need(parked.isdigit())
+            before=self.rows()
+            need("Stashed" in before[parked]["status"])
+            self.installed("revoke",parked)
+            saved=json.loads((self.q/"history-v6/hot-registry"/(parked+".json")).read_bytes())
+            need(saved["phase"]=="revoked" and saved["authorized"] is False and self.rows()==before)
+            need(not (self.state/"resource-parked"/(parked+".json")).exists())
         self.stage="private-default"
         direct=self.submit("private",explicit=False,keyed=False);self.terminal(direct,"private")
         self.stage="deploy-submission-denials"

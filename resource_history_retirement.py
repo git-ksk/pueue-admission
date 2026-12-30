@@ -253,12 +253,14 @@ def _source_proof(key,raw,hot,records,source,index_bytes,retired):
     return hmac.new(key,b"history-retirement-source-v1\0"+hi._canonical([
         raw.hex(),hot,records,_source_identity(source,retired),hi._sha(index_bytes),retired]),hashlib.sha256).hexdigest()
 
-def _source_specs(t,history,token,record,ident):
+def _source_specs(t,history,token,record,ident,*,no_start=False):
+    from resource_waiting import OUTCOME_SUFFIXES
+    outcomes={token+s for s in (OUTCOME_SUFFIXES if no_start else ("-launch.json","-exit.json"))}
     return (("envelope",history.envelopes,lambda n:n.startswith(token+".") or n==record["alias"]+".intent"),
             ("diagnostic",history.diagnostics,lambda n:n.startswith(token+".")),
             ("manager",history.manager,lambda n:n=="resource-payload-token-"+token+".json"),
             ("waiting",t.rt.S/"resource-waiting",lambda n:n==token+".json"),
-            ("outcome",t.rt.S/"resource-outcomes",lambda n:n in (token+"-launch.json",token+"-exit.json")),
+            ("outcome",t.rt.S/"resource-outcomes",lambda n:n in outcomes),
             ("registry",history.registry,lambda n:n==ident+".json"))
 
 def _verify_no_target_output(t,token):
@@ -414,7 +416,7 @@ def _archive_locked(t,token,gate,controller,check_host,check_worker,output_check
             t._reconfirm_dispatch()
     # No read-only custody view survives any journal, ciphertext, registry,
     # index or source mutation. The exact captured private bytes are bounded.
-    source=_capture_sources(_source_specs(t,history,token,pair,ident))
+    source=_capture_sources(_source_specs(t,history,token,pair,ident,no_start=no_start))
     envelope={k.split("/",1)[1] for k in source.items if k.startswith("envelope/")}
     expected={pair["alias"]+".intent",*(token+s for s in (".reserved",".sealed",".bound",".release"))}
     if bound.context.route!="park":expected.add(token+".direct-returned")

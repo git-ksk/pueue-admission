@@ -166,6 +166,19 @@ class NoStartRetirementTests(unittest.TestCase):
         self.assertFalse((self.state/"resource-waiting").exists());self.assertFalse((self.state/"resource-outcomes").exists())
     def test_dependency_failed_typed_receipt(self):self.assert_archived_no_start("DependencyFailed")
     def test_failed_to_spawn_typed_receipt(self):self.assert_archived_no_start("FailedToSpawn")
+    def test_no_start_rejects_each_orphan_outcome_before_journal(self):
+        from resource_waiting import OUTCOME_SUFFIXES
+        root=self.state/"resource-outcomes";root.mkdir(mode=0o700)
+        before=self.h.index.current()
+        for suffix in OUTCOME_SUFFIXES:
+            with self.subTest(suffix=suffix):
+                path=root/(self.bound.token+suffix)
+                path.touch(mode=0o600);path.write_bytes(b"partial")
+                with self.assertRaises((hi.HistoryHeld,RuntimeError)):self.archive()
+                self.assertEqual(self.h.index.current(),before)
+                self.assertEqual(path.read_bytes(),b"partial")
+                self.assertFalse(list(self.h.archive.iterdir()))
+                path.unlink()
     def test_partial_invocation_marker_holds_no_archive(self):
         path=self.h.envelopes/(self.bound.token+".invoked");path.write_bytes(b"partial");path.chmod(0o600)
         before=self.h.index.current()

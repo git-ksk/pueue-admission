@@ -1125,7 +1125,10 @@ def main():
     # expected active history must select/authenticate the shadow or HOLD;
     # never report revocation against preserved pre-adoption registry.
     try:
-     if preselect(SimpleNamespace(rt=rt,endpoint=SimpleNamespace(root=rt.S/ENDPOINT))):
+     from resource_protected import FRESH_INTENT,InstalledEndpoint
+     endpoint=(InstalledEndpoint(rt,ad) if rt.exists_strict(rt.S/FRESH_INTENT)
+               else SimpleNamespace(root=rt.S/ENDPOINT))
+     if preselect(SimpleNamespace(rt=rt,endpoint=endpoint)):
       rt.activate_protected_fixture_observer()
       if getattr(rt.SOURCE_DELIVERY,'history_runtime',None) is None:raise rt.Deferred('history revocation unavailable')
     except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,ImportError):

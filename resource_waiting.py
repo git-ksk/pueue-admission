@@ -2,6 +2,8 @@
 import os, pathlib, time, re, stat, json, uuid, datetime, math
 import resource_runtime as rt
 GEN='20261217-hardening1'
+OUTCOME_SUFFIXES=("-launch.json","-pending.json","-exit.json","-helper-intent.json",
+                  "-helper-start.json","-helper-done.json","-helper-armed.json")
 def identity(k,t,kind,token):
     if not re.fullmatch('[0-9a-f]{32}',token) or not str(k).isdigit() or not rt.identity(t):raise rt.Deferred('invalid wait identity')
     rec={'task':str(k),'created_at':rt.identity(t),'kind':kind,'token':token,'generation':GEN,'first_wait':time.time(),'owner_pid':os.getpid()}
@@ -215,7 +217,7 @@ def begin_outcome(state, receipt, supervisor_birth, *, slot, task, created, prot
         raise ValueError("invalid launch identity")
     root = _root(state, create=True)
     token = attempt["token"]
-    if any(_exists(root / (token + suffix)) for suffix in ("-launch.json", "-pending.json", "-exit.json", "-helper-intent.json", "-helper-start.json", "-helper-done.json", "-helper-armed.json")):
+    if any(_exists(root / (token + suffix)) for suffix in OUTCOME_SUFFIXES):
         raise ValueError("outcome attempt already exists")
     _publish_new(root / (token + "-launch.json"), attempt)
     return attempt

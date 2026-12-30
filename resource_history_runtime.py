@@ -331,6 +331,19 @@ def preselect(transport):
         elif selected.get("schema")==1:
             _need(not local);return False
         else:_need(selected.get("schema")==2 and local)
+    return _local_selection(t,required,fresh,root,selected)
+
+
+def fresh_invocation_path(t):
+    """Pin only the local denial marker path. Never grants access to the queue."""
+    required=RuntimeHistory.expected(t)
+    _need(fresh_activation(t) and required is not None and required["data"].get("kind")=="fresh-private"
+          and _present(t.rt.S/FRESH_INTENT) and _CLOSED_OBSERVATION is None)
+    return _local_selection(t,required,True,None,None)
+
+
+def _local_selection(t,required,fresh,root,selected):
+    from resource_package import private_file
     _need(required is not None and (fresh or required["data"]["host_root"]==str(root)))
     marker=t.rt.S/MARKER;mode_raw=private_file(marker,MODE_LIMIT,0o600);mode=hi._parse(mode_raw)
     adoption=required["data"]
@@ -695,9 +708,9 @@ class RuntimeHistory:
                         paths=[self.envelopes/(token+suffix) for suffix in
                                (".invoked",".attempt-observed",".entered",".claimed")]
                         paths.extend(self.diagnostics/(token+".diagnostic-"+channel) for channel in ("stdout","stderr","index"))
-                        paths.extend((t.rt.S/"resource-waiting"/(token+".json"),
-                                      t.rt.S/"resource-outcomes"/(token+"-launch.json"),
-                                      t.rt.S/"resource-outcomes"/(token+"-exit.json")))
+                        from resource_waiting import OUTCOME_SUFFIXES
+                        paths.append(t.rt.S/"resource-waiting"/(token+".json"))
+                        paths.extend(t.rt.S/"resource-outcomes"/(token+s) for s in OUTCOME_SUFFIXES)
                         _need(not any(t.rt.exists_strict(path) for path in paths))
                     fences=(t.rt.lease_path(slot),t.rt.emergency_path(slot),t.rt.cleanup_path(slot),
                             t.rt.emergency_path(slot+"-recovery"))

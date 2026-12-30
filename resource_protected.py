@@ -39,7 +39,8 @@ def pin_file(path):
 
 
 class InstalledEndpoint(ConfiguredEndpoint):
-    def __init__(self,rt,ad):
+    def __init__(self,rt,ad,*,invoking=False):
+        self._invoking=invoking
         if not rt.INSTALLED or rt.CONFIG.is_default:raise reject()
         self.rt,self.ad=rt,ad
         self.marker=rt.S/MARKER
@@ -93,7 +94,7 @@ class InstalledEndpoint(ConfiguredEndpoint):
         if getattr(self,"fresh_intent",None) is not None:
             from resource_package import private_file
             from resource_history_runtime import fresh_host_exclusion
-            fresh_host_exclusion(self.rt.H)
+            if not getattr(self,"_invoking",False):fresh_host_exclusion(self.rt.H)
             path=self.rt.S/FRESH_INTENT
             if ((private_file(path,4096,0o600),pin_file(path))!=self.fresh_intent
                 or pin_file(self.marker)!=self.activation_pin):raise reject()
@@ -203,14 +204,20 @@ class InstalledEndpoint(ConfiguredEndpoint):
 
 class InstalledTransport(NativeDelivery):
     def __init__(self,rt,ad,worker_spec=None):
-        endpoint=InstalledEndpoint(rt,ad)
+        endpoint=InstalledEndpoint(rt,ad,invoking=worker_spec is not None)
         scope=CustodyScope(os.geteuid(),"pueue-admission",endpoint.queue)
         provider=FileCustody(scope,endpoint.custody_root,endpoint.activation["key_file_sha256"])
         from types import SimpleNamespace
         from resource_history_runtime import RuntimeHistory,preselect,SHADOW
         # Select the exact physical mode before the denial-only worker
         # invocation record. No identity/key access is needed for selection.
-        shadow=preselect(SimpleNamespace(rt=rt,endpoint=endpoint))
+        selection=SimpleNamespace(rt=rt,endpoint=endpoint)
+        if worker_spec is not None and endpoint.fresh_intent is not None:
+            # A drifted login HOME must not make a denied attempt replayable.
+            # Before host verification only pin the local invocation path.
+            from resource_history_runtime import fresh_invocation_path
+            shadow=fresh_invocation_path(selection)
+        else:shadow=preselect(selection)
         root=endpoint.root/SHADOW
         super().__init__(rt,ad,endpoint,provider,scope,
                          root/"hot-envelopes" if shadow else endpoint.root/"envelopes",
@@ -222,6 +229,15 @@ class InstalledTransport(NativeDelivery):
             history=RuntimeHistory(self,ManagedLane(self.history,self.scope,self.provider,self.authority))
             history.activate();self.history_runtime=history
         rt.activate_installed_delivery(self)
+
+    def after_invocation(self):
+        # NativeDelivery has durably created the exclusive invocation marker.
+        # Recheck full authority before any native call or custody access.
+        self.endpoint._invoking=False
+        if self.endpoint.fresh_intent is not None:
+            from resource_history_runtime import preselect
+            if not preselect(self):raise reject()
+            self.endpoint.verify()
 
     def payload_environment(self,cloud_refs=False,*,payload_home=None):
         return self.endpoint.environment(cloud_refs,payload_home=payload_home)
