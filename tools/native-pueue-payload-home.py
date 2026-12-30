@@ -54,6 +54,13 @@ def entry(root,*args):
     import resource_delivery as delivery
     import resource_runtime as rt
     need(rt.INSTALLED and rt.H==manager)
+    if args[:1]==("activate",):
+        # Setup takes an exclusive handoff lock when the login account has
+        # a selector. Keep it on the same synthetic account as our workers.
+        sys.argv=[str(generation/"resource-protected-setup"),*args]
+        with patch.object(protected.pwd,"getpwuid",return_value=SimpleNamespace(pw_dir=str(normal))):
+            runpy.run_path(sys.argv[0],run_name="__main__")
+        return
     original=delivery.ConfiguredEndpoint.__init__
     def fixture_prefix(self,rt,ad,queue,prefix,worker_flags=()):
         need(isinstance(self,protected.InstalledEndpoint))
@@ -203,7 +210,9 @@ class Fixture:
         for group,cap in (("unit",4),("cloud-review",4),("build",2),("heavy",1),("opportunistic",1)):
             self.cli("group","add",group,"--parallel",str(cap))
         self.cli("parallel","1")
-        self.run([setup,"activate","--confirm-private","--client",self.client,"--daemon-pid",str(self.child.pid),"--enable-dispatch"])
+        self.stage="fresh-activation"
+        self.run([PY,"-I","-B",str(HERE),"--fixture-entry",str(self.root),
+                  "activate","--confirm-private","--client",self.client,"--daemon-pid",str(self.child.pid),"--enable-dispatch"])
         self.stage="fresh-history-native-genesis"
         generation=(self.manager/".local/bin").resolve()
         code="""import os,sys
@@ -211,7 +220,10 @@ from pathlib import Path
 g=Path(sys.argv[1]);sys.path.insert(0,str(g))
 import resource_package as pkg
 if pkg.verify_generation(g)["version"]=="0.1.6":
-    import resource_runtime as rt,resource_history_index as hi
+    import resource_runtime as rt,resource_history_index as hi,resource_migration_route as route
+    normal=rt.H.parent/"synthetic-login-home-canary"
+    assert rt.H==Path.home() and rt.H.parent.name.startswith("pahome-") and normal.is_dir()
+    route.login_home=lambda:normal
     rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY;h=t.history_runtime
     assert t.endpoint.activation["schema"]==3 and h is not None
     w,r=h.read_root();assert w.seq==0 and h.index.audit()==0 and t.raw()["tasks"]=={}
