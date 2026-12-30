@@ -154,6 +154,7 @@ def activate(client,pid,enable_dispatch):
     need(not any(os.path.lexists(p) for p in (rt.S/MARKER,intent_path,q/"worker-authority.json",home/".local"/REQUIRED)))
     with fresh_host_guard(home) as verify_host,rt.lock(rt.S/"resource-park-controller.lock") as controller,rt.Gate(wait=10) as gate:
         fresh_state(prepared=True)
+        base_state=set(os.listdir(rt.S))
         lock=park.dispatch_lock_pin(gate,controller)
         pkg.private_dir(q,0o700)
         for name in FOLDERS:pkg.private_dir(q/name,0o700)
@@ -191,7 +192,7 @@ def activate(client,pid,enable_dispatch):
         record(q,"worker-authority.json",pkg.canonical(auth))
         file_pins[q/"worker-authority.json"]=pin_file(q/"worker-authority.json")
         endpoint=ConfiguredEndpoint(rt,ad,q,(str(rt.B/"resource-submit"),))
-        allowed_state=set(os.listdir(rt.S))|{ANCHOR_ROOT,HISTORY_MARKER}
+        allowed_state=base_state|{FRESH_INTENT,ANCHOR_ROOT,HISTORY_MARKER}
         def verified():
             verify_host();rt.ensure_current_config();rt.check_emergency()
             need(park.dispatch_lock_pin(gate,controller)==lock and not rt.lease_names()
