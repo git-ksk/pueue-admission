@@ -101,6 +101,23 @@ class HistoryDispatchScopeTests(unittest.TestCase):
             obs=self.t.capture_dispatch(gate,controller);target=obs.target(self.target_id,park.read()[self.target_id],'parked')
             yield gate,target
 
+    def test_bulk_inventory_checks_every_binding_between_endpoint_checks(self):
+        t=self.t
+        events=[]
+        original=t._binding_fields
+        def parse(ident,row):
+            events.append(ident)
+            return original(ident,row)
+        with patch.object(t.endpoint,'verify',side_effect=lambda:events.append('verify')), \
+             patch.object(t,'_binding_fields',side_effect=parse):
+            t._hot_token_inventory(self.f.queue)
+        protected=[i for i,row in self.f.queue['tasks'].items() if t.candidate(row)]
+        self.assertGreater(len(protected),1)
+        self.assertEqual(events,['verify',*protected,'verify'])
+        with patch.object(t.endpoint,'verify',side_effect=[None,PayloadUnavailable()]),self.assertRaises(PayloadUnavailable):
+            t._hot_token_inventory(self.f.queue)
+        self.assertFalse(self.release.exists())
+
     def test_each_read_owns_scope_or_borrows_exact_existing_gate(self):
         t=self.t;inventory=t.token_inventory;views=[]
         def inspect(raw,*,lane=None):

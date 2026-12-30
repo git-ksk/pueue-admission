@@ -112,8 +112,8 @@ class B3SchedulingHistory(unittest.TestCase):
         # binding that would accept a replaced birth.
         def binding(ident,row):
             return ManagedBinding(**{**bindings[ident],"created_at":row["created_at"]}),[]
-        h.transport=SimpleNamespace(candidate=lambda row:True,binding=binding,raw_token=lambda row:None,
-                    endpoint=SimpleNamespace(queue=index_fixture.DEPLOYMENT,config_digest=ENDPOINT))
+        h.transport=SimpleNamespace(candidate=lambda row:True,binding=binding,_binding_fields=binding,raw_token=lambda row:None,
+                    endpoint=SimpleNamespace(queue=index_fixture.DEPLOYMENT,config_digest=ENDPOINT,verify=lambda:None))
         state={"tasks":{**cold,**hot},"groups":projected["groups"]}
         return h,state,records,cold_records,hot_pairs,ip,ap
 

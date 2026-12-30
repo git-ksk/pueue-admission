@@ -545,10 +545,11 @@ class RuntimeHistory:
             ids[native_pending.task_id]=(native_pending.token,dict(queue=native_pending.queue,token=native_pending.token,
                 task_id=native_pending.task_id,created_at=native_pending.created_at,config_digest=native_pending.config_digest))
         kept={};cold={};native_raw={}
+        t.endpoint.verify()
         for ident,row in tasks.items():
             _need(hi._hex(ident,hi._NATIVE_ID) and type(row.get("id")) is int and str(row["id"])==ident)
             if ident in ids:
-                native,_=t.binding(ident,row);token,binding=ids[ident]
+                native,_=t._binding_fields(ident,row);token,binding=ids[ident]
                 _need(native==ManagedBinding(**binding) and native.token==token)
                 kept[ident]=row
             elif t.candidate(row):
@@ -559,6 +560,7 @@ class RuntimeHistory:
                 token=t.raw_token(row)
                 _need(token is None or self.index.lookup_token(token) is None)
                 kept[ident]=row;native_raw[ident]=row
+        t.endpoint.verify()
         _need(set(ids)<=set(kept)
               and raw_descriptor(native_raw,aggregate_context(self.index,root),self.keys["aggregate"])==root["runtime"]["raw"]
               and len(tasks)==root["runtime"]["native_count"]+int(native_pending is not None)

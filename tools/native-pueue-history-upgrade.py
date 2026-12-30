@@ -950,6 +950,7 @@ def main():
                     "completed_current_routes":getattr(f,"current_route_results",{}),
                     "completed_headroom_repeats":getattr(f,"headroom_repeat_results",[]),
                     "last_route_wall":getattr(f,"last_route_wall",None),
+                    "last_tick_wall":getattr(f,"last_tick_wall",None),
                     "old_fixture_progress":getattr(f,"old_fixture_progress",[]),
                     "frames":[(Path(x.filename).name,x.lineno) for x in traceback.extract_tb(exc.__traceback__)]}),flush=True)
                 raise SystemExit(1) from None

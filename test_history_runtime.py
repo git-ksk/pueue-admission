@@ -438,8 +438,8 @@ assert allowed==(allow=="yes")
             raw={"tasks":{**cold,str(n):hot_row},"groups":{}}
             h=object.__new__(hr.RuntimeHistory);h.index=index;h.keys={"aggregate":key,"tail":b"t"*32}
             bind=Mock(return_value=(ManagedBinding(**hot[1]["binding"]),[]))
-            h.transport=SimpleNamespace(candidate=lambda row:True,binding=bind,raw_token=lambda row:None,
-                        endpoint=SimpleNamespace(queue=fx.DEPLOYMENT,config_digest=ENDPOINT))
+            h.transport=SimpleNamespace(candidate=lambda row:True,binding=bind,_binding_fields=bind,raw_token=lambda row:None,
+                        endpoint=SimpleNamespace(queue=fx.DEPLOYMENT,config_digest=ENDPOINT,verify=Mock()))
             witness,root=index.runtime_root();opened=[];actual=os.open
             def capture(path,flags,*args,**kwargs):
                 opened.append((os.fspath(path),flags));return actual(path,flags,*args,**kwargs)

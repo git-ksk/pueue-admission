@@ -322,12 +322,15 @@ class NativeDelivery:
         self.manager_proofs(lane)
         with PrivateRecords(self.diagnostic_root)._directory() as fd:
             names=os.listdir(fd)
+        diagnostic_tokens=set()
         for name in names:
             match=re.fullmatch(r"([0-9a-f]{32})\.diagnostic-(?:stdout|stderr|index)",name)
             if not match:raise reject()
-            saved=lane._read_record(match[1]+".bound")
+            diagnostic_tokens.add(match[1])
+        for token in sorted(diagnostic_tokens):
+            saved=lane._read_record(token+".bound")
             native=ManagedBinding(**saved["native"])
-            if native.token!=match[1]:raise reject()
+            if native.token!=token:raise reject()
             lane.bound_attempt(native)
         return lane
 
@@ -406,15 +409,18 @@ class NativeDelivery:
     def _hot_token_inventory(self,raw):
         result={}
         durable=self.durable_tokens()
+        if self.history_runtime is not None:self.endpoint.verify()
+        parse=self._binding_fields if self.history_runtime is not None else self.binding
         for ident,row in raw["tasks"].items():
             if type(row.get("id")) is not int or str(row["id"])!=ident:raise reject()
             protected=self.candidate(row)
-            token=self.binding(ident,row)[0].token if protected else self.raw_token(row)
+            token=parse(ident,row)[0].token if protected else self.raw_token(row)
             if token is None:continue
             if not protected and token in durable:raise reject()
             result.setdefault(token,[]).append((ident,row.get("created_at"),protected))
         for items in result.values():
             if any(item[2] for item in items) and len(items)!=1:raise reject()
+        if self.history_runtime is not None:self.endpoint.verify()
         return result
 
     def initial_history_is_raw(self):
@@ -554,6 +560,12 @@ class NativeDelivery:
 
     def binding(self,ident,row):
         self.endpoint.verify()
+        return self._binding_fields(ident,row)
+
+    def _binding_fields(self,ident,row):
+        # Only parse an already captured row. Bulk readers verify the
+        # endpoint on both sides of each pass. Single-target authority
+        # checks continue to use binding() immediately before use.
         if (type(row.get("id")) is not int or str(row["id"])!=ident
                 or row.get("command")!=row.get("original_command") or row.get("path")!=str(self.endpoint.cwd)
                 or row.get("label")!=NATIVE_LABEL or type(row.get("status")) is not dict
@@ -634,6 +646,9 @@ class NativeDelivery:
 
     def _inspect_row(self,ident,row,lane):
         native,words=self.binding(ident,row)
+        return self._inspect_binding(row,lane,native,words)
+
+    def _inspect_binding(self,row,lane,native,words):
         bound=lane.bound_attempt(native)
         self.validate_context(bound.context,row,lane)
         if words!=self.wire(native.token,bound.context):raise reject()
@@ -661,6 +676,8 @@ class NativeDelivery:
                     identity=(native.task_id,native.created_at)
                     if identity in known:raise reject()
                     known[identity]=bound.token
+        bulk=self.history_runtime is not None and lane is not None
+        if bulk:self.endpoint.verify()
         for ident,row in raw["tasks"].items():
             if (type(row.get("id")) is not int or str(row["id"])!=ident or "_source_opaque" in row
                     or "_protected_delivery" in row or type(row.get("status")) is not dict or len(row["status"])!=1):
@@ -668,7 +685,8 @@ class NativeDelivery:
             if not self.candidate(row):
                 if (ident,row.get("created_at")) in known:raise reject()
                 rows[ident]=row;continue
-            bound,payload=(self._inspect_row(ident,row,lane) if lane is not None else self.inspect_row(ident,row))
+            if bulk:bound,payload=self._inspect_binding(row,lane,*self._binding_fields(ident,row))
+            else:bound,payload=(self._inspect_row(ident,row,lane) if lane is not None else self.inspect_row(ident,row))
             if intake_target is not None and ident==intake_target[0]:
                 if (lane is None or bound.native.task_id!=ident or bound.token!=intake_target[1]
                         or bound.context!=self.ctx or payload!=self.payload
@@ -688,6 +706,7 @@ class NativeDelivery:
                 value=rows[ident]
                 metrics[ident]=(bound.native.created_at,bound.token,_dispatch_digest(value),
                                 lane.telemetry_digests(value,list(map(os.fsdecode,payload.argv))))
+        if bulk:self.endpoint.verify()
         return {**raw,"tasks":rows}
 
     def _snapshot_metadata_pin(self):
