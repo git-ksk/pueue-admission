@@ -332,6 +332,13 @@ assert allowed==(allow=="yes")
                     lane=transport.lane();history=hr.RuntimeHistory(transport,lane)
                     with history.authority_scope(gate) as read:
                         self.assertEqual(read().root.seq,0)
+                    from resource_history_retirement import _retirement_host_scope
+                    transport.history_runtime=history
+                    with _retirement_host_scope(transport) as check:
+                        self.assertTrue(check())
+                        saved=e.activation_raw;e.activation_raw=b"wrong"
+                        with self.assertRaises(hi.HistoryHeld):check()
+                        e.activation_raw=saved
                     required=home/".local"/hr.REQUIRED
                     raw_required=required.read_bytes();required.unlink()
                     with self.assertRaises(hi.HistoryHeld):hr.preselect(transport)

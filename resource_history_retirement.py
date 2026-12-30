@@ -6,6 +6,7 @@ and authenticate the exact index plan before invoking the write operations.
 Never call from normal submission or dispatcher paths.
 """
 from dataclasses import dataclass, field
+import contextlib
 import base64
 import hashlib
 import hmac
@@ -522,18 +523,26 @@ def _archive_locked(t,token,gate,controller,check_host,check_worker,output_check
              and delivery._dispatch_digest(hr._migration_raw(t))==obs.evidence["raw"] and _native_log(t,ident)==log)
     return result
 
-def archive_one(transport,token):
-    """One explicit owner-authorized C operation; no default/periodic call yet."""
-    import contextlib
-    import time
-    import resource_park as park
+@contextlib.contextmanager
+def _retirement_host_scope(t):
+    """Exact active manager scope for migrated and fresh-private C roots."""
     import resource_migration_route as route
-    from resource_compatible_upgrade import migration_output_fence
-    t=transport;history=t.history_runtime
-    hi._need(history is not None and hi._hex(token,hi._HEX32))
-    # Host selected authority is held continuously before manager locks;
-    # normal observers always use read_root and deny pending transactions.
+    import resource_history_runtime as hr
+    history=t.history_runtime
+    hi._need(history is not None and history.transport is t)
     history.read_root();required=history.expected(t)
+    if hr.fresh_activation(t):
+        # Standalone genesis deliberately has NO host route to borrow.
+        # Recheck exact independent exclusion and immutable activation on
+        # every pending-plan stage; never read an unrelated manager queue.
+        root=hr.fresh_host_exclusion(t.rt.H);raw=t.endpoint.activation_raw
+        def check_host():
+            hi._need(hr.fresh_host_exclusion(t.rt.H)==root and t.endpoint.activation_raw==raw
+                     and history.expected(t)==required)
+            t.endpoint.verify();t.rt.ensure_current_config()
+            return True
+        check_host();yield check_host;check_host()
+        return
     login=Path(required["data"]["host_root"]).parent.parent
     with route.select_lock(login) as (host,lock,stable,_):
         raw,selected,manager,generation=route.read_active(host,lock,login)
@@ -542,9 +551,22 @@ def archive_one(transport,token):
         def check_host():
             stable()
             hi._need(route.package.private_file(host/"selector.json",16384,0o600)==raw
-                     and not os.path.lexists(host/"compatible-upgrade-pending.json"))
+                     and not os.path.lexists(host/"compatible-upgrade-pending.json")
+                     and history.expected(t)==required)
             route.verify_manager(manager,generation,selected)
             return True
+        check_host();yield check_host;check_host()
+
+
+def archive_one(transport,token):
+    """One explicit owner-authorized C operation; no default/periodic call yet."""
+    import time
+    from resource_compatible_upgrade import migration_output_fence
+    t=transport;history=t.history_runtime
+    hi._need(history is not None and hi._hex(token,hi._HEX32))
+    # Selected authority precedes manager locks, never borrowed from
+    # unrelated manager. Ordinary index reads deny pending transactions.
+    with _retirement_host_scope(t) as check_host:
         with t.rt.lock(t.rt.S/"resource-park-controller.lock") as controller,t.rt.Gate(wait=0) as gate:
             with contextlib.ExitStack() as stack:
                 # Determine kind only from actual scoped authenticated B3
