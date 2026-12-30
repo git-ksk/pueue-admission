@@ -27,6 +27,41 @@ import test_registration_recovery as recovery_fixture
 import test_direct_intake_scope as direct_fixture
 
 
+class MigrationNameIndex(unittest.TestCase):
+    def test_old_predicates_exact_with_multiple_tokens_and_unrelated_names(self):
+        a,b="a"*32,"b"*32;alias="c"*64
+        files={
+            "envelope":[a+".bound",alias+".intent",b+".intent",a+"0.bound",".identity-v4"],
+            "diagnostic":[a+".diagnostic-index",b+".diagnostic-index",a+"0.diagnostic-index"],
+            "manager":[f"resource-payload-token-{a}.json",f"resource-payload-token-{b}.json",
+                       f"resource-payload-token-{a}.json.bak","resource-payload-delivery-identity.json"],
+            "waiting":[a+".json",b+".json",a+".json.bak","raw-fence.json"],
+            "outcome":[a+"-name-with-dashes.json",b+"-name.json",a+"0-name.json","raw-outcome.json"]}
+        class Snapshot:
+            def __init__(self,names):self.names=names;self.passes=0
+            def __iter__(self):
+                self.passes+=1
+                return iter(self.names)
+        sources={kind:Snapshot(names) for kind,names in files.items()}
+        indices={kind:history_runtime._migration_name_index(sources[kind],separator)
+                 for kind,separator in (("envelope","."),("diagnostic","."),("outcome","-"))}
+        exact={kind:frozenset(sources[kind]) for kind in ("envelope","manager","waiting")}
+        for token,intent in ((a,alias),(b,b),("d"*32,"e"*64)):
+            with self.subTest(token=token):
+                selected=history_runtime._migration_archive_names(indices,exact,token,intent)
+                expected={
+                    "envelope":{n for n in files["envelope"] if n.startswith(token+".") or n==intent+".intent"},
+                    "diagnostic":{n for n in files["diagnostic"] if n.startswith(token+".")},
+                    "manager":{n for n in files["manager"] if n==f"resource-payload-token-{token}.json"},
+                    "waiting":{n for n in files["waiting"] if n==token+".json"},
+                    "outcome":{n for n in files["outcome"] if n.startswith(token+"-")}}
+                self.assertEqual({k:set(v) for k,v in selected.items()},expected)
+                self.assertTrue(all(len(selected[k])==len(v) for k,v in expected.items()))
+        self.assertEqual({k:source.passes for k,source in sources.items()},
+                         {"envelope":2,"diagnostic":1,"manager":1,"waiting":1,"outcome":1})
+        with self.assertRaises(TypeError):indices["envelope"][a]=()
+
+
 class OutputHistoryMigrationFence(unittest.TestCase):
     put=recovery_fixture.RecoveryTests.put
     submit=direct_fixture.DirectReadScope.submit

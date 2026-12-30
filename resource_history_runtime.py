@@ -19,7 +19,7 @@ import time
 import threading
 from dataclasses import replace
 from datetime import datetime
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 # resource_payload authenticates the installed generation and its pinned
 # dependencies before any direct cryptography import (also when this is
@@ -443,13 +443,14 @@ class RuntimeHistory:
         with lane.store._directory() as fd:
             names=os.listdir(fd)
         intents=[n for n in names if re.fullmatch(r"[0-9a-f]{64}\.intent",n)]
+        name_set=frozenset(names)
         _need(len(intents)<=(hi.BUCKETS*hi.SHARD_ENTRIES//2 if migration else hi.HOT_LIMIT))
         result=[]
         for name in intents:
             saved=lane._read_record(name);ctx=lane.decode_context(saved["context"]);token=saved["token"]
             _need(name==ctx.request_alias+".intent" and hi._hex(token,hi._HEX32))
             native=None
-            if token+".bound" in names:
+            if token+".bound" in name_set:
                 bound=lane._read_record(token+".bound")
                 native=ManagedBinding(**bound["native"]);native.aad()
                 _need(lane.bound_attempt(native).context==ctx)
@@ -767,6 +768,28 @@ def _read_matching(root, predicate, *, modes=(0o600,), names=None):
     return result
 
 
+def _migration_name_index(names, separator):
+    """Group the immutable name snapshot once; do not interpret unrelated names."""
+    by_token={}
+    for name in names:
+        prefix,delimiter,_=name.partition(separator)
+        if delimiter:by_token.setdefault(prefix,[]).append(name)
+    return MappingProxyType({token:tuple(files) for token,files in by_token.items()})
+
+
+def _migration_archive_names(indexes,exact,token,alias):
+    envelope=indexes["envelope"].get(token,())
+    intent=alias+".intent"
+    if intent in exact["envelope"] and intent not in envelope:envelope+=intent,
+    manager=f"resource-payload-token-{token}.json"
+    waiting=token+".json"
+    return {"envelope":envelope,
+            "diagnostic":indexes["diagnostic"].get(token,()),
+            "manager":(manager,) if manager in exact["manager"] else (),
+            "waiting":(waiting,) if waiting in exact["waiting"] else (),
+            "outcome":indexes["outcome"].get(token,())}
+
+
 def _sync_dir(path):
     with PrivateRecords(path)._directory() as fd:os.fsync(fd)
 
@@ -1065,6 +1088,11 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
     for name,data in _read_matching(old_history,lambda n:n==".identity-v4" or n.startswith(".generation-"),names=old_names[old_history]).items():
         _write(history.envelopes,name,data)
     _write(history.manager,delivery._MANAGER_IDENTITY,private_file(old_manager/delivery._MANAGER_IDENTITY,4096,0o600))
+    archive_roots={"envelope":old_history,"diagnostic":old_diag,"manager":old_manager,
+                   "waiting":t.rt.S/"resource-waiting","outcome":t.rt.S/"resource-outcomes"}
+    archive_index={kind:_migration_name_index(old_names[archive_roots[kind]],separator)
+                   for kind,separator in (("envelope","."),("diagnostic","."),("outcome","-"))}
+    archive_exact={kind:frozenset(old_names[archive_roots[kind]]) for kind in ("envelope","manager","waiting")}
     out=[];cold_rows={};cold_ids=set();hot_tokens=set()
     for token,record in old_pairs:
         ident=record["binding"]["task_id"];bound=protected[ident]
@@ -1072,13 +1100,11 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
         if terminal is None:
             out.append((token,record));hot_tokens.add(token);continue
         files={}
-        for category,root,predicate,modes in (
-            ("envelope",old_history,lambda n:n.startswith(token+".") or n==record["alias"]+".intent",(0o600,)),
-            ("diagnostic",old_diag,lambda n:n.startswith(token+"."),(0o600,)),
-            ("manager",old_manager,lambda n:n==f"resource-payload-token-{token}.json",(0o600,)),
-            ("waiting",t.rt.S/"resource-waiting",lambda n:n==token+".json",(0o400,0o600)),
-            ("outcome",t.rt.S/"resource-outcomes",lambda n:n.startswith(token+"-"),(0o400,0o600))):
-            files.update({category+"/"+n:v for n,v in _read_matching(root,predicate,modes=modes,names=old_names[root]).items()})
+        names=_migration_archive_names(archive_index,archive_exact,token,record["alias"])
+        for category,filenames in names.items():
+            modes=(0o400,0o600) if category in ("waiting","outcome") else (0o600,)
+            files.update({category+"/"+name:data for name,data in _read_matching(
+                archive_roots[category],lambda _:True,modes=modes,names=filenames).items()})
         if ident in records:files["registry/"+ident+".json"]=private_file(old_registry/(ident+".json"),ARCHIVE_LIMIT,0o600)
         # Exact raw row stays encrypted, never emitted. Original files remain
         # byte-for-byte in their old locations; no archive-before-remove needed.
