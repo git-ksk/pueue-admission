@@ -37,6 +37,8 @@ MAX_SEQ = 2**63 - 1
 ROOT = "root.json"
 ANCHOR = "current-anchor.json"
 INTENT = "history-index-intent.json"
+RETIREMENT_PLAN = "history-retirement-plan.json"
+RETIREMENT_PLAN_LIMIT = 32 * 1024
 MANIFEST = "migration.json"
 _HEX32 = re.compile("[0-9a-f]{32}", re.ASCII)
 _HEX64 = re.compile("[0-9a-f]{64}", re.ASCII)
@@ -287,13 +289,38 @@ def _projection(value):
     _need([d["day"] for d in days]==sorted({d["day"] for d in days}))
 
 
+def _projection_advance(old,new,fact):
+    _projection(old);_projection(new)
+    now=new["watermark"];cutoff=now-PROJECTION_RETENTION
+    _need(now>=old["watermark"] and fact["ended"]<=now)
+    latest=copy.deepcopy(old["latest"]);created=fact["registry_created"]
+    if created is not None:
+        ident=int(fact["task_id"]);_need(all(x[1]!=ident for x in latest))
+        latest=sorted(latest+[[created,ident]])[-8:]
+    _need(new["latest"]==latest)
+    previous={d["day"]:d for d in old["days"] if d["max_end"]>=cutoff}
+    omitted=[d["max_end"] for d in old["days"] if d["max_end"]<cutoff]
+    if old["omitted_max"] is not None:omitted.append(old["omitted_max"])
+    observed={d["day"]:d for d in new["days"]}
+    if fact["ended"]<cutoff:
+        omitted.append(fact["ended"])
+        _need(observed==previous)
+    else:
+        day=int(fact["ended"]//86400);prior=previous.get(day);current=observed.get(day)
+        _need(current is not None and current["count"]==(1 if prior is None else prior["count"]+1)
+              and current["max_end"]==(fact["ended"] if prior is None else max(prior["max_end"],fact["ended"]))
+              and (prior is None or (current["digest"]!=prior["digest"] and current["size"]>prior["size"])))
+        _need({k:v for k,v in observed.items() if k!=day}=={k:v for k,v in previous.items() if k!=day})
+    _need(new["omitted_max"]==(max(omitted) if omitted else None))
+
+
 def _retirement_marker(value):
     if value is None:return
     _need(_shape(value,("schema","kind","phase","token","plan_sha256","prior_seq"))
           and type(value["schema"]) is int and value["schema"]==1
           and value["kind"] in ("archive","remove")
-          and value["phase"] in ("prepared","archive_committed")
-          and (value["kind"]=="archive" or value["phase"]=="prepared")
+          and value["phase"] in ("prepared","archive_committed","verified")
+          and (value["kind"]=="archive" or value["phase"]!="archive_committed")
           and _hex(value["token"],_HEX32) and _hex(value["plan_sha256"],_HEX64)
           and _integer(value["prior_seq"],0,MAX_SEQ-1))
 
@@ -496,7 +523,8 @@ class HistoryIndex:
                   and (runtime["native_count"] == 0) == (root["native_tail"] is None))
             if _c_enabled(runtime) and runtime["retirement"] is not None:
                 marker=runtime["retirement"]
-                _need(root["seq"]==marker["prior_seq"]+(2 if marker["phase"]=="archive_committed" else 1))
+                offset=1 if marker["phase"]=="prepared" else 2 if marker["phase"]=="archive_committed" or marker["kind"]=="remove" else 3
+                _need(root["seq"]==marker["prior_seq"]+offset)
 
     def _anchor_value(self, root, raw):
         return {"schema": 1, "scope": self.scope, "epoch": root["epoch"], "seq": root["seq"], "root_sha256": _sha(raw)}
@@ -504,6 +532,7 @@ class HistoryIndex:
     def _load(self, fd, afd, *, allow_intent=False, allow_retirement=False):
         if not allow_intent:
             _need(_absent(afd, INTENT))
+        if not allow_retirement:_need(_absent(afd,RETIREMENT_PLAN))
         raw_a, pin_a = _read(afd, ANCHOR, ANCHOR_LIMIT)
         maybe = _parse(raw_a)
         _need(_shape(maybe, ("data", "tag")) and type(maybe["data"]) is dict and _hex(maybe["data"].get("epoch"), _HEX32))
@@ -523,13 +552,17 @@ class HistoryIndex:
         _same_file(fd, ROOT, pin); _same_file(afd, ANCHOR, pin_a)
         if not allow_intent:
             _need(_absent(afd, INTENT))
+        if not allow_retirement:_need(_absent(afd,RETIREMENT_PLAN))
         return root, (raw, pin), (raw_a, pin_a)
 
     def _witness(self, root, root_read):
         return RootWitness(root["epoch"], root["seq"], _sha(root_read[0]))
 
-    def _recheck(self, fd, afd, snapshot, pins=(), *, allow_intent=False, allow_retirement=False):
+    def _recheck(self, fd, afd, snapshot, pins=(), *, allow_intent=False, allow_retirement=False, retirement_plan=None, retirement_absent=False):
         _need(self._load(fd, afd, allow_intent=allow_intent, allow_retirement=allow_retirement) == snapshot)
+        if retirement_plan is not None:
+            _need(allow_retirement and not retirement_absent and _read(afd,RETIREMENT_PLAN,RETIREMENT_PLAN_LIMIT)==retirement_plan)
+        if retirement_absent:_need(allow_retirement and _absent(afd,RETIREMENT_PLAN))
         for bucket, pin in pins:
             _same_file(fd, _shard_name(bucket), pin)
         _same_file(fd, ROOT, snapshot[1][1]); _same_file(afd, ANCHOR, snapshot[2][1])
@@ -939,6 +972,211 @@ class HistoryIndex:
             new["runtime"].update(raw_pending=None,raw=copy.deepcopy(raw_descriptor),native_count=runtime["native_count"]+1)
             return self._commit_changes(fd,afd,snap,new,{},"finish_raw")
 
+    def _retirement_pair(self, fd, root, token, loaded):
+        record=self._lookup(fd,root,"token:"+token,loaded)
+        _need(record is not None and self._lookup(fd,root,"alias:"+record["alias"],loaded)
+              =={"token":token,"contract":record["contract"]})
+        return record
+
+    def _validate_retirement(self, plan):
+        _need(_shape(plan,("schema","kind","prior","prior_runtime","tail","token","old_record","new_record",
+                           "hot_after","cold_after","projection_after","source_before","source_after"))
+              and type(plan["schema"]) is int and plan["schema"]==1
+              and plan["kind"] in ("archive","remove") and _hex(plan["token"],_HEX32)
+              and all(_hex(plan[k],_HEX64) for k in ("source_before","source_after")))
+        prior=plan["prior"];runtime=plan["prior_runtime"];token=plan["token"]
+        _need(_shape(prior,("epoch","seq","root_sha256")) and _hex(prior["epoch"],_HEX32)
+              and _integer(prior["seq"],0,MAX_SEQ-4) and _hex(prior["root_sha256"],_HEX64))
+        _runtime_fields(runtime)
+        _need(_c_enabled(runtime) and runtime["retirement"] is None and runtime["pending_token"] is None
+              and runtime["raw_pending"] is None)
+        old,new=plan["old_record"],plan["new_record"]
+        _token_entry(old,token,self.scope,self.identity_ref);_token_entry(new,token,self.scope,self.identity_ref)
+        _tail(plan["tail"],self.scope["deployment"])
+        _need(old["binding"] is not None and plan["tail"] is not None
+              and int(old["binding"]["task_id"])<int(plan["tail"]["task_id"])
+              and old["binding"]["config_digest"]==runtime["endpoint_config"]
+              and new["policy"]==runtime["policy"]
+              and all(_canonical(old[k])==_canonical(new[k]) for k in ("alias","contract","key_ref","key_proof","binding")))
+        _inventory_entry(plan["hot_after"]);_inventory_entry(plan["cold_after"]);_projection(plan["projection_after"])
+        _need(plan["cold_after"]["digest"]!=runtime["cold"]["digest"])
+        if plan["kind"]=="archive":
+            _need(old["state"]=="HOT" and new["state"]=="ARCHIVED" and new["native_presence"]=="RETAINED"
+                  and "terminal_facts" in new and new["policy"]==runtime["policy"]
+                  and plan["hot_after"]["count"]==runtime["hot"]["count"]-1
+                  and plan["cold_after"]["count"]==runtime["cold"]["count"]+1
+                  and plan["hot_after"]["digest"]!=runtime["hot"]["digest"])
+            _projection_advance(runtime["projection"],plan["projection_after"],new["terminal_facts"]["telemetry"])
+        else:
+            _need(old["state"]=="ARCHIVED" and old["native_presence"]=="RETAINED"
+                  and new=={**old,"native_presence":"REMOVED"} and "terminal_facts" in old
+                  and plan["hot_after"]==runtime["hot"] and plan["projection_after"]==runtime["projection"]
+                  and plan["cold_after"]["count"]==runtime["cold"]["count"]-1)
+        _need(len(_canonical(plan))<=RETIREMENT_PLAN_LIMIT-1024)
+
+    @staticmethod
+    def _retirement_runtime(plan, applied):
+        value=copy.deepcopy(plan["prior_runtime"])
+        if applied:
+            value["cold"]=copy.deepcopy(plan["cold_after"])
+            if plan["kind"]=="archive":
+                value["hot"]=copy.deepcopy(plan["hot_after"]);value["projection"]=copy.deepcopy(plan["projection_after"])
+                created=plan["new_record"]["terminal_facts"]["telemetry"]["registry_created"]
+                if created is not None:
+                    old=value["cold_registry_max_created"]
+                    value["cold_registry_max_created"]=created if old is None else max(old,created)
+            else:
+                value["native_count"]-=1;value["removed_count"]+=1
+        _runtime_fields(value)
+        return value
+
+    @staticmethod
+    def _retirement_mark(plan, phase):
+        return {"schema":1,"kind":plan["kind"],"phase":phase,"token":plan["token"],
+                "plan_sha256":_sha(_canonical(plan)),"prior_seq":plan["prior"]["seq"]}
+
+    def _retirement_hot(self, plan, pairs, applied=False):
+        runtime=self._retirement_runtime(plan,applied)
+        pairs=list(pairs)
+        _need(runtime_projection(pairs)==runtime["hot"])
+        records=[r for token,r in pairs if token==plan["token"]]
+        if plan["kind"]=="archive" and not applied:
+            _need(records==[plan["old_record"]])
+            _need(runtime_projection((t,r) for t,r in pairs if t!=plan["token"])==plan["hot_after"])
+        else:_need(not records)
+
+    def plan_retirement(self, expected_root, token, new_record, hot_pairs, cold_after,
+                        projection_after, source_before, source_after):
+        """Pure bounded plan. External native/custody/eligibility truth is a
+        separate existing-Gate runtime proof, not supplied by this index."""
+        with self._dirs() as (fd,afd):
+            snap=self._load(fd,afd);root=snap[0];runtime=root.get("runtime")
+            _need(_c_enabled(runtime) and type(expected_root) is RootWitness
+                  and self._witness(root,snap[1])==expected_root)
+            loaded={};old=self._retirement_pair(fd,root,token,loaded)
+            kind="archive" if old["state"]=="HOT" else "remove"
+            pairs=list(hot_pairs)
+            hot_after=runtime_projection((t,r) for t,r in pairs if t!=token) if kind=="archive" else runtime_projection(pairs)
+            plan={"schema":1,"kind":kind,"prior":{"epoch":expected_root.epoch,"seq":expected_root.seq,
+                  "root_sha256":expected_root.root_sha256},"prior_runtime":copy.deepcopy(runtime),
+                  "tail":copy.deepcopy(root["native_tail"]),"token":token,"old_record":copy.deepcopy(old),
+                  "new_record":copy.deepcopy(new_record),"hot_after":hot_after,"cold_after":copy.deepcopy(cold_after),
+                  "projection_after":copy.deepcopy(projection_after),"source_before":source_before,"source_after":source_after}
+            self._validate_retirement(plan);_need(plan["new_record"]["manager_config"]==root["config_digest"])
+            self._retirement_hot(plan,pairs)
+            self._retirement_preflight(root,plan,loaded)
+            self._recheck(fd,afd,snap,[(b,v[1]) for b,v in loaded.items()])
+            return copy.deepcopy(plan)
+
+    def _retirement_preflight(self, root, plan, loaded):
+        token=plan["token"];bucket=int(token[:2],16)
+        values=copy.deepcopy(loaded[bucket][0]);values["token:"+token]=plan["new_record"]
+        self._validate_shard(values,bucket,root["generation"],c_enabled=True)
+        self._terminal_capacity(_shard_name(bucket),root["epoch"],values)
+        # Both prepared and applied root sizes are checked BEFORE any plan
+        # file is published, including their exact bounded C2 projection.
+        phases=(("prepared",False,1),("archive_committed",True,2),("verified",True,3),(None,True,4)) if plan["kind"]=="archive" else (("prepared",False,1),("verified",True,2),(None,True,3))
+        for phase,applied,offset in phases:
+            candidate=copy.deepcopy(root);candidate["seq"]=plan["prior"]["seq"]+offset
+            candidate["runtime"]=self._retirement_runtime(plan,applied)
+            if phase is not None:candidate["runtime"]["retirement"]=self._retirement_mark(plan,phase)
+            self._root_schema(candidate);self._encode(ROOT,root["epoch"],candidate,ROOT_LIMIT)
+        self._encode(RETIREMENT_PLAN,root["epoch"],plan,RETIREMENT_PLAN_LIMIT,True)
+
+    def begin_retirement(self, expected_root, plan, hot_pairs):
+        """Durable denial fence only. No archive or native operation here."""
+        with self._dirs() as (fd,afd):
+            snap=self._load(fd,afd);root=snap[0]
+            _need(type(expected_root) is RootWitness and self._witness(root,snap[1])==expected_root)
+            plan=copy.deepcopy(plan);self._validate_retirement(plan)
+            _need(plan["prior"]=={"epoch":expected_root.epoch,"seq":expected_root.seq,"root_sha256":expected_root.root_sha256}
+                  and _canonical(plan["prior_runtime"])==_canonical(root.get("runtime")) and plan["tail"]==root["native_tail"]
+                  and plan["new_record"]["manager_config"]==root["config_digest"])
+            loaded={};_need(self._retirement_pair(fd,root,plan["token"],loaded)==plan["old_record"])
+            self._retirement_hot(plan,hot_pairs);self._retirement_preflight(root,plan,loaded)
+            self._recheck(fd,afd,snap,[(b,v[1]) for b,v in loaded.items()])
+            raw=self._encode(RETIREMENT_PLAN,root["epoch"],plan,RETIREMENT_PLAN_LIMIT,True)
+            _publish_new(afd,RETIREMENT_PLAN,raw)
+            journal=_read(afd,RETIREMENT_PLAN,RETIREMENT_PLAN_LIMIT);_need(journal[0]==raw)
+            new=copy.deepcopy(root);new["seq"]+=1;new["runtime"]["retirement"]=self._retirement_mark(plan,"prepared")
+            return self._commit_changes(fd,afd,snap,new,loaded,"begin_retirement",change_buckets=set(),retirement_plan=journal)
+
+    def _retirement_context(self,fd,afd,expected_root,plan_sha,kind,phase):
+        snap=self._load(fd,afd,allow_retirement=True);root=snap[0];runtime=root.get("runtime")
+        _need(_c_enabled(runtime) and type(expected_root) is RootWitness and self._witness(root,snap[1])==expected_root
+              and _hex(plan_sha,_HEX64))
+        journal=_read(afd,RETIREMENT_PLAN,RETIREMENT_PLAN_LIMIT);plan=self._decode(RETIREMENT_PLAN,root["epoch"],journal[0],True)
+        self._validate_retirement(plan)
+        _need(plan["kind"]==kind and plan["prior"]["epoch"]==root["epoch"] and plan["tail"]==root["native_tail"]
+              and plan["new_record"]["manager_config"]==root["config_digest"]
+              and _sha(_canonical(plan))==plan_sha and runtime["retirement"]==self._retirement_mark(plan,phase))
+        applied=phase=="archive_committed";expected=self._retirement_runtime(plan,applied)
+        _need(_canonical({**runtime,"retirement":None})==_canonical(expected))
+        loaded={};record=self._retirement_pair(fd,root,plan["token"],loaded)
+        _need(record==(plan["new_record"] if applied else plan["old_record"]))
+        self._recheck(fd,afd,snap,[(b,v[1]) for b,v in loaded.items()],allow_retirement=True,retirement_plan=journal)
+        return snap,plan,journal,loaded
+
+    @staticmethod
+    def _retirement_proof(plan,verify,stage):
+        # Trusted runtime callback must perform fresh read-only native,
+        # encrypted archive/bucket, registry/custody/peer checks under the
+        # existing Gate. Index has no native or payload authority of its own.
+        _need(callable(verify))
+        source=plan["source_before"] if stage=="archive_durable" else plan["source_after"]
+        expected={"plan_sha256":_sha(_canonical(plan)),"stage":stage,"archive":plan["new_record"]["archive"],
+                  "projection":plan["projection_after"],"source_proof":source}
+        actual=verify(copy.deepcopy(plan),stage)
+        _need(type(actual) is dict and _canonical(actual)==_canonical(expected))
+
+    def commit_archive(self, expected_root, plan_sha, hot_pairs, verify):
+        """Only after independently verified durable archive/bucket. Original
+        HOT artifacts are not retired here; the authenticated fence persists."""
+        with self._dirs() as (fd,afd):
+            snap,plan,journal,loaded=self._retirement_context(fd,afd,expected_root,plan_sha,"archive","prepared")
+            self._retirement_hot(plan,hot_pairs)
+            self._retirement_proof(plan,verify,"archive_durable")
+            token=plan["token"];bucket=int(token[:2],16)
+            loaded[bucket][0]["token:"+token]=copy.deepcopy(plan["new_record"])
+            new=copy.deepcopy(snap[0]);new["seq"]+=1;new["runtime"]=self._retirement_runtime(plan,True)
+            new["runtime"]["retirement"]=self._retirement_mark(plan,"archive_committed")
+            return self._commit_changes(fd,afd,snap,new,loaded,"commit_archive",change_buckets={bucket},retirement_plan=journal)
+
+    def _finish_retirement(self,expected_root,plan_sha,hot_pairs,verify,kind):
+        with self._dirs() as (fd,afd):
+            phase="archive_committed" if kind=="archive" else "prepared"
+            stage="archive_retired" if kind=="archive" else "native_removed"
+            snap,plan,journal,loaded=self._retirement_context(fd,afd,expected_root,plan_sha,kind,phase)
+            self._retirement_hot(plan,hot_pairs,applied=kind=="archive")
+            self._retirement_proof(plan,verify,stage)
+            token=plan["token"];bucket=int(token[:2],16)
+            if kind=="remove":loaded[bucket][0]["token:"+token]=copy.deepcopy(plan["new_record"])
+            new=copy.deepcopy(snap[0]);new["seq"]+=1;new["runtime"]=self._retirement_runtime(plan,True)
+            new["runtime"]["retirement"]=self._retirement_mark(plan,"verified")
+            result=self._commit_changes(fd,afd,snap,new,loaded,"verify_"+kind,
+                change_buckets={bucket} if kind=="remove" else set(),retirement_plan=journal)
+            # Keep the authenticated root marker until exact final proof and
+            # durable plan retirement. An unlink/fsync failure still denies
+            # ordinary reads even if the plan file itself became absent.
+            final=self._load(fd,afd,allow_retirement=True);pins={}
+            _need(self._witness(final[0],final[1])==result
+                  and self._retirement_pair(fd,final[0],token,pins)==plan["new_record"])
+            self._retirement_proof(plan,verify,stage)
+            self._recheck(fd,afd,final,[(b,v[1]) for b,v in pins.items()],allow_retirement=True,retirement_plan=journal)
+            _need(_read(afd,RETIREMENT_PLAN,RETIREMENT_PLAN_LIMIT)==journal)
+            os.unlink(RETIREMENT_PLAN,dir_fd=afd);os.fsync(afd)
+            clear=copy.deepcopy(final[0]);clear["seq"]+=1;clear["runtime"]["retirement"]=None
+            return self._commit_changes(fd,afd,final,clear,pins,"finish_"+kind,
+                change_buckets=set(),retirement_absent=True)
+
+    def finish_archive(self,expected_root,plan_sha,hot_pairs,verify):
+        return self._finish_retirement(expected_root,plan_sha,hot_pairs,verify,"archive")
+
+    def finish_remove(self,expected_root,plan_sha,hot_pairs,verify):
+        """C4 must independently prove native absence and persisted peer
+        equality after the single authorized remove; this never removes it."""
+        return self._finish_retirement(expected_root,plan_sha,hot_pairs,verify,"remove")
+
     def runtime_root(self):
         """Authenticated bounded descriptor, no shard access."""
         with self._dirs() as (fd, afd):
@@ -947,7 +1185,7 @@ class HistoryIndex:
             self._recheck(fd, afd, snap)
             return self._witness(snap[0], snap[1]), copy.deepcopy(snap[0])
 
-    def _commit_changes(self, fd, afd, snap, new_root, loaded, operation, *, change_buckets=None,check_only=False):
+    def _commit_changes(self, fd, afd, snap, new_root, loaded, operation, *, change_buckets=None,check_only=False,retirement_plan=None,retirement_absent=False):
         root = snap[0]; generation = root["generation"]; changed = {}
         for bucket, (data, pin) in sorted(loaded.items()):
             if change_buckets is not None and bucket not in change_buckets:
@@ -967,7 +1205,7 @@ class HistoryIndex:
                        "shards": [{"bucket": bucket, "prior": root["shards"][bucket], "new": value[2]}
                                   for bucket, value in sorted(changed.items())]}
         intent = self._encode(INTENT, root["epoch"], intent_data, INTENT_LIMIT, True)
-        self._recheck(fd, afd, snap, [(b, v[1]) for b, v in loaded.items()])
+        self._recheck(fd, afd, snap, [(b, v[1]) for b, v in loaded.items()],allow_retirement=retirement_plan is not None or retirement_absent,retirement_plan=retirement_plan,retirement_absent=retirement_absent)
         if check_only:return self._witness(root,snap[1])
         _publish_new(afd, INTENT, intent)
         marker, marker_pin = _read(afd, INTENT, INTENT_LIMIT); _need(marker == intent)
@@ -975,13 +1213,13 @@ class HistoryIndex:
             _replace(fd, _shard_name(bucket), raw, pin)
         _replace(fd, ROOT, raw_root, snap[1][1])
         _replace(afd, ANCHOR, raw_anchor, snap[2][1])
-        result = self._load(fd, afd, allow_intent=True)
+        result = self._load(fd, afd, allow_intent=True,allow_retirement=retirement_plan is not None or retirement_absent)
         _need(result[0] == new_root and result[1][0] == raw_root and result[2][0] == raw_anchor)
         verified = [(b, v[1]) for b, v in loaded.items() if b not in changed]
         for bucket in sorted(changed):
             data, pin = self._shard(fd, new_root, bucket)
             _need(data == loaded[bucket][0])
             verified.append((bucket, pin))
-        self._recheck(fd, afd, result, verified, allow_intent=True)
+        self._recheck(fd, afd, result, verified, allow_intent=True,allow_retirement=retirement_plan is not None or retirement_absent,retirement_plan=retirement_plan,retirement_absent=retirement_absent)
         self._retire_intent(afd, intent, marker_pin)
         return self._witness(new_root, result[1])
