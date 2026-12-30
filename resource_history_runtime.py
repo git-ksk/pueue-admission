@@ -367,9 +367,11 @@ class RuntimeHistory:
 
     def _mode(self, root):
         dirs={}
-        for name,path in (("shadow",self.root),("anchor",self.anchor),("envelopes",self.envelopes),
+        paths=(("shadow",self.root),("anchor",self.anchor),("envelopes",self.envelopes),
                           ("diagnostics",self.diagnostics),("manager",self.manager),("registry",self.registry),
-                          ("archive",self.archive),("index",self.root/"index")):
+                          ("archive",self.archive),("index",self.root/"index"))
+        if hi._c_enabled(root["runtime"]):paths+=(("projection",self.root/"projection"),)
+        for name,path in paths:
             st=path.lstat()
             _need(path.resolve(strict=True)==path and stat.S_ISDIR(st.st_mode)
                   and st.st_uid==os.geteuid() and stat.S_IMODE(st.st_mode)==0o700)
@@ -690,7 +692,10 @@ class RuntimeHistory:
 
     def check_pending_order(self,records,prospective=None):
         _,root=self.read_root()
-        self.order_after_cold(root["runtime"]["cold_registry_max_created"],records,prospective)
+        # C roots persist latest-eight exact dispatched order. Pending may
+        # precede retired records; scheduler includes their saturated count.
+        runtime=root["runtime"]
+        self.order_after_cold(None if hi._c_enabled(runtime) else runtime["cold_registry_max_created"],records,prospective)
 
     def check_capacity(self,lane,token,ctx):
         witness,root,pairs=self.verify_hot(lane)

@@ -809,7 +809,8 @@ def _choose_protected(observation,records,report,*,decisions=None):
    for i in eligible:decisions.note(i,records[i],s['tasks'][i],'GROUP_RESERVED')
   report('resource-postpone');return None
  active=ad.active_jobs(s,'-1',digest=digest)
- return dispatch.choose(s,records,active,ad.snapshot(),blocked,report=report,digest=digest,decisions=decisions)
+ return dispatch.choose(s,records,active,ad.snapshot(),blocked,report=report,digest=digest,decisions=decisions,
+                        cold_latest=getattr(observation,"evidence",{}).get("history_latest",()))
 
 def _remaining_dispatch(deadline,report):
  if deadline-time.monotonic()<=DISPATCH_COMMIT_RESERVE:

@@ -177,7 +177,7 @@ def record_state(rec,t,*,digest=None):
 def eligible_record(rec,t,*,digest=None):
     return (record_state(rec,t) if digest is None else record_state(rec,t,digest=digest))=='eligible'
 
-def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None,*,digest=None,decisions=None):
+def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None,*,digest=None,decisions=None,cold_latest=()):
     """Select one eligible task per scan. Admission is repeated by its worker.
     A queued or starting task consumes its group reservation. Age ordering provides
     opportunistic backfill, not a promised start time or starvation freedom.
@@ -219,7 +219,11 @@ def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None,*
                 code='GROUP_RESERVED' if reason=='group reserved' else REASONS.get(reason,'PARKED_OBSERVATION_UNAVAILABLE')
                 decisions.note(i,rec,t,code)
             postponed=True
-            if younger>=8:return none('resource-postpone')
+            if cold_latest:
+                from resource_history_projection import younger_count
+                saturated=younger_count(cold_latest,(rec["created"],int(i)),younger)
+            else:saturated=younger
+            if saturated>=8:return none('resource-postpone')
             continue
         if decisions is not None:decisions.note(i,rec,t,None)
         return i

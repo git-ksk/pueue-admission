@@ -41,7 +41,7 @@ COMMANDS=COMMANDS+("disk-maintenance","resource-migration-route")
 PREVIOUS_ROUTE_SOURCE_FILES=RELEASED_SOURCE_FILES+("disk-maintenance","resource_maintenance.py",
                                   "resource-migration-route","resource_migration_route.py","resource_legacy_routing.py")
 PREVIOUS_SOURCE_FILES=PREVIOUS_ROUTE_SOURCE_FILES+("resource_compatible_upgrade.py","resource_registration_recovery.py")
-SOURCE_FILES=PREVIOUS_SOURCE_FILES+("resource_history_index.py","resource_history_lookup.py","resource_history_cold.py","resource_history_runtime.py")
+SOURCE_FILES=PREVIOUS_SOURCE_FILES+("resource_history_index.py","resource_history_lookup.py","resource_history_cold.py","resource_history_runtime.py","resource_history_projection.py")
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,

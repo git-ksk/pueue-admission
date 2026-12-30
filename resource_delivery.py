@@ -648,6 +648,12 @@ class NativeDelivery:
             if lane is None:raise reject()
             raw,cold,history_witness,history_root=self.history_runtime.partition(raw,lane)
             if cold_observation is not None:cold_observation.extend((cold,history_witness,history_root))
+            if evidence is not None:
+                import resource_history_index as hi
+                runtime=history_root["runtime"]
+                if hi._c_enabled(runtime):
+                    hi._projection(runtime["projection"])
+                    evidence["history_latest"]=tuple(tuple(v) for v in runtime["projection"]["latest"])
         self._hot_token_inventory(raw)
         known={}
         if (os.path.lexists(self.manager_root/_MANAGER_IDENTITY) or list(self.history.iterdir()) or list(self.diagnostic_root.iterdir())
@@ -803,8 +809,13 @@ class NativeDelivery:
             evidence={"rows":None,"metrics":{}}
             if self.history_runtime is not None:evidence["cold_observation"]=[]
             state=self._scoped_snapshot(raw_with_budget(),evidence=evidence)
+            descriptor=None
             if self.history_runtime is not None:
-                self.history_runtime.check_telemetry_cutoff(evidence["cold_observation"][0],now)
+                import resource_history_index as hi
+                cold,_,root=evidence["cold_observation"]
+                if hi._c_enabled(root["runtime"]):
+                    descriptor=root["runtime"]["projection"]
+                else:self.history_runtime.check_telemetry_cutoff(cold,now)
             metrics=evidence["metrics"]
             if metrics.keys()!={i for i,row in state["tasks"].items() if row.get("_protected_delivery")}:
                 raise reject()
@@ -820,6 +831,9 @@ class NativeDelivery:
             # The caller's existing parser returns sanitized facts only.
             # Neither a projection nor a digest/custody callback escapes.
             projected=classify(state,lookup=lookup)
+            if descriptor is not None:
+                from resource_history_projection import merge_inventory
+                projected=merge_inventory(self.history_runtime,descriptor,now,projected)
             if _dispatch_digest(raw_with_budget())!=evidence["raw"] or self._snapshot_metadata_pin()!=evidence["metadata"]:
                 raise reject()
             self._reconfirm_dispatch()
