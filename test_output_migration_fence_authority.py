@@ -86,7 +86,14 @@ class Schema2FinalizationOutputRace(unittest.TestCase):
         self.value={'root':'1'*64,'epoch':'2'*32,'seq':0,'native_count':f.proof['native_count'],'cold_count':0,
                     'hot_count':f.proof['native_count'],'registry_count':f.proof['record_count'],'manifest':'3'*64,'marker_sha256':'4'*64}
         def observe(*args,**kw):
-            self.assertTrue(kw['history']);self.assertEqual(kw['output_proof']['digest'],f.proof['histories']['output_quiescence']);return f.proof.copy()
+            self.assertTrue(kw['history'])
+            self.assertEqual(kw['output_proof']['digest'],f.proof['histories']['output_quiescence'])
+            if 'preflight' in kw:
+                self.assertEqual(args[2],f.old)
+                self.assertEqual(f.selector.read_bytes(),f.old_selection)
+                return f.proof.copy(),dict(cutoff=kw['preflight']['cutoff'],hot=self.value['hot_count'],
+                                           archive=0,archive_bytes=0,shard_bytes=100,sha256='a'*64)
+            return f.proof.copy()
         def migrated(*args,**kw):
             self.assertEqual(kw['output_proof']['digest'],f.proof['histories']['output_quiescence']);return self.value.copy()
         for p in (patch.object(upgrade,'observe',side_effect=observe),patch.object(upgrade,'history_observe',side_effect=migrated)):
