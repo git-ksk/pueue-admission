@@ -74,7 +74,8 @@ def prepared_bytes(q,deployment):
 def prepare():
     home,q=namespace()
     need(not os.path.lexists(q) and not os.path.lexists(home/"private-client") and not os.path.lexists(rt.S/MARKER))
-    with rt.Gate(wait=10):
+    fresh_state()
+    with rt.lock(rt.S/"resource-park-controller.lock"),rt.Gate(wait=10):
         fresh_state()
         need(not os.path.lexists(q) and not os.path.lexists(home/"private-client"))
         # The private root itself is denial evidence. A partial creation is
@@ -152,6 +153,11 @@ def activate(client,pid,enable_dispatch):
     home,q=namespace()
     intent_path=rt.S/FRESH_INTENT
     need(not any(os.path.lexists(p) for p in (rt.S/MARKER,intent_path,q/"worker-authority.json",home/".local"/REQUIRED)))
+    fresh_state(prepared=True)
+    # Both locks were provisioned by prepare. Never recreate a missing
+    # lock while deciding whether an existing native queue is admissible.
+    for name in ("resource-park-controller.lock","resource-start.lock"):
+        need(pkg.private_file(rt.S/name,4096,0o600)==b"")
     with fresh_host_guard(home) as verify_host,rt.lock(rt.S/"resource-park-controller.lock") as controller,rt.Gate(wait=10) as gate:
         fresh_state(prepared=True)
         base_state=set(os.listdir(rt.S))

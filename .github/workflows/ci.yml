@@ -102,7 +102,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Exact old and candidate protected packages, one isolated daemon
+      - name: Clean install, prior package refusal and fresh protected lifecycle
         shell: bash
         run: |
           set -euo pipefail
@@ -202,18 +202,11 @@ jobs:
           done
           HOME="$lab/cooperative-home" "$lab/venv/bin/python" -B tools/native-pueue-owned-helper.py \
             --pueue "$lab/pueue" --pueued "$lab/pueued" --cooperative
-          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-package.py --repo "$PWD" \
+          mkdir "$lab/previous"
+          git archive "$tag" | tar -x -C "$lab/previous"
+          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-clean-install.py \
+            --previous-installer "$lab/previous/install.py" --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
             --pueue "$lab/pueue" --pueued "$lab/pueued" --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
-          # Keep historical login-facade handoff on the exact pinned v0.1.5
-          # artifact. The independent fresh v0.1.6 manager is verified separately.
-          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-migration-route.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
-            --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old"
           HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-payload-home.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
-            --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
-          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-compatible-upgrade.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
-            --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
-            --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
-          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-history-upgrade.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
-            --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
             --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
           verify_tag

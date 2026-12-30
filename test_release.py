@@ -15,6 +15,22 @@ import test_dispatch
 
 
 class Release(unittest.TestCase):
+    def test_clean_install_is_bound_to_a_new_instance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            old=root/"old";new=root/"new"
+            install.manage("install",old)
+            before=tuple(sorted(old.rglob("*")))
+            for target,confirmation in ((old,old),(old/"child",old/"child"),(new,old),(new,None)):
+                with self.subTest(target=target,confirmation=confirmation), \
+                     patch.object(install.pkg,"target_ok",side_effect=AssertionError("read artifact")), \
+                     self.assertRaises((ValueError,FileExistsError)):
+                    install.manage("initialize",target,artifact=root/"unused",confirm_instance=confirmation)
+            with self.assertRaises(ValueError):
+                install.manage("upgrade-protected-compatible",old)
+            self.assertFalse(new.exists())
+            self.assertEqual(tuple(sorted(old.rglob("*"))),before)
+
     def test_offline_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve() / "private"

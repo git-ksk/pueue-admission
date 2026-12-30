@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 
 import resource_compatible_upgrade as u
-import test_compatible_upgrade as migration_fixture
+
 
 HERE=Path(__file__).resolve()
 EXTRA=("resource-heavy-slot.lock","resource-extra-slot.lock","resource-launch-serial.lock")
@@ -118,50 +118,6 @@ def direct_case(case):
             if extra is not None:os.close(extra)
     print(json.dumps(result))
 
-def low_hard_case():
-    prior=limit(256,256)
-    f=migration_fixture.UpgradeTests("test_idle_switch_requires_actor_rebootstrap")
-    f.setUp()
-    try:
-        f.configure(pending=False)
-        state=f.manager/".local/state";fill(state,123)
-        before=(f.selector.read_bytes(),tuple(sorted(p.name for p in f.packages.iterdir())),
-                (f.manager/".local/bin").resolve(),{p.name:p.read_bytes() for p in f.shim_dir.iterdir()})
-        try:f.phase("switch")
-        except u.MigrationDescriptorHeld as e:
-            assert "stage=hard-limit" in str(e) and "soft=256 hard=256 worker_locks=249" in str(e)
-        else:raise AssertionError("hard-limit accepted")
-        after=(f.selector.read_bytes(),tuple(sorted(p.name for p in f.packages.iterdir())),
-                (f.manager/".local/bin").resolve(),{p.name:p.read_bytes() for p in f.shim_dir.iterdir()})
-        assert before==after and not f.progress.exists() and not f.probes
-        assert resource.getrlimit(resource.RLIMIT_NOFILE)==prior
-        print(json.dumps({"case":"low-hard","unchanged":True,"early_fixed_hold":True,"locks":249}))
-    finally:f.doCleanups()
-
-def manage_case():
-    prior=limit(256)
-    f=migration_fixture.UpgradeTests("test_idle_switch_requires_actor_rebootstrap");f.setUp()
-    try:
-        f.configure(pending=False);fill(f.manager/".local/state",123)
-        original=u.observe.side_effect;inherited=[]
-        def observed(*a,**kw):
-            soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)
-            assert soft>256 and hard==prior[1]
-            result=subprocess.run([sys.executable,"-I","-B","-c","import resource,sys; assert resource.getrlimit(resource.RLIMIT_NOFILE)==tuple(map(int,sys.argv[1:]))",
-                        str(soft),str(hard)],stdin=subprocess.DEVNULL,capture_output=True,pass_fds=(a[7],a[8],a[9]),timeout=10)
-            assert (result.returncode,result.stdout,result.stderr)==(0,b"",b"")
-            inherited.append(soft)
-            return original(*a,**kw)
-        with patch.object(u,"observe",side_effect=observed):
-            assert "READY_CLOSED" in f.phase("switch")
-            assert resource.getrlimit(resource.RLIMIT_NOFILE)==prior
-            f.loaded=True
-            assert "PROTECTED_ACTIVE" in f.phase("finalize")
-            assert resource.getrlimit(resource.RLIMIT_NOFILE)==prior
-        assert len(inherited)==3 and json.loads(f.selector.read_bytes())["state"]=="PROTECTED_ACTIVE" and not f.progress.exists()
-        print(json.dumps({"case":"manage","phases":2,"observer_children":len(inherited),"restored":True}))
-    finally:f.doCleanups()
-
 def failure_case():
     prior=limit(256)
     with fixture(123) as (home,state,endpoint,host,fd):
@@ -227,16 +183,14 @@ class MigrationFDBudget(unittest.TestCase):
     def test_small_adequate_soft_unchanged(self):self.assertEqual(self.case("small")["soft_used"],256)
     def test_adequate_high_soft_unchanged(self):self.assertEqual(self.case("high")["soft_used"],1024)
     def test_sparse_fd_count_uses_highest(self):self.assertGreater(self.case("sparse")["required"],256)
-    def test_real_manage_hard_limit_before_publication(self):self.assertTrue(self.case("low-hard")["unchanged"])
-    def test_manage_switch_finalize_and_child_limits(self):self.assertEqual(self.case("manage")["observer_children"],3)
     def test_drift_partial_failure_and_restoration(self):self.assertTrue(self.case("failure")["original_preserved"])
 
 if __name__=="__main__":
     if sys.argv[1:2]==["--fixture"]:
         case=sys.argv[2]
         if case in ("low-soft","small","high","sparse"):direct_case(case)
-        elif case=="low-hard":low_hard_case()
+
         elif case=="failure":failure_case()
-        elif case=="manage":manage_case()
+
         else:raise AssertionError("unknown fixture")
     else:unittest.main()

@@ -246,25 +246,33 @@ def custody_status(home):
 
 
 def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None,
-           compatible_plan=None,compatible_plan_sha=None,compatible_phase=None,confirm_recover=False):
-    if action=="upgrade-protected-compatible":
-        from resource_compatible_upgrade import manage as update, FinalizationHeld, FinalizationUncertain, MigrationDescriptorHeld
-        if generation is not None or compatible_plan is None or compatible_plan_sha is None or compatible_phase is None:
-            raise ValueError("explicit compatible update plan, external checksum and phase required")
-        try:return update(home,artifact,artifact_sha256,revision,compatible_plan,compatible_plan_sha,compatible_phase,confirm_recover)
-        except (FinalizationHeld,FinalizationUncertain,MigrationDescriptorHeld):raise
-        except (Exception,KeyboardInterrupt):raise ValueError("compatible protected update held; inspect selector and progress") from None
-    if any(x is not None for x in (compatible_plan,compatible_plan_sha,compatible_phase)) or confirm_recover:
-        raise ValueError("compatible update options require explicit compatible update")
+           confirm_instance=None):
+    if action not in ("initialize","install","doctor","upgrade","rollback","uninstall"):
+        raise ValueError("unsupported action; v0.1.6 requires a clean install")
+    if action=="initialize":
+        if confirm_instance!=home or generation is not None or artifact is None:
+            raise ValueError("confirm the exact new instance and supply the release artifact")
+        action="install"
+    elif confirm_instance is not None:
+        raise ValueError("instance confirmation only applies to initialize")
     if not home.is_absolute() or home.resolve() != home or home == Path.home().resolve():
         raise ValueError("use a separate absolute canonical HOME")
+    if action=="install":
+        if os.path.lexists(home):
+            raise FileExistsError("manager HOME exists; preserve it and choose a new instance")
+        for parent in home.parents:
+            if ((parent/".local/admission-versions").exists() or
+                    (parent/".local/state/resource-protected-v1").exists()):
+                raise ValueError("do not nest a new instance inside an existing manager")
     # Verify external provenance before creating any target namespace.
     if artifact is not None:
         if action not in ("install","upgrade") or artifact_sha256 is None or revision is None:
             raise ValueError("artifact, external checksum and exact revision required")
         pkg.target_ok()
         raw=pkg.private_file(artifact,pkg.MAX_ARCHIVE)
-        pkg.parse_artifact(raw,artifact_sha256,revision)
+        manifest,_=pkg.parse_artifact(raw,artifact_sha256,revision)
+        if manifest["version"]!=pkg.VERSION or action!="install":
+            raise ValueError("v0.1.6 requires its own artifact and a new, absent manager HOME")
     elif artifact_sha256 is not None or revision is not None:
         raise ValueError("artifact required with provenance")
     else:raw=None
@@ -323,6 +331,8 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
             version=packages/generation
             destination=verify(version)
         else:destination=None
+        if action in ("upgrade","rollback") and (active is not None or destination is not None):
+            raise ValueError("package state cannot be reused; initialize a new manager HOME")
         affected=raw is not None or active is not None or destination is not None
         with (offline_package_guard(home) if affected and action!="install" else contextlib.nullcontext(
                 lambda: require_unprotected_switch(home/".local/state") if action!="install" else None)) as recheck:
@@ -381,28 +391,20 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["doctor", "install", "upgrade", "rollback", "uninstall", "upgrade-protected-compatible"])
+    parser.add_argument("action", choices=["doctor", "install", "upgrade", "rollback", "uninstall", "initialize"])
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--generation")
     parser.add_argument("--artifact",type=Path)
     parser.add_argument("--artifact-sha256")
     parser.add_argument("--revision")
     parser.add_argument("--confirm-offline", action="store_true")
-    parser.add_argument("--compatible-plan",type=Path)
-    parser.add_argument("--compatible-plan-sha256")
-    parser.add_argument("--compatible-phase",choices=("preflight","switch","recover","finalize"))
-    parser.add_argument("--confirm-recover",action="store_true")
+    parser.add_argument("--confirm-instance",type=Path)
     args = parser.parse_args()
-    read_only_plan=args.action=="upgrade-protected-compatible" and args.compatible_phase=="preflight"
-    if args.action != "doctor" and not args.confirm_offline and not read_only_plan:
-        if args.action=="upgrade-protected-compatible":
-            parser.error("quiesce the exact planned host actors, preserve the daemon and pass --confirm-offline")
+    if args.action != "doctor" and not args.confirm_offline:
         parser.error("freeze producers, drain, stop the private namespace and pass --confirm-offline")
     os.umask(0o077)
     try:
         manage(args.action,args.target,args.generation,artifact=args.artifact,
-               artifact_sha256=args.artifact_sha256,revision=args.revision,
-               compatible_plan=args.compatible_plan,compatible_plan_sha=args.compatible_plan_sha256,
-               compatible_phase=args.compatible_phase,confirm_recover=args.confirm_recover)
+               artifact_sha256=args.artifact_sha256,revision=args.revision,confirm_instance=args.confirm_instance)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"Installer stopped: {exc}\n")

@@ -203,7 +203,7 @@ class Fixture:
             path.mkdir(mode=0o700)
         self.normal.chmod(0o755);(self.normal/".config").mkdir(mode=0o700)
         (self.normal/".config/dummy-credential").write_bytes(self.secret)
-        self.run([PY,"-B",str(REPO/"install.py"),"install","--target",str(self.manager),"--artifact",artifact,
+        self.run([PY,"-B",str(REPO/"install.py"),"initialize","--target",str(self.manager),"--confirm-instance",str(self.manager),"--artifact",artifact,
                   "--artifact-sha256",sha,"--revision",revision,"--confirm-offline"],env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
         setup=str(self.manager/".local/bin/resource-protected-setup")
         self.run([setup,"prepare","--confirm-private"]);self.start()
