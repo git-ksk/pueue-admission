@@ -185,9 +185,11 @@ def activate(client,pid,enable_dispatch):
             "queue_config":data["queue_config"],"enable_dispatch":enable_dispatch})
         record(rt.S,FRESH_INTENT,intent)
         intent_pin=pin_file(intent_path);need(pkg.private_file(intent_path,4096,0o600)==intent)
-        root_pins={p:pin_file(p)[:4] for p in (home,home/".local",rt.S,q,*(q/name for name in FOLDERS))}
+        root_pins={p:pin_file(p)[:4] for p in (home,home/".local",rt.S,q,rt.S/"resource-parked",*(q/name for name in FOLDERS))}
+        file_pins={p:pin_file(p) for p in (q/"prepared.json",q/"queue.yml",home/"private-client",rt.S/"resource-registration-index.json")}
         auth={"queue":dep,"pid":pid,"client":str(client)}
         record(q,"worker-authority.json",pkg.canonical(auth))
+        file_pins[q/"worker-authority.json"]=pin_file(q/"worker-authority.json")
         endpoint=ConfiguredEndpoint(rt,ad,q,(str(rt.B/"resource-submit"),))
         allowed_state=set(os.listdir(rt.S))|{ANCHOR_ROOT,HISTORY_MARKER}
         def verified():
@@ -196,6 +198,7 @@ def activate(client,pid,enable_dispatch):
                  and (home/".local/bin").resolve(strict=True)==generation
                  and pkg.private_file(intent_path,4096,0o600)==intent and pin_file(intent_path)==intent_pin
                  and all(pin_file(p)[:4]==pin and p.resolve(strict=True)==p for p,pin in root_pins.items())
+                 and all(pin_file(p)==pin and p.resolve(strict=True)==p for p,pin in file_pins.items())
                  and set(os.listdir(q))<=allowed_names|{"worker-authority.json",SHADOW}
                  and set(os.listdir(rt.S))<=allowed_state
                  and not os.path.lexists(rt.S/MARKER)

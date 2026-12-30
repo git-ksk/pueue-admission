@@ -44,7 +44,9 @@ class InstalledEndpoint(ConfiguredEndpoint):
         self.rt,self.ad=rt,ad
         self.marker=rt.S/MARKER
         with PrivateRecords(rt.S)._directory():pass
+        self.activation_pin=pin_file(self.marker)
         self.activation_raw=self.private(self.marker,4096)
+        if pin_file(self.marker)!=self.activation_pin:raise reject()
         data=_strict_json(self.activation_raw)
         self.fresh_intent=None
         base={"schema","provider","deployment","manager_config","queue_config","key_file_sha256"}
@@ -93,7 +95,8 @@ class InstalledEndpoint(ConfiguredEndpoint):
             from resource_history_runtime import fresh_host_exclusion
             fresh_host_exclusion(self.rt.H)
             path=self.rt.S/FRESH_INTENT
-            if (private_file(path,4096,0o600),pin_file(path))!=self.fresh_intent:raise reject()
+            if ((private_file(path,4096,0o600),pin_file(path))!=self.fresh_intent
+                or pin_file(self.marker)!=self.activation_pin):raise reject()
         queue,digest=super().verify()
         if (queue,digest)!=(self.activation["deployment"],self.activation["queue_config"]):
             raise reject()
