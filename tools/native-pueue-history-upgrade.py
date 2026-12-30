@@ -21,12 +21,61 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE=Path(__file__).resolve();REPO=HERE.parents[1]
 prior=runpy.run_path(str(HERE.with_name("native-pueue-compatible-upgrade.py")))
 Fixture=prior["UpgradeFixture"];need=prior["need"];PY=sys.executable
 maintenance_fixture=runpy.run_path(str(HERE.with_name("native-pueue-fixed-maintenance.py")))
+
+
+def aged_upgrade_command(argv, root, now):
+    """Fixture-only logical clock on the real preflight and history children."""
+    if not (len(argv)==12 and argv[1:3]==["-I","-B"] and
+            argv[4] in ("--probe-history-preflight","--history")):
+        return argv
+    fixture=root.parents[2]
+    candidate=Path(argv[3])
+    need(fixture.name.startswith("pahome-") and root.resolve(strict=True)==root
+         and candidate.resolve(strict=True)==candidate and candidate.is_relative_to(fixture)
+         and candidate.name=="resource_compatible_upgrade.py")
+    code="""import sys
+from pathlib import Path
+from types import SimpleNamespace
+candidate=Path(sys.argv[1]);root=Path(sys.argv[2]);now=float(sys.argv[3]);mode=sys.argv[4];args=sys.argv[5:]
+assert root.parents[2].name.startswith('pahome-') and candidate.is_relative_to(root.parents[2])
+sys.path.insert(0,str(candidate.parent))
+import resource_compatible_upgrade as update
+assert Path(update.__file__)==candidate
+update.time=SimpleNamespace(time=lambda:now)
+if mode=='--probe-history-preflight':
+    sys.path.pop(0)
+    update.probe(args,history=True,preflight=True)
+else:
+    assert mode=='--history' and Path(args[2])==root
+    import resource_history_runtime as h
+    actual=h.migrate_shadow
+    h.migrate_shadow=lambda *a,**kw:actual(*a,**kw,_clock=lambda:now)
+    update.history_child(args)
+"""
+    return [*argv[:3],"-c",code,str(candidate),str(root),str(now),*argv[4:]]
+
+
+@contextlib.contextmanager
+def aged_upgrade_clock(update,root,now):
+    if now is None:
+        yield
+        return
+    real=update.subprocess
+    def run(argv,*args,**kw):
+        # Only change the child entry-point, not any inherited lock FD,
+        # manager HOME, working directory, proof, timeout, or arguments.
+        return real.run(aged_upgrade_command(argv,root,now),*args,**kw)
+    with patch.object(update,"time",SimpleNamespace(time=lambda:now)), \
+         patch.object(update,"subprocess",SimpleNamespace(**{**vars(real),"run":run})):
+        yield
+
 
 
 def require_disk_floor_denial(stdout,stderr):
@@ -733,33 +782,9 @@ except Exception:
         with self.old_fixture_stage("old-full-history-telemetry",count):
             before_telemetry=self.telemetry(fixture_now)
         def actors(login,p,generation,active):need(login==self.normal and p==plan and active==loaded)
-        def history_fixture(route_,manager,generation,source,before,phase,hostroot,fd,gate_fd,controller_fd,*,output_proof):
-            proof=update.lock_witness(hostroot,manager,fd,gate_fd,controller_fd)
-            def check():
-                need(update.lock_witness(hostroot,manager,fd,gate_fd,controller_fd)==proof)
-                for path,borrowed,expected in zip(update.lock_paths(hostroot,manager),proof["fds"],proof["pins"]):
-                    update.inherited_exclusive(path,borrowed,tuple(expected))
-            check();output_fds=() if output_proof["fd"] is None else (output_proof["fd"],)
-            code="""import sys
-from pathlib import Path
-g=Path(sys.argv[1]);root=Path(sys.argv[3]);sys.path.insert(0,str(g))
-assert root.parent.parent.parent.name.startswith('pahome-')
-import resource_history_runtime as h,resource_compatible_upgrade as u
-real=h.migrate_shadow
-now=float(sys.argv.pop(7))
-h.migrate_shadow=lambda *a,**kw:real(*a,**kw,_clock=lambda:now)
-u.history_child(sys.argv[1:])
-"""
-            try:
-                r=subprocess.run([PY,"-I","-B","-c",code,str(generation),str(source),str(hostroot),phase,json.dumps(before),
-                    json.dumps(proof),str(fixture_now),json.dumps(output_proof)],env=self.runtime,cwd=generation,stdin=subprocess.DEVNULL,
-                    capture_output=True,pass_fds=(fd,gate_fd,controller_fd,*output_fds),timeout=600)
-            finally:check()
-            self.absent(r.stdout+r.stderr);need(r.returncode==0 and not r.stderr)
-            return json.loads(r.stdout)
         self.stage="history-closed-switch"
-        history_hook=history_fixture if logical else update.history_observe
-        with patch.object(route,"login_home",return_value=self.normal),patch.object(Path,"home",return_value=self.normal),patch.object(update,"actor_state",side_effect=actors),patch.object(update,"history_observe",side_effect=history_hook):
+        with patch.object(route,"login_home",return_value=self.normal),patch.object(Path,"home",return_value=self.normal), \
+             patch.object(update,"actor_state",side_effect=actors),aged_upgrade_clock(update,root,fixture_now if logical else None):
             install.manage("upgrade-protected-compatible",self.manager,artifact=Path(a.artifact),
                 artifact_sha256=a.sha256,revision=a.revision,compatible_plan=planpath,compatible_plan_sha=digest,compatible_phase="switch")
             need(json.loads(selector.read_bytes())["state"]=="CLOSED" and route.main(["status","--json"],account=lambda:self.normal)==75)
@@ -772,6 +797,9 @@ u.history_child(sys.argv[1:])
             expected_cold=count-1-len(expected_hot) if logical else 0 # raw maintenance remains HOT, not a protected pair
             need(proof["native_count"]==count and proof["cold_count"]==expected_cold
                  and proof["hot_count"]==(len(expected_hot) if logical else count-1))
+            preflight=progress["history_plan"]
+            need(preflight["hot"]==proof["hot_count"] and preflight["archive"]==proof["cold_count"]
+                 and (not logical or preflight["cutoff"]==int(fixture_now)))
             loaded=True
             install.manage("upgrade-protected-compatible",self.manager,compatible_plan=planpath,compatible_plan_sha=digest,
                            compatible_phase="finalize")
