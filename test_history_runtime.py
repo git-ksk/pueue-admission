@@ -220,6 +220,19 @@ class RuntimeIndexTests(unittest.TestCase):
         del unrelated["history"];selector.write_bytes(hi._canonical(unrelated))
         with patch.object(route,"login_home",return_value=login),patch.object(route,"read_active") as active:
             self.assertFalse(hr.preselect(t));active.assert_not_called()
+        # Atomic progress writes by A alter the route directory timestamps,
+        # but not the ownership pin, selector bytes, or B's independent mode.
+        import resource_package as package
+        read=package.private_file
+        replacement=host/"progress-next"
+        replacement.write_bytes(b"{}");replacement.chmod(0o600)
+        def roll_progress(path,*args,**kwargs):
+            raw=read(path,*args,**kwargs)
+            if path==selector and replacement.exists():replacement.replace(pending)
+            return raw
+        with patch.object(route,"login_home",return_value=login),patch.object(package,"private_file",side_effect=roll_progress):
+            self.assertFalse(hr.preselect(t))
+        self.assertTrue(pending.exists())
 
     def test_closed_pending_scope_in_fresh_isolated_python(self):
         import fcntl,subprocess,sys

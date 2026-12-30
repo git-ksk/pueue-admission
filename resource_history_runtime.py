@@ -248,7 +248,10 @@ def preselect(transport):
         selector=root/"selector.json"
         if _present(root):
             route.safe_home(root,private=True)
-            root_pin=route.identity(root.lstat())
+            # The selected manager may atomically update its progress
+            # marker while another manager leaves it alone. Only pin this
+            # directory's identity, not its expected mutable timestamps.
+            root_pin=route.identity(root.lstat())[:4]
             # Determine ownership before requiring the host transition to be
             # ACTIVE. This is not authority to inspect an unrelated queue.
             _need(_present(selector))
@@ -291,7 +294,7 @@ def preselect(transport):
                 # A different manager never borrows this host lock or uses
                 # its state. Refuse a moving or unverified selector.
                 _need(private_file(selector,16384,0o600)==raw
-                      and route.identity(root.lstat())==root_pin
+                      and route.identity(root.lstat())[:4]==root_pin
                       and route.identity((root/"handoff.lock").lstat())==route.identity(lock)
                       and route.identity(manager.lstat())[:4]==manager_pin and route.identity(own.lstat())[:4]==own_pin)
         if selected is None:
