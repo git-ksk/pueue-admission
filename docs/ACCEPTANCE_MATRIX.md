@@ -8,21 +8,24 @@ This development snapshot is a draft. Prior isolated test evidence is described 
 
 This section takes precedence over any later row, priority or backlog item that requires v0.1.5 history migration. Carrying old history forward is not supported in v0.1.6.
 
-Cutover procedure: stop new intake; finish Running and Queued tasks; explicitly dispose of Stashed tasks (including revoked ones) and clear the native Pueue queue; move old history, registry and related state aside (keep it until v0.1.6 is verified); clean-install; verify; resume intake. **The exact set of files and state to move is not yet specified and must be documented and tested before any host cutover.**
+Follow the [clean installation and rollback procedure](protected-setup.md).
+Quiesce old work, preserve the old private HOME offline and select an empty
+queue in a distinct manager HOME. Never clear a shared queue or carry old
+registry, native or custody data into the new instance.
 
 | Gate (all required) | Pass condition | Status |
 |---|---|---|
-| R1 old-state detection and refusal | Install over v0.1.5 state, or with a non-empty native queue, is rejected before any write; old installation and state stay unchanged. A separate explicit, confirmed initialization command is provided for the exact target instance only; other Pueue environments and projects are not touched. Current candidate still implements compatible migration, so this needs a code change. | NOT RUN |
+| R1 old-state detection and refusal | Install over v0.1.5 state, or with a non-empty native queue, is rejected before any write; old installation and state stay unchanged. A separate explicit, confirmed initialization command is provided for the exact target instance only; other Pueue environments and projects are not touched. Verify the refusal against the exact prior package and a nonempty private queue. | NOT RUN |
 | R2 clean install and rollback | Fresh install from the exact release artifact initializes the history namespace; documented cutover and rollback both succeed on an isolated host fixture. Restoring old history into v0.1.6 is not guaranteed. | NOT RUN |
 | R3 new task lifecycle | Intake, dispatch, execution, exit receipt, no-replay and revoke (before release) on the fresh install. | NOT RUN |
 | R4 automatic archive | Enabled actor archives and removes eligible terminal tasks and restores capacity under sustained arrivals. Any outcome evidence file (all `OUTCOME_SUFFIXES`) excludes a no-start task, and one held candidate does not block later ones. Behaviour with persistent Paused/Queued work is defined and tested. | NOT RUN |
 | R5 resource exclusion | Resource contention, leases, cross-class exclusion and fault/reconcile holds. | NOT RUN |
-| R6 performance | With at least 128 accumulated rows on the exact candidate artifact: intake <15s, dispatcher <8s. Generating 128 real tasks on every run is not required: a test dataset may be reused if it matches the candidate history format and passes integrity verification; regenerate it when the format changes. Reuse tooling is not implemented yet. Headroom (N10) is reported separately. | NOT RUN |
-| R7 regression and CI | `./run-tests.sh`, `./run-custody-tests.sh`, and `regression`, `native-pueue`, `compatible-package` on the same final commit. The `compatible-package` job must be revised to match R1. | NOT RUN |
+| R6 performance | With at least 128 accumulated rows on the exact candidate artifact: intake <15s, dispatcher <8s. Generating 128 real tasks on every run is not required: a test dataset may be reused if it matches the candidate history format and passes integrity verification; regenerate it when the format changes. Use the [private dataset procedure](history-performance.md). Headroom (N10) is reported separately. | NOT RUN |
+| R7 regression and CI | `./run-tests.sh`, `./run-custody-tests.sh`, and `regression`, `native-pueue`, `compatible-package` on the same final commit. The `compatible-package` job checks refusal, offline rollback and the fresh lifecycle. | NOT RUN |
 
 Not release gates for v0.1.6: N128/N200 old-history migration, migrated COLD history, and migration parity or recovery rows (D01.2, D01.3, N3, N4).
 
-Required follow-up work: remove the v0.1.5 compatible migration code, tests and CI steps that are no longer needed, without removing the history index, retention or recovery paths used by v0.1.6; specify the exact initialization scope; implement the R6 dataset reuse.
+For current acceptance use `tools/native-pueue-clean-install.py`, `tools/native-pueue-payload-home.py` and `tools/native-pueue-history-performance.py`. The old migration-only commands below are historical references. Shared custody, locking and recovery tests still apply.
 
 ## Evidence and execution rules
 

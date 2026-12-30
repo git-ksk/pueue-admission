@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-fixture=runpy.run_path(str(Path(__file__).resolve().parent/'tools'/'native-pueue-history-upgrade.py'))
+fixture=runpy.run_path(str(Path(__file__).resolve().parent/'tools'/'native-pueue-history-performance.py'))
 
 
 class FixtureVerdictTests(unittest.TestCase):
@@ -76,43 +76,6 @@ class FixtureVerdictTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):f.scan()
                     path.unlink()
             f.scan()
-
-    def test_aged_parent_and_both_real_entry_points_share_private_clock(self):
-        import resource_compatible_upgrade as update
-        with tempfile.TemporaryDirectory(prefix="pahome-") as folder:
-            root=Path(folder).resolve()/"login/.local/pueue-admission-route"
-            root.mkdir(parents=True)
-            candidate=Path(folder).resolve()/"candidate/resource_compatible_upgrade.py"
-            candidate.parent.mkdir()
-            candidate.write_text("""import json, os
-def probe(args, **flags):
-    print(json.dumps(['probe',time.time(),args,flags,os.fstat(int(args[-1])).st_ino]))
-def history_child(args):
-    from resource_history_runtime import migrate_shadow
-    print(json.dumps(['history',time.time(),migrate_shadow(),args,os.fstat(int(args[-1])).st_ino]))
-""")
-            (candidate.parent/"resource_history_runtime.py").write_text("def migrate_shadow(*, _clock): return _clock()\n")
-            marker=candidate.parent/"witness";marker.touch()
-            with marker.open("rb") as witness:
-                old_args=["old","helper","null","","locks","output",str(witness.fileno())]
-                new_args=["candidate","old",str(root),"build","before","locks",str(witness.fileno())]
-                future=1890000000.5
-                real=update.subprocess
-                unrelated=[sys.executable,"-I","-B",str(candidate),"--probe-history-old",*old_args[:-1]]
-                self.assertIs(fixture["aged_upgrade_command"](unrelated,root,future),unrelated)
-                with fixture["aged_upgrade_clock"](update,root,future):
-                    self.assertEqual(update.time.time(),future)
-                    for mode,argv in (("--probe-history-preflight",old_args),("--history",new_args)):
-                        with self.subTest(mode=mode):
-                            result=update.subprocess.run([sys.executable,"-I","-B",str(candidate),mode,*argv],
-                                pass_fds=(witness.fileno(),),capture_output=True,check=True,timeout=5)
-                            data=json.loads(result.stdout)
-                            self.assertEqual((data[1],data[-1]),(future,marker.stat().st_ino))
-                            if mode=="--probe-history-preflight":
-                                self.assertEqual(data[:-1],["probe",future,argv,{"history":True,"preflight":True}])
-                            else:self.assertEqual(data[:-1],["history",future,future,argv])
-                self.assertIs(update.subprocess,real)
-                self.assertNotEqual(update.time.time(),future)
 
     def test_wait_requires_exact_reason_and_budget(self):
         check=fixture['require_resource_postpone']

@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Owner-private fresh native performance dataset. No production queue access."""
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE=Path(__file__).resolve();REPO=HERE.parents[1]
+base=runpy.run_path(str(HERE.with_name("native-pueue-payload-home.py")))
+Fixture=base["Fixture"];need=base["need"];PY=sys.executable
+maintenance_fixture=runpy.run_path(str(HERE.with_name("native-pueue-fixed-maintenance.py")))
+def require_disk_floor_denial(stdout,stderr):
+    # The normal Guard check passed just before this negative. Require its
+    # actual fixed disk denial, not merely exit75 or an unavailable probe.
+    need(type(stdout) is bytes and type(stderr) is bytes)
+    free=float(stdout.decode('ascii').split('GiB',1)[0].split('free=',1)[1])
+    blocks=[line for line in stderr.splitlines() if line.startswith(b'BLOCK: ')]
+    need(0<=free<9999 and blocks==[b'BLOCK: disk below minimum'])
+
+
+def require_resource_postpone(stdout,stderr,elapsed):
+    # service-tick returns 0 for HOLDs as well as normal WAITs. Only this
+    # exact admission decision is evidence that the competing work waits.
+    need(stdout==b'' and stderr==b'DISPATCH WAIT resource-postpone\n' and 0<=elapsed<8)
+
+
+
+def finite_wall(value):
+    # Failure proof may report a hard-budget miss, but never NaN/Infinity.
+    return round(value,6) if type(value) in (int,float) and 0<=value<10000 and math.isfinite(value) else None
+
+
+def elapsed_seconds(value, deadline):
+    # Gate on the unrounded measured monotonic duration; also keep the old
+    # conservative millisecond-rounded intake check in run_current_route.
+    need(deadline in (8,15) and type(value) in (int, float) and 0 <= value < deadline and math.isfinite(value))
+    return float(value)
+
+
+def timing_headroom(values, *, dispatch=False):
+    """Bounded, exact threshold decisions before display rounding."""
+    need(type(values) in (tuple, list) and 1 <= len(values) <= 5)
+    deadline, median_target, max_target = (8, 4, 6) if dispatch else (15, 10, 12)
+    samples = [elapsed_seconds(v, deadline) for v in values]
+    median, maximum = statistics.median(samples), max(samples)
+    return {"samples": len(samples), "median_seconds": round(median, 6),
+            "max_seconds": round(maximum, 6), "hard_deadline_seconds": deadline,
+            "hard_deadline_met": True, "median_target_seconds": median_target,
+            "max_target_seconds": max_target, "median_target_met": median <= median_target,
+            "max_target_met": maximum <= max_target,
+            "headroom_target_met": median <= median_target and maximum <= max_target,
+            **({} if dispatch else {"preferred_median_8_seconds_met": median <= 8})}
+
+
+def route_timing(intake, dispatcher, *, keyed):
+    need(type(keyed) is bool and (dispatcher is not None) == keyed)
+    intake = elapsed_seconds(intake, 15)
+    dispatch = None if dispatcher is None else elapsed_seconds(dispatcher, 8)
+    return {"intake": timing_headroom([intake]),
+            "dispatcher": timing_headroom([dispatch], dispatch=True) if keyed else None,
+            "scope": "installed_manager_cli_wall", "single_trial_only": True}
+
+
+def guard_sample(stdout, stderr):
+    # Exact known resource-guard output only; do not retain paths, argv or
+    # unreviewed diagnostics. This check is outside measured intake/tick.
+    need(type(stdout) is bytes and type(stderr) is bytes and len(stdout)<=256 and len(stderr)<=256)
+    m = re.fullmatch(rb"free=([0-9]+\.[0-9]{2})GiB memory_pressure=([124]) "
+                     rb"load=([0-9]+\.[0-9]{2})/([0-9]+\.[0-9]{2})/([0-9]+\.[0-9]{2})\n", stdout)
+    need(m is not None)
+    free, pressure, *load = m.groups()
+    free, pressure, load = float(free), int(pressure), [float(v) for v in load]
+    warnings = stderr.splitlines()
+    allowed = (b"WARN: disk low; large builds should require at least 15GiB",
+               b"WARN: resource headroom reduced")
+    need(math.isfinite(free) and free >= 0 and pressure in (1, 2)
+         and all(math.isfinite(v) and v >= 0 for v in load)
+         and stderr in (b"", allowed[0]+b"\n", allowed[1]+b"\n", allowed[0]+b"\n"+allowed[1]+b"\n"))
+    return {"free_gib": free, "memory_pressure": pressure, "load": load,
+            "guard_rc0": True, "headroom_warning": bool(warnings)}
+
+
+def repeat_capacity(count, prior_rows):
+    # Conservative total-native-row cap, not a claim that every row counts
+    # against HOT. Leave room for the existing final maintenance scenario.
+    need(type(count) is int and 3 <= count <= 5 and type(prior_rows) is int
+         and 103 <= prior_rows and prior_rows + 2*count + 1 <= 256)
+    return 2*count
+
+OLD_SEED_POLL_SECONDS=.25
+
+
+
+class HistoryFixture(Fixture):
+    def local(self,program,args,*,cwd=None,expected=0):
+        need(program in ("resource-submit","resource_park.py","resource-status","resource-guard"))
+        result=subprocess.run([PY,"-I","-B","-c",ENTRY,str((self.manager/".local/bin").resolve()),str(self.normal),program,*args],
+            env=self.runtime,cwd=cwd or self.root,stdin=subprocess.DEVNULL,capture_output=True,timeout=60)
+        self.absent(result.stdout+result.stderr)
+        need(result.returncode==expected)
+        return result.stdout,result.stderr
+
+    def current_route_matrix(self,*,extended=False):
+        # Real manager CLI, real native rows and receipts, no SDK/production
+        # command. Defaults follow the installed class-specific policy.
+        if extended:
+            results=self.current_route_results
+        else:results={};self.current_route_results=results
+        # Known regression first: a later class-specific guard/hold cannot
+        # erase the completed direct-deploy and direct-unit evidence.
+        groups={'deploy':'heavy','direct-unit':'unit','review':'cloud-review','unit':'unit',
+                'build':'heavy','heavy':'heavy','emulator':'heavy','simulator':'heavy'}
+        if extended:
+            # With no active old worker the direct build cutover uses its
+            # existing dedicated group unless the existing marker freezes it.
+            direct_build='heavy' if (self.state/'resource-build-route-frozen').exists() else 'build'
+            groups={'direct-review':'cloud-review','direct-build':direct_build,'direct-heavy':'heavy',
+                    'direct-emulator':'heavy','direct-simulator':'heavy'}
+        for route,group in groups.items():
+            self.stage='history-current-all-hot-route-'+route
+            proof, _, _ = self.run_current_route(route,group,'current-route-'+route)
+            results[route]=proof
+        return results
+
+    def run_current_route(self,route,group,mode,*,expected_prior=None):
+        # One immutable synthetic payload and actual protected manager CLI.
+        # Default route matrix retains the original commands/workdirs/order.
+        kind=route.removeprefix('direct-')
+        keyed=not route.startswith('direct-') and route!='deploy'
+        mode=getattr(self,'round_prefix','')+mode
+        work=self.root/('work-'+mode);work.mkdir(mode=0o700)
+        args=[kind,'--label','compatible-fixture']
+        if keyed:args+=['--request-id',mode]
+        args+=['--','/bin/sh','-c',"printf 'run\\n' >> executions"]
+        before=self.rows()
+        if expected_prior is not None:
+            need(len(before)==expected_prior and all(
+                'Done' in r['status'] or r['status']=={'Stashed':{'enqueue_at':None}}
+                for r in before.values()))
+        self.last_route_wall={"route":route,"prior_rows":len(before),"intake_seconds":None,"dispatch_seconds":None}
+        start=time.monotonic()
+        try:
+            out,err=self.local('resource-submit',args,cwd=work)
+        finally:
+            # A child rc/HOLD/timeout is not a completed sample, but its
+            # real outer elapsed time is useful for diagnosing the gate.
+            raw=time.monotonic()-start
+            self.last_route_wall["intake_seconds"]=finite_wall(raw)
+        intake=elapsed_seconds(raw,15)
+        seconds=round(intake,3);ident=out.strip().decode()
+        need(not err and ident.isdigit() and seconds<15
+             and set(self.rows())==set(before)|{ident})
+        dispatcher=None
+        if keyed:
+            stashed=self.rows()
+            need(stashed[ident]['status']=={'Stashed':{'enqueue_at':None}})
+            again,_=self.local('resource-submit',args,cwd=work)
+            need(again.strip().decode()==ident and self.rows()==stashed
+                 and not (work/'executions').exists())
+            try:
+                need(self.tick_history()=='DISPATCH '+ident)
+            finally:
+                self.last_route_wall["dispatch_seconds"]=getattr(self,"last_tick_wall",None)
+            dispatcher=self.last_tick_seconds
+        row=self.terminal(ident,mode)
+        need(row['group']==group and all(self.rows()[i]==r for i,r in before.items()))
+        receipt=self.receipt(ident)
+        need(receipt['pueue_state']=='Done' and receipt['payload_exit_code']==0
+             and receipt['cleanup_fence']=='NO_FENCE_OBSERVED')
+        after=self.rows()
+        if keyed:
+            again,_=self.local('resource-submit',args,cwd=work)
+            need(again.strip().decode()==ident and self.rows()==after)
+        need(set(after)==set(before)|{ident} and (work/'executions').read_bytes()==b'run\n')
+        return ({"prior_rows":len(before),"seconds":seconds,"group":group,"keyed":keyed,
+                 "dispatch_seconds":None if dispatcher is None else round(dispatcher,6),
+                 "headroom":route_timing(intake,dispatcher,keyed=keyed)},intake,dispatcher)
+
+    def repeat_headroom(self,count):
+        # Optional extra actual jobs only: alternate direct deploy and keyed
+        # unit with unique modes/keys. Never re-enqueue a direct response.
+        self.stage='history-current-headroom-repeat-preflight'
+        initial=len(self.rows())
+        repeat_capacity(count,initial)
+        results=[];self.headroom_repeat_results=results
+        times={'deploy':[], 'unit':[]};dispatch=[]
+        for i in range(1,count+1):
+            for route,group in (('deploy','heavy'),('unit','unit')):
+                self.stage='history-current-headroom-repeat-'+route
+                out,err=self.local('resource-guard',['check'])
+                host=guard_sample(out,err)
+                mode='headroom-repeat-'+route+'-'+str(i)
+                proof,intake,tick=self.run_current_route(route,group,mode,
+                                  expected_prior=initial+len(results))
+                times[route].append(intake)
+                if tick is not None:dispatch.append(tick)
+                results.append({"route":route,"repetition":i,"guard":host,**proof})
+        need(len(results)==repeat_capacity(count,initial) and len(dispatch)==count
+             and len(self.rows())==initial+len(results))
+        groups={"deploy":{"intake":timing_headroom(times['deploy']),"dispatcher":None},
+                "unit":{"intake":timing_headroom(times['unit']),
+                        "dispatcher":timing_headroom(dispatch,dispatch=True)}}
+        return {"requested_repetitions_per_route":count,"additional_jobs":len(results),
+                "first_prior_native_rows":initial,"last_prior_native_rows":results[-1]["prior_rows"],
+                "comparison":"sequential_growing_history_not_fixed_N",
+                "guard_samples_all_without_warnings":all(not r["guard"]["headroom_warning"] for r in results),
+                "scope":"installed_manager_cli_wall_not_outer_old_intake",
+                "groups":groups,"headroom_target_met":all(
+                    metric is None or metric["headroom_target_met"]
+                    for group in groups.values() for metric in group.values()),
+                "runs":results}
+
+
+    def tick_history(self):
+        self.last_tick_seconds=None;self.last_tick_wall=None
+        start=time.monotonic()
+        try:
+            out,_=self.local("resource_park.py",["service-tick"])
+        finally:
+            raw=time.monotonic()-start
+            self.last_tick_wall=finite_wall(raw)
+        self.last_tick_seconds=elapsed_seconds(raw,8)
+        return out.strip().decode()
+
+    def receipt(self,ident):
+        out,_=self.local("resource-status",["--json","--task",ident])
+        return json.loads(out)["payload_observation"]
+
+    def prepare(self,a):
+        (self.root/"fixture").write_bytes(b"payload-home-fixture\n")
+        self.normal.mkdir(mode=0o700);(self.root/"producer-tmp").mkdir(mode=0o700)
+        self.run([PY,"-B",str(REPO/"install.py"),"initialize","--target",str(self.manager),
+                  "--confirm-instance",str(self.manager),"--artifact",a.artifact,
+                  "--artifact-sha256",a.sha256,"--revision",a.revision,"--confirm-offline"],
+                 env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
+        self.run([str(self.manager/".local/bin/resource-protected-setup"),"prepare","--confirm-private"])
+        self.start()
+        for group,cap in (("unit",4),("cloud-review",4),("build",2),("heavy",1),("opportunistic",1)):
+            self.cli("group","add",group,"--parallel",str(cap))
+        self.cli("parallel","1")
+        self.installed("activate","--confirm-private","--client",self.client,"--daemon-pid",
+                       str(self.child.pid),"--enable-dispatch")
+
+    def populate(self,count):
+        # Use the ordinary private CLI. Every successful seed has a real
+        # started worker, exit receipt and unique marker, no imported rows.
+        for n in range(count):
+            mode="seed-"+str(n)
+            work=self.root/("work-"+mode);work.mkdir(mode=0o700)
+            out,err=self.local("resource-submit",["unit","--label","performance-seed",
+                 "--disk-mib","128","--min-free-gib","10","--","/bin/sh","-c","printf 'run\\n' >> executions"],cwd=work)
+            ident=out.strip().decode()
+            need(not err and ident.isdigit())
+            self.terminal(ident,mode)
+            if (n+1)%16==0:print(json.dumps({"completed":n+1}),flush=True)
+
+    def audit(self,a,count):
+        rows=self.rows()
+        need(len(rows)==count and all(row["status"]["Done"]["result"]=="Success" for row in rows.values()))
+        value=self.run([PY,"-I","-B","-c",AUDIT,str((self.manager/".local/bin").resolve()),
+                        str(self.normal),str(count),a.sha256,a.revision])
+        need(value.strip()==b"VERIFIED" and self.rows()==rows)
+        return digest(canonical(rows))
+
+    def restore(self,manifest):
+        # Only restart an authenticated, inert disposable daemon. Never
+        # launch an existing native task or change any row or receipt.
+        auth=self.q/"worker-authority.json"
+        raw=auth.read_bytes();data=json.loads(raw)
+        need(set(data)=={"client","pid","queue"} and data["client"]==self.client
+             and data["pid"]==manifest["pid"] and data["queue"]==manifest["queue"])
+        self.starts=manifest["starts"]
+        self.start()
+        need(digest(canonical(self.rows()))==manifest["rows"] and auth.read_bytes()==raw)
+        data["pid"]=self.child.pid
+        tmp=auth.with_name("fixture-authority.next")
+        exclusive_file(tmp,canonical(data));os.replace(tmp,auth);sync_dir(self.q)
+        need(json.loads(auth.read_bytes())==data)
+
+    def seal(self,a,count):
+        rows=self.audit(a,count)
+        authority=json.loads((self.q/"worker-authority.json").read_bytes())
+        need(self.child.pid==authority["pid"] and self.client==authority["client"])
+        self.stop()
+        manifest={**identity(self,a),"rows":rows,"count":count,"starts":self.starts,
+                  "pid":authority["pid"],"queue":authority["queue"],"files":tree_digest(self.root)}
+        data=canonical(manifest);exclusive_file(self.root/SEAL,data);sync_dir(self.root)
+        need(load_manifest(self,a,digest(data))==manifest)
+        print(json.dumps({"dataset":str(self.root),"dataset_sha256":digest(data),"rows":count,
+                          "candidate":a.revision,"artifact_sha256":a.sha256}),flush=True)
+
+
+ENTRY="""import sys,runpy
+from pathlib import Path
+g=Path(sys.argv.pop(1));h=Path(sys.argv.pop(1));sys.path.insert(0,str(g))
+assert h.parent.parent==Path('/tmp').resolve() and h.parent.name.startswith('pahome-')
+import resource_migration_route as route
+route.login_home=lambda:h
+sys.argv[0]=str(g/sys.argv.pop(1));runpy.run_path(sys.argv[0],run_name='__main__')
+"""
+AUDIT=ENTRY.split("sys.argv[0]=")[0]+"""import resource_runtime as rt,resource_package as pkg
+import resource_park as park
+assert rt.H==h.parent/'h' and rt.B.resolve()==g
+count=int(sys.argv[1]);m=pkg.verify_generation(g)
+assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.6'
+rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
+with rt.lock(rt.S/'resource-park-controller.lock') as controller,rt.Gate() as gate:
+ rt.check_emergency()
+ assert not rt.lease_names() and not park.journal_exists() and not rt.exists_strict(park.REGISTRATION)
+ assert t.endpoint.activation['schema']==3 and t.history_runtime.index.audit()==count
+ obs=t.capture_dispatch(gate,controller)
+ assert len(obs.state['tasks'])==len(obs.evidence['rows'])==count
+ park._registration_queue_proof(obs.state,park.read(),obs.fingerprint)
+ obs.check()
+print('VERIFIED')
+"""
+SEAL="fixture-seal.json"
+FORMAT="fresh-v6-started-1"
+
+def canonical(value):
+    return json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def exclusive_file(path,raw):
+    with path.open("xb") as stream:
+        os.fchmod(stream.fileno(),0o600);stream.write(raw);stream.flush();os.fsync(stream.fileno())
+
+def sync_dir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def identity(f,a):
+    root=f.root;st=root.lstat()
+    need(root.parent==Path("/tmp").resolve() and root.resolve(strict=True)==root
+         and re.fullmatch("pahome-[a-z0-9_]{8}",root.name) and stat.S_ISDIR(st.st_mode)
+         and st.st_uid==os.geteuid()!=0 and stat.S_IMODE(st.st_mode)==0o700)
+    need(digest(Path(a.artifact).read_bytes())==a.sha256)
+    return {"format":FORMAT,"instance":[str(root),st.st_dev,st.st_ino],"revision":a.revision,
+            "artifact":a.sha256,"programs":[[p,digest(Path(p).read_bytes())] for p in (f.client,f.daemon)]}
+
+def tree_digest(root):
+    result=[]
+    def visit(directory):
+        for name in sorted(os.listdir(directory)):
+            p=directory/name
+            if p==root/SEAL:continue
+            st=p.lstat();need(st.st_uid==os.geteuid())
+            if stat.S_ISLNK(st.st_mode):
+                need(p==root/"h/.local/bin" and p.resolve(strict=True).parent==root/"h/.local/admission-versions")
+                content=os.readlink(p)
+            elif stat.S_ISDIR(st.st_mode):content=None;visit(p)
+            else:
+                need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size<=64*1024*1024)
+                content=digest(p.read_bytes())
+            need(st.st_mode&0o022==0 or stat.S_ISLNK(st.st_mode))
+            result.append([str(p.relative_to(root)),st.st_dev,st.st_ino,st.st_mode,content])
+    visit(root)
+    return digest(canonical(result))
+
+def load_manifest(f,a,expected):
+    pins=identity(f,a);path=f.root/SEAL;st=path.lstat()
+    need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_uid==os.geteuid()
+         and stat.S_IMODE(st.st_mode)==0o600 and 0<st.st_size<=4096)
+    raw=path.read_bytes();need(digest(raw)==expected);data=json.loads(raw)
+    need(raw==canonical(data) and all(data[k]==v for k,v in pins.items())
+         and type(data["count"]) is int and 1<=data["count"]<256
+         and data["files"]==tree_digest(f.root))
+    return data
+
+def history_args(argv=None):
+    p=argparse.ArgumentParser()
+    for name in ("pueue","pueued","artifact","sha256","revision"):p.add_argument("--"+name,required=True)
+    choice=p.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--create",type=int,choices=(3,128,200))
+    choice.add_argument("--reuse",type=Path)
+    p.add_argument("--dataset-sha256")
+    p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
+    a=p.parse_args(argv)
+    if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
+    if a.create and a.repeat_headroom:p.error("measure only a verified dataset")
+    return a
+
+def main():
+    a=history_args();os.umask(0o077)
+    root=a.reuse or Path(tempfile.mkdtemp(prefix="pahome-",dir="/tmp")).resolve()
+    f=HistoryFixture(root,str(Path(a.pueue).resolve(strict=True)),str(Path(a.pueued).resolve(strict=True)))
+    identity(f,a)
+    fd=os.open(root,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if a.create:
+            f.prepare(a);f.populate(a.create);f.seal(a,a.create)
+            return
+        manifest=load_manifest(f,a,a.dataset_sha256)
+        count=manifest["count"];need(count+(2*a.repeat_headroom if a.repeat_headroom else 1)<256)
+        if a.repeat_headroom:need(count>=128)
+        # Consume the receipt before startup. A failed or ambiguous attempt
+        # cannot be retried with this token, even after a process crash.
+        (root/SEAL).rename(root/("consumed-"+a.dataset_sha256));sync_dir(root)
+        f.restore(manifest);need(f.audit(a,count)==manifest["rows"])
+        f.round_prefix="round-"+str(count)+"-"
+        if a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)
+        else:result=f.run_current_route("unit","unit","keyed",expected_prior=count)[0]
+        print(json.dumps({"prior_rows":count,"scale_gate":count>=128,"result":result}),flush=True)
+        f.seal(a,len(f.rows()))
+    except BaseException:
+        print(json.dumps({"stage":f.stage,"last_route_wall":getattr(f,"last_route_wall",None)}),flush=True)
+        raise
+    finally:
+        if f.child is not None:
+            if f.child.poll() is None:f.child.terminate()
+            f.child.wait(timeout=8)
+        os.close(fd)
+
+if __name__=="__main__":main()

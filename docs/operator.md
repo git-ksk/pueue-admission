@@ -291,7 +291,9 @@ the same namespace and empty backlog, resume as above, submit one harmless
 keyed canary and verify one terminal execution. Only then restart ticks
 and restore approved producers.
 
-## Upgrade, rollback and removal
+## Upgrade, rollback and removal of historical flat installations
+
+For v0.1.6 use the [clean installation and offline rollback procedure](protected-setup.md). The historical commands below cannot update a protected installation.
 
 A protected activation marker/root or related protected history fences package upgrade, rollback and uninstall. Do not remove the marker/root, restore old state or deploy an older reader to work around HOLD. Compatible protected transitions remain a separate approval/implementation gate. The commands below describe the existing raw-only drained namespace lifecycle.
 
@@ -515,126 +517,3 @@ existing isolated state boundary; migration/rollback must retain it
 untouched (retention design is a separate issue). Do not manually copy a
 result between native task identities or generations. This is an isolated acceptance step for #40,
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
-
-
-## Compatible protected package update (v0.1.4 candidate)
-
-Ordinary upgrade, rollback and uninstall still refuse protected state. The
-separate `install.py upgrade-protected-compatible` action is deliberately
-limited to a verified v0.1.3 package with the host route and an exact
-v0.1.4 artifact after its release/acceptance gates. The validated historical
-v0.1.1 and v0.1.2 inventory readers are retained, but a direct older-source
-upgrade to v0.1.4 is not authorized. It is not
-a general migration, a queue reset, or a method for changing custody,
-configuration, worker wire, or the daemon.
-Unknown/raw native history, even fixed-maintenance history, maintenance
-receipts, unverified stashes, active jobs, ambiguous registrations, leases
-and emergency evidence remain HOLD. Only terminal protected history,
-verified registered parked stashes and optionally one exact **before-record**
-bound never-released keyed registration are supported.
-
-The operator prepares an owner-only mode-0600 JSON plan and supplies its
-independently recorded SHA-256. Schema 1 has exactly the following keys:
-
-- `old_generation`, `old_revision`, `old_artifact_sha256`, `new_revision`,
-  `new_artifact_sha256`, `selector_sha256`, `manager_home`,
-  `manager_config`, `activation_digest`, `legacy_digest`.
-- `shim_dir`, `shims`: exact existing wrapper directory and each expected
-  command/module name, with its whole-file `sha256` and numeric POSIX `mode`.
-  The updater accepts only the fixed existing host route shim templates and
-  does not replace their global symlinks.
-- `timers`: four existing exact roles `disk-poll`, `telemetry`, `dispatch`,
-  `storage-poll`, each with the existing `label` and plist `sha256`.
-  Expected intervals are 300, 30, 30 and 21600 seconds respectively, with
-  `RunAtLoad` true and only the known fixed command arguments.
-- `pending`: null for a verified journal-free state, otherwise the original
-  non-secret `request_id`, `task_id` and exact `journal_sha256`.
-
-### v0.1.6 compatible history preflight (before stopping timers)
-
-For an exact v0.1.5 to v0.1.6 history migration, use plan schema 2: retain
-the existing fields, set `schema` to 2 and `pending` to null, and add
-`history_migration` with exactly these values:
-
-```json
-{"kind":"authenticated-history-index-v1","source_version":"0.1.5","target_version":"0.1.6"}
-```
-
-Before stopping the four existing timers, an operator may perform a read-only
-preflight of the old installation, with the same independently verified new
-artifact and plan. The exact candidate package is extracted privately in
-OS temporary storage and discarded. No selector, bin link, installed
-generation, launch agent, registry, native job or history file is changed.
-
-```sh
-python3 -B install.py upgrade-protected-compatible --target "$manager" \
-  --compatible-plan "$plan" --compatible-plan-sha256 "$plan_sha" \
-  --compatible-phase preflight --artifact "$artifact" --artifact-sha256 "$artifact_sha" \
-  --revision "$revision"
-```
-
-This operation briefly acquires the existing exclusion fences; active work,
-unresolved journals or unavailable authority refuse the observation without
-closing the old selector. It reports `PREFLIGHT_OK` and sanitized prospective
-HOT/archive counts and archive/shard byte sizes only when the verified
-classification, bounded entries, byte limits and disk lower bound pass.
-The disk estimate excludes other copied files and filesystem overhead, so it
-is not a capacity guarantee. Actual switch always revalidates under its
-normal stopped-actor fences and after repinning the new package; preflight
-success is neither a cached authorization nor a release decision.
-
-The operator's separate reviewed host procedure must first quiesce all
-producers, stop exactly the four pinned service labels, preserve their
-desired enabled state, and confirm no bypass process is active. Never stop
-the selected daemon or interrupt running work. The updater only **observes**
-launchd loaded/absent status; it never executes a launchctl mutation.
-
-Use the fixed package-supported interpreter, the reviewed source for the new
-artifact, and exact private values below (these are operator placeholders,
-not a command to run against a live queue without acceptance):
-
-```sh
-python3 -B install.py upgrade-protected-compatible --target "$manager" \
-  --compatible-plan "$plan" --compatible-plan-sha256 "$plan_sha" \
-  --compatible-phase switch --artifact "$artifact" --artifact-sha256 "$artifact_sha" \
-  --revision "$revision" --confirm-offline
-```
-
-After verification, the source prepares and self-checks the new immutable
-version, acquires the existing exclusive host handoff and manager controller,
-start and known worker locks, and proves the same native/registry/authority
-state, including the exact running group topology/capacities, against old and
-new installed versions. It durably selects CLOSED
-before replacing the bin symlink or exact pinned actor references. Only the
-matching generation reference changes; old installed files and the working
-daemon remain. Successful switch returns `READY_CLOSED`, not permission to
-run jobs. A failed partial write after durable CLOSED also leaves the route held. A
-crash before publishing the progress record can leave CLOSED with no
-progress; preserve the staged generation and original operator plan. Do not
-retry blindly, manually clear progress, or roll back.
-
-If and only if the plan named an exact original pending request and the
-operator separately approved its reconciliation, use the same plan with
-`--compatible-phase recover --confirm-recover --confirm-offline` (omit the
-artifact arguments). An attempt marker is durable before the existing new
-registration recovery command runs. It returns `RECOVERED_CLOSED` only after
-the journal is retired by exact same-ID recovery and prior native and
-registry history are unchanged. An uncertain response remains CLOSED; never
-replay or replace the request.
-
-Reconnect only the separately verified four exact service labels under
-CLOSED and check their loaded identities, pinned files and desired state.
-Then the same plan with `--compatible-phase finalize --confirm-offline`
-publishes the new ACTIVE selector last, after rechecking the exact native,
-custody, registry, actor and selector state. The durable FINALIZING blocker
-remains until ACTIVE is fsynced and read back; a crash before blocker
-retirement remains held. If finalization encounters a reported error, it
-restores and verifies CLOSED under the existing exclusive lock and retains
-FINALIZATION_HELD progress. If that restoration cannot be verified, the
-result explicitly reports UNKNOWN; keep all producers fenced, preserve the
-complete proof and require an operator-reviewed recovery. Do not retry.
-RunAtLoad while CLOSED or while the progress blocker exists must hold. A
-partial transition is not a release or a usable generation switch;
-preserve old versions, progress and evidence for an explicitly reviewed
-recovery decision. Native package acceptance and host-specific actor readiness
-are separate gates; source fixture results cannot establish them.

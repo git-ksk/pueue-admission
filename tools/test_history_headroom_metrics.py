@@ -10,7 +10,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-M = runpy.run_path(str(Path(__file__).with_name("native-pueue-history-upgrade.py")))
+M = runpy.run_path(str(Path(__file__).with_name("native-pueue-history-performance.py")))
 stats = M["timing_headroom"]
 route_timing = M["route_timing"]
 guard = M["guard_sample"]
@@ -18,9 +18,6 @@ capacity = M["repeat_capacity"]
 args = M["history_args"]
 Fixture = M["HistoryFixture"]
 
-REQUIRED = [part for name in ("pueue","pueued","old-artifact","old-sha256",
-                               "old-revision","artifact","sha256","revision")
-            for part in ("--"+name, "synthetic")]
 GOOD_GUARD = b"free=25.00GiB memory_pressure=1 load=0.42/1.21/2.35\n"
 
 
@@ -71,34 +68,6 @@ class HistoryHeadroomMetrics(unittest.TestCase):
               (GOOD_GUARD.replace(b"pressure=1",b"pressure=4"),b""),
               (GOOD_GUARD+b"private",b""),(GOOD_GUARD.replace(b"0.42",b"nan"),b"")):
             with self.subTest(out=out,err=err),self.assertRaises(RuntimeError):guard(out,err)
-
-    def test_default_cli_unmodified_and_explicit_repeats_bounded(self):
-        a=args(REQUIRED)
-        self.assertEqual((a.only,a.current_rows,a.rows,a.extended,a.repeat_headroom),
-                         ("both",7,103,False,None))
-        for rows in (103,128,200):
-            for n in (3,4,5):
-                a=args(REQUIRED+["--only","current","--current-rows",str(rows),"--extended","--repeat-headroom",str(n)])
-                self.assertEqual((a.current_rows,a.repeat_headroom),(rows,n))
-                self.assertTrue(a.extended)
-        for more in (["--repeat-headroom","3"],["--only","aged","--repeat-headroom","3"],
-                     ["--only","current","--repeat-headroom","3"],
-                     ["--only","current","--current-rows","103","--repeat-headroom","2"],
-                     ["--only","current","--current-rows","103","--repeat-headroom","6"],
-                     ["--only","current","--current-rows","129","--repeat-headroom","3"],
-                     ["--only","aged","--rows","128"]):
-            with self.subTest(more=more),contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
-                args(REQUIRED+more)
-
-    def test_n128_rejects_implicit_both_before_fixture(self):
-        with contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
-            args(REQUIRED+["--current-rows","128"])
-        self.assertEqual(args(REQUIRED+["--current-rows","128","--only","current"]).current_rows,128)
-
-    def test_n128_rejects_aged_or_explicit_both_before_fixture(self):
-        for scope in ("aged","both"):
-            with self.subTest(scope=scope),contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
-                args(REQUIRED+["--current-rows","128","--only",scope])
 
     def test_conservative_total_repeat_capacity(self):
         self.assertEqual(capacity(3,103),6)
@@ -229,5 +198,39 @@ class HistoryHeadroomMetrics(unittest.TestCase):
                 self.assertEqual(commands,[("resource-submit",first)]*(3 if route=="unit" else 1))
                 self.assertEqual(proof["dispatch_seconds"],3.1 if route=="unit" else None)
 
+
+
+class ReusableHistoryTests(unittest.TestCase):
+    def test_explicit_create_or_reuse(self):
+        required=[item for key in ("pueue","pueued","artifact","sha256","revision") for item in ("--"+key,"fixture")]
+        self.assertEqual(args(required+["--create","128"]).create,128)
+        self.assertEqual(args(required+["--reuse","path","--dataset-sha256","digest"]).reuse,Path("path"))
+        for more in ([],["--reuse","path"],["--create","128","--reuse","path"],
+                     ["--create","128","--dataset-sha256","x"],["--create","127"],
+                     ["--create","3","--repeat-headroom","3"],["--only","aged"]):
+            with self.subTest(more=more),contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                args(required+more)
+
+    def test_manifest_rejects_format_instance_and_tree_changes_before_start(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory(prefix="pahome-",dir="/tmp") as folder:
+            root=Path(folder).resolve();binary=root/"binary";binary.write_bytes(b"fixture");binary.chmod(0o600)
+            f=Fixture(root,str(binary),str(binary))
+            a=SimpleNamespace(artifact=binary,sha256=M["digest"](binary.read_bytes()),revision="a"*40)
+            state=root/"evidence";state.write_bytes(b"original");state.chmod(0o600)
+            pins=M["identity"](f,a)
+            data={**pins,"files":M["tree_digest"](root),"count":128}
+            raw=M["canonical"](data);sha=M["digest"](raw)
+            seal=root/M["SEAL"];M["exclusive_file"](seal,raw)
+            check=M["load_manifest"]
+            self.assertEqual(check(f,a,sha),data)
+            with self.assertRaises(RuntimeError):check(f,a,"0"*64)
+            for key,bad in (("format","older"),("revision","b"*40),("instance",[]),("count",True)):
+                altered=M["canonical"]({**data,key:bad});seal.write_bytes(altered)
+                with self.assertRaises(RuntimeError):check(f,a,M["digest"](altered))
+            seal.write_bytes(raw);state.write_bytes(b"tampered")
+            with self.assertRaises(RuntimeError):check(f,a,sha)
+            state.unlink();state.symlink_to(binary)
+            with self.assertRaises(RuntimeError):check(f,a,sha)
 
 if __name__=="__main__":unittest.main()

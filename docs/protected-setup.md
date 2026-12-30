@@ -1,11 +1,35 @@
-# Protected v0.1.1 owner setup (isolated target only)
+# Protected v0.1.6 clean installation (isolated target only)
 
 This procedure creates a new independent private queue. It does not migrate or
 change your existing Pueue daemon, default configuration, history or keys.
 Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for
-publication status and the reviewed v0.1.1 artifact. Obtain the full Git revision
+publication status and the reviewed v0.1.6 artifact. Obtain the full Git revision
 and checksum independently before using it; a repository checkout or candidate
 archive alone does not establish publication.
+
+## Cutover and rollback boundary
+
+Stop intake and drain the old queue before switching producers. Account for
+every Running, Queued, Paused, Stashed and revoked task. Resolve each pending
+registration, lease and cleanup fence with the old manager. Leave a shared
+queue untouched. An unresolved task or ambiguous external effect blocks cutover.
+
+Preserve the complete old private HOME at its original path, including
+`.config`, `.local/bin`, `.local/admission-versions`, `.local/state` (registry,
+keys, queue, anchor, outcomes, logs and journals), `private-client` and
+`Library`. Record the old executable paths, timer declarations, selector and
+shim configuration separately. Disable the old instance's actors only after
+authorized drain. Treat that instance as offline. A new absent sibling HOME
+isolates its empty native queue without deleting or moving the old database.
+Never point the new generation at old keys, a shared socket or old aliases.
+
+Before accepting new work, verify the new package, empty queue and authenticated
+genesis. If verification fails, leave intake stopped, preserve the failed HOME,
+stop only its owned actors and daemon, then select the original unchanged HOME
+and original executables. Run the matching old doctor and check the old native
+identity, receipts and fences before resuming. After any new submission first
+reconcile both instances separately. Request IDs do not deduplicate across
+installations. Do not replay work on rollback.
 
 ## Install and prepare
 
@@ -15,7 +39,7 @@ With your normal HOME and a **new short canonical absolute path**:
 
 ```sh
 umask 077
-python3 -B install.py install --target "$private_target" \
+python3 -B install.py initialize --confirm-instance "$private_target" --target "$private_target" \
   --artifact "$private_artifact" --artifact-sha256 "$reviewed_sha256" \
   --revision "$reviewed_commit" --confirm-offline
 python3 -B install.py doctor --target "$private_target"
@@ -81,8 +105,7 @@ It never prints either key. The new private installation has its own queue and
 epoch; this is not a history migration, and numeric task IDs from an older
 queue do not establish identity in this one. On any interruption, preserve
 all evidence and inspect the outcome; do not delete state or retry setup
-blindly. Compatible upgrades of existing installations use their separate
-reviewed procedure, not fresh activation. `--enable-dispatch` explicitly
+blindly. There is no compatible upgrade into v0.1.6. `--enable-dispatch` explicitly
 allows automatic parked intake; the owner separately schedules the existing
 `resource_park.py service-tick` against this exact private HOME. Omit this option
 if parked intake is not wanted. No timer or launchd installation is automatic.
@@ -160,3 +183,23 @@ provided. For maintenance, freeze the dispatcher, drain native work and stop onl
 your private daemon; do not modify global configuration. Unknown/protected or
 partial state prevents installer upgrade, rollback and uninstall. Retain the
 matching generation and key until separate explicitly reviewed migration/removal.
+
+## Automatic terminal retention
+
+From the exact private HOME, inspect `resource-history-maintenance status`.
+The owner can run `resource-history-maintenance enable --confirm-retirement`
+to create an authenticated policy and a generation-pinned private LaunchAgent
+declaration at `.local/state/resource-protected-v1/history-v6/retirement-agent.plist`.
+Review the absolute executable, HOME and label before loading that plist in
+the owner's launchd domain. Enablement alone never loads a service.
+`resource-history-maintenance disable --confirm-retirement` stops new retirement
+transactions. Unload only that instance's declaration.
+
+Each tick can archive one fully proven terminal job or remove one previously
+archived native row after checking the stored proof. It preserves the native tail,
+dependency targets, request identity and replay protection. Active leases,
+Running, Paused and Queued work defer the whole tick. Sustained activity may
+therefore require a deliberate idle window. An enabled policy holds new work at
+112 hot or 128 native rows by default. Review status and the oldest eligible
+jobs before intervening. Never repeat an uncertain removal, delete the journal
+or clear evidence by hand.
