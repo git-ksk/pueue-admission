@@ -269,6 +269,35 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.selector.read_bytes(),self.old_selection)
         self.assertEqual((self.manager/".local/bin").resolve(),self.old)
 
+    def test_history_preflight_refusal_leaves_old_active_and_usable(self):
+        self.configure(pending=False)
+        self.plan.update(schema=2,history_migration={
+            "kind":"authenticated-history-index-v1","source_version":"0.1.5","target_version":"0.1.6"})
+        self.put(self.plan_path,self.plan);self.plan_sha=update.sha(self.plan_path.read_bytes())
+        endpoint=self.manager/".local/state/resource-protected-v1";endpoint.mkdir(mode=0o700)
+        (endpoint/"diagnostics").mkdir(mode=0o700)
+        paths=list(self.shim_dir.iterdir())+list((self.login/"Library/LaunchAgents").iterdir())
+        actor_bytes={p:p.read_bytes() for p in paths}
+        def refuse(*args,**kwargs):
+            generation=args[2];authority=kwargs["preflight"]
+            self.assertEqual(generation,self.old)
+            self.assertEqual((self.manager/".local/bin").resolve(),generation)
+            self.assertEqual(self.selector.read_bytes(),self.old_selection)
+            self.assertEqual(authority["selector"],self.plan["selector_sha256"])
+            self.assertFalse(self.progress.exists())
+            update.need(False)  # synthetic child HOLD on prospective HOT overflow
+        with patch.object(update,"observe",side_effect=refuse) as observe, \
+             patch.object(update,"history_observe",side_effect=AssertionError("CLOSED child must not run")) as history:
+            with self.assertRaisesRegex(ValueError,"compatible protected update held"):
+                self.phase("switch")
+            observe.assert_called_once();history.assert_not_called()
+        self.assertEqual(self.selector.read_bytes(),self.old_selection)
+        self.assertEqual((self.manager/".local/bin").resolve(),self.old)
+        self.assertEqual({p:p.read_bytes() for p in paths},actor_bytes)
+        self.assertFalse(self.progress.exists())
+        self.assertEqual(self.call("status","--json")[0],0)
+        self.assertEqual(self.read()["program"],"resource-status")
+
     def test_partial_same_id_recovery_then_final_open(self):
         self.configure()
         self.assertIn("READY_CLOSED",self.phase("switch"))

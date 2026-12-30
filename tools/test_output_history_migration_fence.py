@@ -15,6 +15,7 @@ import shlex
 import unittest
 from unittest.mock import patch
 
+import resource_compatible_upgrade as upgrade
 import resource_history_runtime as history_runtime
 import resource_park as park
 import resource_runtime as rt
@@ -252,6 +253,31 @@ class OutputHistoryMigrationFence(unittest.TestCase):
         self.assertFalse((self.state/history_runtime.MARKER).exists())
         self.assertFalse((self.home/'.local'/history_runtime.REQUIRED).exists())
         self.assertEqual(self.snapshot_output(),before);self.assertEqual(self.queue,native)
+
+    def test_read_only_preflight_capacity_and_fresh_build_match(self):
+        t=self.transport;old_output=self.snapshot_output();native=copy.deepcopy(self.queue)
+        with rt.lock(self.state/'resource-park-controller.lock') as controller,rt.Gate(wait=1) as gate, \
+             upgrade.migration_output_fence(self.endpoint.root) as (output,_):
+            state_names=set(os.listdir(self.state));endpoint_names=set(os.listdir(self.endpoint.root))
+            def plan():
+                return history_runtime.migration_preflight(t,gate,controller,'b'*40,lambda:True,
+                    cutoff=self.clock,output_snapshot=lambda:upgrade.verify_output_quiescent(t,output))
+            with patch.object(history_runtime.hi,'HOT_LIMIT',0),self.assertRaises(history_runtime.hi.HistoryHeld):
+                plan()
+            witness=plan()
+            self.assertEqual(witness,plan())
+            self.assertEqual((witness["hot"],witness["archive"]),(1,0))
+            for prior,now in (({**witness,"sha256":"a"*64},self.clock),(witness,self.clock-1)):
+                with self.assertRaises(history_runtime.hi.HistoryHeld):
+                    history_runtime.migrate_shadow(t,gate,controller,'b'*40,lambda:True,
+                        host_root=self.host,_clock=lambda:now,output_check=output,preflight=prior)
+            self.assertEqual(set(os.listdir(self.state)),state_names)
+            self.assertEqual(set(os.listdir(self.endpoint.root)),endpoint_names)
+            self.assertEqual(self.snapshot_output(),old_output);self.assertEqual(self.queue,native)
+            _,proof=history_runtime.migrate_shadow(t,gate,controller,'b'*40,lambda:True,
+                host_root=self.host,_clock=lambda:self.clock+15*86400,output_check=output,preflight=witness)
+        # A newly eligible record is still classified at the fixed cutoff.
+        self.assertEqual((proof["hot_count"],proof["cold_count"]),(1,0))
 
     def test_migration_hot_capacity_exact_boundary_once_and_old_unchanged(self):
         before=self.snapshot_output();native=copy.deepcopy(self.queue)

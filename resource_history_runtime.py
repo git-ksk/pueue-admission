@@ -19,6 +19,7 @@ import time
 import threading
 from dataclasses import replace
 from datetime import datetime
+from types import SimpleNamespace
 
 # resource_payload authenticates the installed generation and its pinned
 # dependencies before any direct cryptography import (also when this is
@@ -918,7 +919,7 @@ def _migration_raw(transport):
     return raw
 
 
-def migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,host_root,_clock=time.time,output_check=None):
+def migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,host_root,_clock=time.time,output_check=None,preflight=None,before=None):
     from resource_compatible_upgrade import migration_output_fence
     with contextlib.ExitStack() as stack:
         if output_check is None:
@@ -926,36 +927,29 @@ def migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,hos
             # Production compatible host passes its continuously held EX proof.
             output_check,_=stack.enter_context(migration_output_fence(transport.endpoint.root))
         return _migrate_shadow(transport,gate,controller,source_revision,verify_closed,host_root=host_root,_clock=_clock,
-                               output_check=output_check,stack=stack)
+                               output_check=output_check,stack=stack,preflight=preflight,before=before)
 
 
-def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,host_root,_clock,output_check,stack):
-    """One explicit CLOSED migration. Caller is the borrowed-lock host helper.
-
-    Original state is never moved or removed. Any partial shadow/anchor is
-    denial-only residue, never interpreted as ordinary legacy mode.
-    """
+def _plan_migration_inputs(transport,gate,controller,source_revision,verify_source,*,cutoff,output_snapshot):
+    """Read-only full-auth classification, identical before close and before publication."""
     import resource_park as park
     import resource_dispatch as dispatch
     import resource_delivery as delivery
     import runpy
-    from resource_package import private_file
     t=transport
     _need(not RuntimeHistory.present(t) and hi._hex(source_revision,hi._REV)
-          and verify_closed() is True and not t.rt.lease_names()
+          and verify_source() is True and not t.rt.lease_names()
           and not t.rt.exists_strict(park.REGISTRATION) and not park.journal_exists())
     t.rt.check_emergency()
-    from resource_compatible_upgrade import verify_output_quiescent
-    output_digest=verify_output_quiescent(t,output_check)
+    output_digest=output_snapshot()
     lock=park.dispatch_lock_pin(gate,controller)
     records,registry_pin=park._dispatch_registry()
     raw=_migration_raw(t);obs=t.capture_dispatch(gate,controller)
     _need(delivery._dispatch_digest(raw)==obs.evidence["raw"])
     t.unfinished_direct()
-    old_history,old_diag,old_manager,old_registry,old_index=t.history,t.diagnostic_root,t.manager_root,park.ROOT,park.INDEX
-    epoch=secrets.token_hex(16)
-    now=_clock()
-    _need(type(now) in (int,float) and 0<now)
+    old_history,old_diag,old_manager,old_registry=t.history,t.diagnostic_root,t.manager_root,park.ROOT
+    now=cutoff
+    _need(type(now) in (int,float) and 0<now<2**53)
     status_module=runpy.run_path(str(Path(t.rt.__file__).resolve().parent/"resource-status"))
     identity_index=status_module["payload_identity_index"](obs.state)
     with t.dispatch_read_scope(gate):
@@ -997,7 +991,7 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
         else:
             _need(rec is None and "Done" in row["status"])
     # The existing terminal classification is deterministic under the same
-    # CLOSED/START/controller/worker/output fences. Validate the prospective
+    # EX/START/controller/worker/output fences. Validate the prospective
     # bounded HOT projection BEFORE creating any shadow/anchor/archive. A
     # foreseeable capacity refusal must not leave a partial new history
     # namespace. Reuse this exact classification, not a later second pass.
@@ -1009,15 +1003,58 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
             identity_index=identity_index)
     hot=[(token,record) for token,record in old_pairs if terminals[token] is None]
     hot_witness=hi.runtime_projection(hot)
-    _need(set(records)<=set(raw["tasks"]) and verify_closed() is True
+    _need(set(records)<=set(raw["tasks"]) and verify_source() is True
           and park.dispatch_lock_pin(gate,controller)==lock and t._snapshot_metadata_pin()==obs.evidence["metadata"]
           and park._dispatch_registry(records)[1]==registry_pin and delivery._dispatch_digest(_migration_raw(t))==obs.evidence["raw"])
     t._recheck_dispatch_keys(obs.evidence["custody"]);obs.check();t.rt.check_emergency()
     old_names={path:_file_names(path) for path in (old_history,old_diag,old_manager,old_registry,
                     t.rt.S/"resource-waiting",t.rt.S/"resource-outcomes")}
-    # No old key view survives filesystem publication. O_EXCL owned dirs and
-    # authenticated root/anchor make partial publication a permanent HOLD.
-    _need(verify_output_quiescent(t,output_check)==output_digest)
+    _need(output_snapshot()==output_digest and verify_source() is True)
+    plan={"cutoff":cutoff,"hot":len(hot),"archive":len(old_pairs)-len(hot),
+          "sha256":_manifest_digest(history.keys["mode"],"preflight",[
+              source_revision,cutoff,obs.evidence["raw"].hex(),t.rt.CONFIG.identity_digest,
+              t.policy_digest(),t.endpoint.config_digest,identity,generation,output_digest,
+              sorted(records.items()),sorted(old_pairs),sorted(terminals.items()),hot_witness,
+              [sorted(names) for names in old_names.values()]])}
+    return SimpleNamespace(plan=plan,t=t,history=history,identity=identity,generation=generation,
+        old_pairs=old_pairs,old_names=old_names,old_history=old_history,old_diag=old_diag,
+        old_manager=old_manager,old_registry=old_registry,records=records,registry_pin=registry_pin,
+        raw=raw,obs=obs,protected=protected,terminals=terminals,hot=hot,hot_witness=hot_witness,
+        output_digest=output_digest,tail=tail,lock=lock)
+
+
+def migration_preflight(transport,gate,controller,source_revision,verify_source,*,cutoff,output_snapshot):
+    """Return only a summary; no old key view survives this child."""
+    return _plan_migration_inputs(transport,gate,controller,source_revision,verify_source,
+                                  cutoff=cutoff,output_snapshot=output_snapshot).plan
+
+
+def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,host_root,_clock,output_check,stack,preflight,before):
+    """One explicit CLOSED migration. Original state is never moved or removed."""
+    import resource_park as park
+    import resource_delivery as delivery
+    from resource_package import private_file
+    from resource_compatible_upgrade import verify_output_quiescent
+    t=transport
+    now=_clock()
+    cutoff=now if preflight is None else preflight["cutoff"]
+    _need(0<cutoff<=now<2**53)
+    inputs=_plan_migration_inputs(t,gate,controller,source_revision,verify_closed,cutoff=cutoff,
+        output_snapshot=lambda:verify_output_quiescent(t,output_check))
+    _need(preflight is None or inputs.plan==preflight)
+    if before is not None:
+        _verify_original_history(t,inputs.raw,before,inputs.output_digest)
+        _need(verify_closed() is True and park.dispatch_lock_pin(gate,controller)==inputs.lock
+              and t._snapshot_metadata_pin()==inputs.obs.evidence["metadata"])
+    history,identity,generation=inputs.history,inputs.identity,inputs.generation
+    old_pairs,old_names=inputs.old_pairs,inputs.old_names
+    old_history,old_diag,old_manager,old_registry=inputs.old_history,inputs.old_diag,inputs.old_manager,inputs.old_registry
+    records,registry_pin,raw,obs=inputs.records,inputs.registry_pin,inputs.raw,inputs.obs
+    protected,terminals,hot,hot_witness=inputs.protected,inputs.terminals,inputs.hot,inputs.hot_witness
+    output_digest,tail,lock=inputs.output_digest,inputs.tail,inputs.lock
+    epoch=secrets.token_hex(16)
+    # O_EXCL owned dirs and authenticated root/anchor make partial publication
+    # a permanent HOLD, only after the fresh CLOSED proof matches preflight.
     namespace=_MigrationParents(stack,history)
     namespace.metadata(t,obs.evidence["metadata"])
     for path in (history.root,history.anchor):

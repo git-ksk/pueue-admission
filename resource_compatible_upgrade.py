@@ -1,5 +1,6 @@
 """Explicit, owner-planned compatible protected update; no daemon or payload actions."""
-import contextlib, errno, fcntl, hashlib, json, os, plistlib, re, resource, runpy, stat, subprocess, sys, uuid
+import contextlib, errno, fcntl, hashlib, json, os, plistlib, re, resource, runpy, stat, subprocess, sys, time, uuid
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -550,7 +551,7 @@ def group_digest(ad,raw):
     return sha(canonical(groups))
 
 
-def probe(args,*,history=False):
+def probe(args,*,history=False,preflight=False):
     """Read-only child under outer EX/controller/start/worker fences."""
     generation=Path(args[0]);helper=Path(args[1]);pending=json.loads(args[2]);ignore=args[3] or None
     lock_proof=json.loads(args[4]);output_proof=json.loads(args[5]) if history else None
@@ -666,9 +667,52 @@ def probe(args,*,history=False):
     if history:need(verify_output_quiescent(t,output_check)==output_digest)
     obs.check();check()
     # Authenticated metadata and ciphertext digests only; no raw/secrets.
-    print(json.dumps({"native":sha(canonical(native)),"native_count":len(native),"manager":sha(canonical(authority)),"groups":topology,
+    value={"native":sha(canonical(native)),"native_count":len(native),"manager":sha(canonical(authority)),"groups":topology,
         "histories":histories,"registry":sha(canonical({i:r for i,r in records.items() if i!=ignore})),
-        "record_count":len(records),"pending":pending is not None,"target_registered":ignore in records},separators=(",",":")))
+        "record_count":len(records),"pending":pending is not None,"target_registered":ignore in records}
+    if preflight:
+        # Run the verified candidate planner without replacing old runtime,
+        # payload, Pueue or custody imports used to authenticate the source.
+        proof=json.loads(args[6])
+        need(type(proof) is dict and set(proof)=={"cutoff","selector","revision","artifact"}
+             and matches(HEX,proof["selector"]) and matches(REV,proof["revision"])
+             and matches(HEX,proof["artifact"]) and type(proof["cutoff"]) is int
+             and 0<proof["cutoff"]<=time.time()<2**53 and pending is None and ignore is None)
+        candidate=helper.parent
+        need(helper==candidate/"resource_registration_recovery.py"
+             and candidate.parent==generation.parent and candidate!=generation
+             and candidate.resolve(strict=True)==candidate and matches(GEN,candidate.name))
+        pkg=runpy.run_path(str(candidate/"resource_package.py"))
+        manifest=pkg["verify_generation"](candidate)
+        need(manifest["version"]=="0.1.6" and manifest["revision"]==proof["revision"]
+             and manifest["artifact_sha256"]==proof["artifact"])
+        selector=private_file(root/"selector.json",16384)
+        selected=pkg["strict_json"](selector)
+        need(sha(selector)==proof["selector"] and selected["state"]=="PROTECTED_ACTIVE"
+             and selected["generation"]==generation.name and matches(REV,selected["revision"]))
+        def active():
+            check()
+            need(private_file(root/"selector.json",16384)==selector
+                 and not os.path.lexists(root/PROGRESS) and (rt.H/".local/bin").resolve()==generation)
+            return True
+        modules=("resource_history_index","resource_history_lookup","resource_history_cold","resource_history_runtime")
+        need(all(name not in sys.modules for name in modules) and active())
+        try:
+            for name in modules:
+                path=candidate/(name+".py")
+                need(path.name in manifest["files"])
+                spec=spec_from_file_location(name,path);need(spec is not None and spec.loader is not None)
+                module=module_from_spec(spec);sys.modules[name]=module
+                spec.loader.exec_module(module)
+            plan=sys.modules["resource_history_runtime"].migration_preflight(
+                t,gate,controller,selected["revision"],active,cutoff=proof["cutoff"],
+                output_snapshot=lambda:verify_output_quiescent(t,output_check))
+        finally:
+            for name in reversed(modules):sys.modules.pop(name,None)
+        need(active() and verify_output_quiescent(t,output_check)==output_digest
+             and _dispatch_digest(t.raw())==obs.evidence["raw"])
+        value={"before":value,"preflight":plan}
+    print(json.dumps(value,separators=(",",":")))
 
 
 def history_maintenance(t,raw):
@@ -708,7 +752,14 @@ def env_for(route,home):
     return env
 
 
-def observe(route,home,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd,*,history=False,output_proof=None):
+def valid_history_plan(value):
+    return (type(value) is dict and set(value)=={"cutoff","hot","archive","sha256"}
+            and type(value["cutoff"]) is int and 0<value["cutoff"]<=time.time()<2**53
+            and matches(HEX,value["sha256"])
+            and all(type(value[k]) is int and value[k]>=0 for k in ("hot","archive")))
+
+
+def observe(route,home,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd,*,history=False,output_proof=None,preflight=None):
     proof=lock_witness(root,home,fd,gate_fd,controller_fd)
     def check():
         need(lock_witness(root,home,fd,gate_fd,controller_fd)==proof)
@@ -719,9 +770,12 @@ def observe(route,home,generation,helper,pending,ignore,root,fd,gate_fd,controll
         need(output_proof is not None);extra=[json.dumps(output_proof,separators=(",",":"))]
         if output_proof["fd"] is not None:output_fds=(output_proof["fd"],)
     else:need(output_proof is None)
+    if preflight is not None:
+        need(history and pending is None and ignore is None);extra.append(json.dumps(preflight,separators=(",",":")))
+    mode="--probe-history-preflight" if preflight is not None else "--probe-history-old" if history else "--probe"
     try:
         result=subprocess.run([str(route.fixed_python()),"-I","-B",str(helper.parent/"resource_compatible_upgrade.py"),
-            "--probe-history-old" if history else "--probe",str(generation),str(helper),json.dumps(pending,separators=(",",":")),ignore or "",json.dumps(proof,separators=(",",":")),*extra],
+            mode,str(generation),str(helper),json.dumps(pending,separators=(",",":")),ignore or "",json.dumps(proof,separators=(",",":")),*extra],
             env=env_for(route,home),stdin=subprocess.DEVNULL,capture_output=True,cwd=generation,
             pass_fds=(fd,gate_fd,controller_fd,*output_fds),timeout=90)
     finally:
@@ -730,12 +784,17 @@ def observe(route,home,generation,helper,pending,ignore,root,fd,gate_fd,controll
         check()
     need(result.returncode==0 and not result.stderr)
     value=json.loads(result.stdout)
+    plan=None
+    if preflight is not None:
+        need(type(value) is dict and set(value)=={"before","preflight"} and valid_history_plan(value["preflight"])
+             and value["preflight"]["cutoff"]==preflight["cutoff"])
+        plan,value=value["preflight"],value["before"]
     need(type(value) is dict and set(value)=={"native","native_count","manager","groups","histories","registry","record_count","pending","target_registered"}
          and all(matches(HEX,value[k]) for k in ("native","manager","registry","groups"))
          and set(value["histories"])==({"envelopes","diagnostics","resource-outcomes","resource-waiting","manager_witnesses","maintenance_policy"}|({"output_quiescence"} if history else set())) and all(matches(HEX,x) for x in value["histories"].values())
          and all(type(value[k]) is int and value[k]>=0 for k in ("native_count","record_count"))
          and all(type(value[k]) is bool for k in ("pending","target_registered")))
-    return value
+    return (value,plan) if preflight is not None else value
 
 
 def history_child(args):
@@ -755,7 +814,8 @@ def history_child(args):
     progress_raw=private_file(root/PROGRESS,128*1024);progress=pkg.strict_json(progress_raw)
     need(selected["state"]=="CLOSED" and selected["generation"]==source.name
          and (rt.H/".local/bin").resolve()==generation and progress["new_generation"]==generation.name
-         and progress["before"]==before and progress["phase"] in ("HISTORY_BUILDING_CLOSED","HISTORY_READY_CLOSED"))
+         and progress["before"]==before and valid_history_plan(progress.get("history_plan"))
+         and progress["phase"] in ("HISTORY_BUILDING_CLOSED","HISTORY_READY_CLOSED"))
     def closed():
         check()
         need(private_file(root/"selector.json",16384)==selector and private_file(root/PROGRESS,128*1024)==progress_raw
@@ -770,7 +830,7 @@ def history_child(args):
     need(verify_output_quiescent(t,output_check)==before["histories"]["output_quiescence"])
     if phase=="build":
         need(progress["phase"]=="HISTORY_BUILDING_CLOSED" and t.history_runtime is None)
-        history,value=migrate_shadow(t,gate,controller,pkg.verify_generation(source)["revision"],closed,host_root=root,output_check=output_check)
+        history,value=migrate_shadow(t,gate,controller,pkg.verify_generation(source)["revision"],closed,host_root=root,output_check=output_check,preflight=progress["history_plan"],before=before)
         history.activate();t.history_runtime=history
         need(verify_migrated(t,gate,controller,before,closed,output_check=output_check)==value)
     else:
@@ -935,7 +995,16 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                 helper=new/"resource_registration_recovery.py"
                 with manager_fence(home,history=p["schema"]==2,budget=budget) as (check,gate_fd,controller_fd):
                     actor_state(login,p,old,False);actors,links=actor_files(login,p,old,new)
-                    before=observe(route,home,old,helper,p["pending"],None,root,fd,gate_fd,controller_fd,**({"history":True,"output_proof":check.output_proof} if p["schema"]==2 else {}))
+                    history_plan=None
+                    if p["schema"]==2:
+                        proof={"cutoff":int(time.time()),"selector":p["selector_sha256"],
+                               "revision":revision,"artifact":artifact_sha256}
+                        before,history_plan=observe(route,home,old,helper,None,None,root,fd,gate_fd,controller_fd,
+                            history=True,output_proof=check.output_proof,preflight=proof)
+                        need(valid_history_plan(history_plan) and pkg.verify_generation(old)==manifest
+                             and pkg.verify_generation(new)==verified)
+                    else:
+                        before=observe(route,home,old,helper,p["pending"],None,root,fd,gate_fd,controller_fd)
                     check();stable();route.verify_manager(home,old,selected)
                     need(private_file(root/"selector.json")==raw and load_plan(plan_path,plan_sha,login,home)==p)
                     actor_state(login,p,old,False)
@@ -945,6 +1014,7 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                     need(private_file(root/"selector.json")==canonical(closed))
                     progress={"schema":1,"plan_sha256":plan_sha,"phase":"CLOSED","new_generation":new.name,
                               "old_selector_hex":raw.hex(),"before":before,"shim_links":links}
+                    if history_plan is not None:progress["history_plan"]=history_plan
                     record(progress)
                     temp=local/(".compatible-link-"+uuid.uuid4().hex)
                     temp.symlink_to(new.relative_to(local));temp.replace(local/"bin");pkg.sync_dir(local)
@@ -972,7 +1042,8 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
             progress=pkg.strict_json(private_file(progress_path,128*1024))
             need(type(progress) is dict and set(progress) in ({"schema","plan_sha256","phase","new_generation","old_selector_hex","before","shim_links"},
                  {"schema","plan_sha256","phase","new_generation","old_selector_hex","before","shim_links","recovered"},
-                 {"schema","plan_sha256","phase","new_generation","old_selector_hex","before","shim_links","history"})
+                 {"schema","plan_sha256","phase","new_generation","old_selector_hex","before","shim_links","history","history_plan"})
+                 and (valid_history_plan(progress.get("history_plan")) if p["schema"]==2 else "history_plan" not in progress)
                  and progress.get("schema")==1 and progress.get("plan_sha256")==plan_sha
                  and progress.get("phase") in ("READY_CLOSED","RECOVERED_CLOSED","HISTORY_READY_CLOSED") and matches(GEN,progress.get("new_generation")))
             old,new,active=closed_state(route,root,lock,stable,login,home,p,progress)
@@ -1062,7 +1133,8 @@ if __name__=="__main__":
         elif sys.argv[1:2]==["--history"]:
             need(len(sys.argv)==9);history_child(sys.argv[2:])
         else:
-            need(sys.argv[1:2] in (["--probe"],["--probe-history-old"]) and len(sys.argv)==(8 if sys.argv[1]=="--probe-history-old" else 7))
-            probe(sys.argv[2:],history=sys.argv[1]=="--probe-history-old")
+            modes={"--probe":7,"--probe-history-old":8,"--probe-history-preflight":9}
+            need(len(sys.argv)>1 and len(sys.argv)==modes.get(sys.argv[1]))
+            probe(sys.argv[2:],history=sys.argv[1]!="--probe",preflight=sys.argv[1]=="--probe-history-preflight")
     except (Exception,KeyboardInterrupt):
         print("HOLD: compatible update observation unavailable",file=sys.stderr);raise SystemExit(75)
