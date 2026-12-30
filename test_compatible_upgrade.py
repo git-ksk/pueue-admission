@@ -241,8 +241,8 @@ class UpgradeTests(unittest.TestCase):
     def phase(self,name,recover=False):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             install.manage("upgrade-protected-compatible",self.manager,
-                artifact=self.artifact if name=="switch" else None,artifact_sha256=self.newsha if name=="switch" else None,
-                revision=self.newrev if name=="switch" else None,compatible_plan=self.plan_path,
+                artifact=self.artifact if name in ("switch","preflight") else None,artifact_sha256=self.newsha if name in ("switch","preflight") else None,
+                revision=self.newrev if name in ("switch","preflight") else None,compatible_plan=self.plan_path,
                 compatible_plan_sha=self.plan_sha,compatible_phase=name,confirm_recover=recover)
         return out.getvalue()
 
@@ -297,6 +297,41 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse(self.progress.exists())
         self.assertEqual(self.call("status","--json")[0],0)
         self.assertEqual(self.read()["program"],"resource-status")
+
+    def test_standalone_preflight_keeps_loaded_actors_original_generation_and_status(self):
+        self.configure(pending=False);self.loaded=True
+        self.plan.update(schema=2,history_migration={
+            "kind":"authenticated-history-index-v1","source_version":"0.1.5","target_version":"0.1.6"})
+        self.put(self.plan_path,self.plan);self.plan_sha=update.sha(self.plan_path.read_bytes())
+        endpoint=self.manager/".local/state/resource-protected-v1";endpoint.mkdir(mode=0o700)
+        (endpoint/"diagnostics").mkdir(mode=0o700)
+        actor_bytes={p:p.read_bytes() for p in list(self.shim_dir.iterdir())+list((self.login/"Library/LaunchAgents").iterdir())}
+        generations=set(self.packages.iterdir());seen=[]
+        def observed(*args,**kwargs):
+            generation,helper=args[2:4];proof=kwargs["preflight"];scratch=Path(proof["scratch"])
+            self.assertEqual(generation,self.old);self.assertEqual(helper.parent.parent,scratch)
+            self.assertFalse(scratch.is_relative_to(self.manager))
+            self.assertEqual(self.selector.read_bytes(),self.old_selection)
+            self.assertFalse(self.progress.exists());seen.append(scratch)
+            return self.proof,{"cutoff":proof["cutoff"],"hot":1,"archive":2,"archive_bytes":400,
+                               "shard_bytes":100,"sha256":"a"*64}
+        with patch.object(update,"observe",side_effect=observed) as child, \
+             patch.object(update,"history_observe",side_effect=AssertionError("no CLOSED child")):
+            result=json.loads(self.phase("preflight"))
+            child.assert_called_once()
+        self.assertEqual(result["state"],"PREFLIGHT_OK");self.assertEqual(result["disk_lower_bound_bytes"],500)
+        self.assertFalse(seen[0].exists());self.assertEqual(set(self.packages.iterdir()),generations)
+        self.assertEqual(self.selector.read_bytes(),self.old_selection)
+        self.assertEqual((self.manager/".local/bin").resolve(),self.old)
+        self.assertEqual({p:p.read_bytes() for p in actor_bytes},actor_bytes)
+        self.assertFalse(self.progress.exists())
+        self.assertEqual(self.call("status","--json")[0],0)
+        # A failed preflight must also release EX without changing the old host.
+        with patch.object(update,"observe",side_effect=ValueError("synthetic capacity")):
+            with self.assertRaisesRegex(ValueError,"compatible protected update held"):self.phase("preflight")
+        self.assertEqual(self.selector.read_bytes(),self.old_selection)
+        self.assertEqual(set(self.packages.iterdir()),generations)
+        self.assertEqual(self.call("status","--json")[0],0)
 
     def test_partial_same_id_recovery_then_final_open(self):
         self.configure()

@@ -1,5 +1,5 @@
 """Explicit, owner-planned compatible protected update; no daemon or payload actions."""
-import contextlib, errno, fcntl, hashlib, json, os, plistlib, re, resource, runpy, stat, subprocess, sys, time, uuid
+import contextlib, errno, fcntl, hashlib, json, os, plistlib, re, resource, runpy, stat, subprocess, sys, tempfile, time, uuid
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -674,14 +674,21 @@ def probe(args,*,history=False,preflight=False):
         # Run the verified candidate planner without replacing old runtime,
         # payload, Pueue or custody imports used to authenticate the source.
         proof=json.loads(args[6])
-        need(type(proof) is dict and set(proof)=={"cutoff","selector","revision","artifact"}
+        need(type(proof) is dict and set(proof) in ({"cutoff","selector","revision","artifact"},
+                                                   {"cutoff","selector","revision","artifact","scratch"})
              and matches(HEX,proof["selector"]) and matches(REV,proof["revision"])
              and matches(HEX,proof["artifact"]) and type(proof["cutoff"]) is int
              and 0<proof["cutoff"]<=time.time()<2**53 and pending is None and ignore is None)
         candidate=helper.parent
         need(helper==candidate/"resource_registration_recovery.py"
-             and candidate.parent==generation.parent and candidate!=generation
-             and candidate.resolve(strict=True)==candidate and matches(GEN,candidate.name))
+             and candidate!=generation and candidate.resolve(strict=True)==candidate and matches(GEN,candidate.name))
+        if "scratch" in proof:
+            scratch=Path(proof["scratch"]);st=scratch.lstat()
+            need(candidate.parent==scratch and scratch.resolve(strict=True)==scratch
+                 and scratch.name.startswith("pueue-preflight-") and stat.S_ISDIR(st.st_mode)
+                 and st.st_uid==os.geteuid() and stat.S_IMODE(st.st_mode)==0o700
+                 and scratch!=generation.parent and not scratch.is_relative_to(rt.H))
+        else:need(candidate.parent==generation.parent)
         pkg=runpy.run_path(str(candidate/"resource_package.py"))
         manifest=pkg["verify_generation"](candidate)
         need(manifest["version"]=="0.1.6" and manifest["revision"]==proof["revision"]
@@ -958,10 +965,59 @@ def closed_registration_child(args):
     print(recovered)
 
 
+def preflight_active(route,pkg,home,login,root,lock,stable,fd,budget,p,plan_path,plan_sha,
+                     artifact,artifact_sha256,revision):
+    """Read-only old-installation planning; candidate extraction is temporary."""
+    need(p["schema"]==2 and artifact is not None and artifact_sha256==p["new_artifact_sha256"]
+         and revision==p["new_revision"] and not os.path.lexists(root/PROGRESS))
+    raw,selected,manager,old=route.read_active(root,lock,login)
+    need(manager==home and sha(raw)==p["selector_sha256"]);old_pins(p,selected)
+    old_manifest=pkg.verify_generation(old)
+    need(old_manifest["version"]==pkg.PREVIOUS_VERSION and "resource-migration-route" in old_manifest["files"])
+    route.frozen_view(root,login,selected)
+    raw_artifact=private_file(artifact,pkg.MAX_ARCHIVE,0o400)
+    metadata,_=pkg.parse_artifact(raw_artifact,artifact_sha256,revision)
+    need(metadata["version"]==pkg.VERSION)
+    with tempfile.TemporaryDirectory(prefix="pueue-preflight-") as folder:
+        scratch=Path(folder).resolve(strict=True)
+        need(not scratch.is_relative_to(home) and not scratch.is_relative_to(login))
+        candidate=scratch/uuid.uuid4().hex;candidate.mkdir(mode=0o700)
+        pkg.populate(candidate,raw_artifact,artifact_sha256,revision)
+        pkg.package_selfcheck(candidate,home)
+        verified=pkg.verify_generation(candidate)
+        need(verified["version"]==pkg.VERSION and verified["artifact_sha256"]==artifact_sha256
+             and verified["revision"]==revision)
+        helper=candidate/"resource_registration_recovery.py"
+        with manager_fence(home,history=True,budget=budget) as (check,gate_fd,controller_fd):
+            # Current timers may be loaded, but route EX and manager fences
+            # refuse any concurrent active job or incomplete worker evidence.
+            actor_state(login,p,old,True);actors,links=actor_files(login,p,old,candidate)
+            proof={"cutoff":int(time.time()),"selector":p["selector_sha256"],"revision":revision,
+                   "artifact":artifact_sha256,"scratch":str(scratch)}
+            before,history_plan=observe(route,home,old,helper,None,None,root,fd,gate_fd,controller_fd,
+                history=True,output_proof=check.output_proof,preflight=proof)
+            need(valid_history_plan(history_plan) and pkg.verify_generation(old)==old_manifest
+                 and pkg.verify_generation(candidate)==verified)
+            check();stable();route.verify_manager(home,old,selected)
+            need(private_file(root/"selector.json")==raw and load_plan(plan_path,plan_sha,login,home)==p
+                 and not os.path.lexists(root/PROGRESS) and (home/".local/bin").resolve()==old
+                 and actor_files(login,p,old,candidate)==(actors,links))
+            actor_state(login,p,old,True)
+            usage=os.statvfs(home/".local/state/resource-protected-v1")
+            needed=history_plan["archive_bytes"]+history_plan["shard_bytes"]
+            need(needed<=usage.f_bavail*usage.f_frsize);check()
+    # No internal paths, command or keyed proof are emitted. Actual switch
+    # always recomputes preflight under the existing stopped-actor fences.
+    print(json.dumps({"state":"PREFLIGHT_OK","native_count":before["native_count"],
+        "hot":history_plan["hot"],"archive":history_plan["archive"],
+        "archive_bytes":history_plan["archive_bytes"],"shard_bytes":history_plan["shard_bytes"],
+        "disk_lower_bound_bytes":needed},separators=(",",":")))
+
+
 def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confirm_recover=False):
     import resource_package as pkg
     import resource_migration_route as route
-    need(matches(HEX,plan_sha) and phase in ("switch","recover","finalize"))
+    need(matches(HEX,plan_sha) and phase in ("preflight","switch","recover","finalize"))
     login=route.login_home();need(Path.home()==login and home.resolve()==home and home!=login)
     p=load_plan(plan_path,plan_sha,login,home)
     local=home/".local";packages=local/"admission-versions";pkg.private_dir(packages,0o700)
@@ -971,6 +1027,12 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
         try:
             fcntl.flock(package_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             def record(progress):replace_file(progress_path,canonical(progress),0o600)
+            if phase=="preflight":
+                need(not confirm_recover and not os.path.lexists(local/".package-switch-pending")
+                     and not any(n.startswith((".switch-",".compatible-link-")) for n in os.listdir(local))
+                     and not any(n.startswith(".pending-") for n in os.listdir(packages)))
+                return preflight_active(route,pkg,home,login,root,lock,stable,fd,budget,p,plan_path,plan_sha,
+                    artifact,artifact_sha256,revision)
             if phase=="switch":
                 need(not os.path.lexists(local/".package-switch-pending")
                      and not any(n.startswith((".switch-",".compatible-link-")) for n in os.listdir(local))

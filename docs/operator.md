@@ -550,6 +550,39 @@ independently recorded SHA-256. Schema 1 has exactly the following keys:
 - `pending`: null for a verified journal-free state, otherwise the original
   non-secret `request_id`, `task_id` and exact `journal_sha256`.
 
+### v0.1.6 compatible history preflight (before stopping timers)
+
+For an exact v0.1.5 to v0.1.6 history migration, use plan schema 2: retain
+the existing fields, set `schema` to 2 and `pending` to null, and add
+`history_migration` with exactly these values:
+
+```json
+{"kind":"authenticated-history-index-v1","source_version":"0.1.5","target_version":"0.1.6"}
+```
+
+Before stopping the four existing timers, an operator may perform a read-only
+preflight of the old installation, with the same independently verified new
+artifact and plan. The exact candidate package is extracted privately in
+OS temporary storage and discarded. No selector, bin link, installed
+generation, launch agent, registry, native job or history file is changed.
+
+```sh
+python3 -B install.py upgrade-protected-compatible --target "$manager" \
+  --compatible-plan "$plan" --compatible-plan-sha256 "$plan_sha" \
+  --compatible-phase preflight --artifact "$artifact" --artifact-sha256 "$artifact_sha" \
+  --revision "$revision"
+```
+
+This operation briefly acquires the existing exclusion fences; active work,
+unresolved journals or unavailable authority refuse the observation without
+closing the old selector. It reports `PREFLIGHT_OK` and sanitized prospective
+HOT/archive counts and archive/shard byte sizes only when the verified
+classification, bounded entries, byte limits and disk lower bound pass.
+The disk estimate excludes other copied files and filesystem overhead, so it
+is not a capacity guarantee. Actual switch always revalidates under its
+normal stopped-actor fences and after repinning the new package; preflight
+success is neither a cached authorization nor a release decision.
+
 The operator's separate reviewed host procedure must first quiesce all
 producers, stop exactly the four pinned service labels, preserve their
 desired enabled state, and confirm no bypass process is active. Never stop

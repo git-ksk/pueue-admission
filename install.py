@@ -390,10 +390,11 @@ if __name__ == "__main__":
     parser.add_argument("--confirm-offline", action="store_true")
     parser.add_argument("--compatible-plan",type=Path)
     parser.add_argument("--compatible-plan-sha256")
-    parser.add_argument("--compatible-phase",choices=("switch","recover","finalize"))
+    parser.add_argument("--compatible-phase",choices=("preflight","switch","recover","finalize"))
     parser.add_argument("--confirm-recover",action="store_true")
     args = parser.parse_args()
-    if args.action != "doctor" and not args.confirm_offline:
+    read_only_plan=args.action=="upgrade-protected-compatible" and args.compatible_phase=="preflight"
+    if args.action != "doctor" and not args.confirm_offline and not read_only_plan:
         if args.action=="upgrade-protected-compatible":
             parser.error("quiesce the exact planned host actors, preserve the daemon and pass --confirm-offline")
         parser.error("freeze producers, drain, stop the private namespace and pass --confirm-offline")
