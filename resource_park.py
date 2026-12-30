@@ -195,9 +195,18 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
    i=subprocess.check_output([P,'add','-s','-g',ad.GROUP[kind],'-p','-l',label,'-e','--',*argv],env=ENV,text=True,timeout=3).strip()
   if not i.isdigit() or i in records or (rt.INSTALLED and not _index_matches(_INDEX_ID,i)):raise rt.Deferred('ambiguous parked registration')
   if stage is not None:stage('post-bind-snapshot')
-  t=rt.state()['tasks'][i];rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':dispatch.fingerprint(t),'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
-  if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t):raise rt.Deferred('parked identity mismatch')
-  if request_id is not None:rec.update(request_id=request_id,request_hash=request_hash(kind,label,disk,floor,cmd,cwd))
+  capture=transport.capture_parked_intake(i,token,intent,owned) if protected else None
+  if capture is None:
+   t=rt.state()['tasks'][i];digest=dispatch.fingerprint(t)
+   fingerprint=None
+  else:
+   t,digest,contract=capture
+   def fingerprint(row):
+    if row is not t:raise rt.Deferred('parked identity mismatch')
+    return digest
+  rec={'id':i,'version':2,'phase':'parked','authorized':True,'fingerprint':digest,'token':token,'created':time.time(),'task_created_at':rt.identity(t)}
+  if rt.words(t)!=argv or t.get('path')!=str(cwd) or not dispatch.eligible_record(rec,t,digest=fingerprint):raise rt.Deferred('parked identity mismatch')
+  if request_id is not None:rec.update(request_id=request_id,request_hash=(request_hash(kind,label,disk,floor,cmd,cwd) if capture is None else contract))
   if rt.INSTALLED:
    index=_validate_index(registration_index({**records,i:rec}))
    # If this contradicts the proven prospective bound, never publish a

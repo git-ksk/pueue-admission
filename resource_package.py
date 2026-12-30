@@ -20,8 +20,9 @@ import sys
 import sysconfig
 import zipfile
 
-VERSION="0.1.4"
-PREVIOUS_VERSION="0.1.3"
+VERSION="0.1.5"
+PREVIOUS_VERSION="0.1.4"
+HISTORICAL_PREVIOUS_VERSION="0.1.3"
 HISTORICAL_FULL_VERSION="0.1.2"
 LEGACY_VERSION="0.1.1"
 TARGET="macos-arm64-cpython3.14"
@@ -32,7 +33,7 @@ LEGACY_MODULES=("resource_admission.py","resource_cloud_run.py","resource_config
 SOURCE_FILES=COMMANDS+LEGACY_MODULES+("resource_package.py","resource_payload.py","resource_diagnostics.py","resource_delivery.py","resource_output.py","resource_file_custody.py","resource_protected.py","resource_owned_helper.py",
     "install.py","LICENSE","requirements-encryption-macos-arm64.txt")
 # Only exact version/inventory pairs: shipped v0.1.1, its complete
-# post-release host route + maintenance generation, and full v0.1.2/v0.1.3/v0.1.4.
+# post-release host route + maintenance generation, and full v0.1.2/v0.1.3/v0.1.4/v0.1.5.
 # No partial capability or unknown intermediate inventory.
 RELEASED_SOURCE_FILES=SOURCE_FILES
 COMMANDS=COMMANDS+("disk-maintenance","resource-migration-route")
@@ -240,7 +241,7 @@ def parse_artifact(raw,expected_sha,revision):
     # Exact historical inventory/version pairs only. Never infer a version
     # from a subset or allow an unknown provider/metadata schema.
     inventories=((SOURCE_FILES,) if version==VERSION else
-                 (PREVIOUS_SOURCE_FILES,) if version in (PREVIOUS_VERSION,HISTORICAL_FULL_VERSION) else
+                 (PREVIOUS_SOURCE_FILES,) if version in (PREVIOUS_VERSION,HISTORICAL_PREVIOUS_VERSION,HISTORICAL_FULL_VERSION) else
                  (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==LEGACY_VERSION else ())
     for inventory in inventories:
         expected={"package.json",*("source/"+n for n in inventory),*("wheels/"+n for n in WHEELS)}

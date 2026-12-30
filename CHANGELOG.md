@@ -2,6 +2,11 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
+## [0.1.5] — Candidate: bounded protected intake reliability
+
+- #86: Reuse one authenticated read scope for each pure keyed intake observation, including the exact post-bind projected row's fingerprint and request contract. Retain fresh independent pre-bind and committed-record confirmation, the original fifteen-second intake deadline, and the existing journal, native ID, registry and encrypted custody checks. Legitimate peer completion does not invalidate an unchanged target and immutable inventory.
+- No new cancellation, replay, admission, or recovery authority. Compatible update from the exact v0.1.4 package and independent native large-history acceptance are required before release.
+
 ## [0.1.4] — Candidate: bounded observations and registration reliability
 
 - #75: Reserve capacity for parked and unresolved dispatching records. Only exact authenticated historical overflow of 33 never-released native stashes may recover and drain; no new intake while the reservation is full, no broad capacity increase.
