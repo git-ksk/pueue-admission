@@ -337,6 +337,28 @@ sys.argv[0]=str(g/'resource-submit');runpy.run_path(sys.argv[0],run_name='__main
                 artifact_sha256=a.sha256,revision=a.revision,compatible_plan=planpath,compatible_plan_sha=plandigest,compatible_phase="switch")
             need(json.loads(selector.read_bytes())["state"]=="CLOSED" and journal.exists())
             need(route.main(["status","--json"],account=lambda:self.normal)==75)
+            self.stage="ordinary-recovery-held-before-closed-child"
+            new=(self.manager/".local/bin").resolve()
+            code='''import os,pwd,runpy,sys
+from pathlib import Path
+from unittest.mock import patch
+generation,login,request_id=sys.argv[1:]
+assert sys.flags.isolated and sys.dont_write_bytecode
+assert str(Path.home())!=pwd.getpwuid(os.getuid()).pw_dir
+assert login!=pwd.getpwuid(os.getuid()).pw_dir
+sys.path.insert(0,generation)
+import resource_migration_route as route
+# Synthetic login is explicit in this child; parent mocks cannot propagate.
+with patch.object(route,"login_home",return_value=Path(login)):
+    entry=str(Path(generation)/"resource_park.py")
+    sys.argv=[entry,"reconcile-registration",request_id]
+    runpy.run_path(entry,run_name="__main__")
+'''
+            saved_intent=journal.read_bytes()
+            saved_index=(self.state/"resource-registration-index.json").read_bytes()
+            self.run([PY,"-I","-B","-c",code,str(new),str(self.normal),plan["pending"]["request_id"]],expected=75)
+            need(journal.read_bytes()==saved_intent and (self.state/"resource-registration-index.json").read_bytes()==saved_index
+                 and self.rows()==rows and not (self.state/"resource-parked"/(partial+".json")).exists())
             self.stage="recover-closed"
             install.manage("upgrade-protected-compatible",self.manager,compatible_plan=planpath,
                 compatible_plan_sha=plandigest,compatible_phase="recover",confirm_recover=True)

@@ -830,6 +830,74 @@ def closed_state(route,root,lock,stable,login,home,p,progress):
     stable();return old,new,active
 
 
+def closed_registration_child(args):
+    """One registry-only recovery under the parent's exact CLOSED fences."""
+    generation,explicit_root,plan_path=map(Path,args[:3])
+    plan_sha,progress_sha,proof_raw=args[3:]
+    proof=json.loads(proof_raw);root=lock_proof_root(proof)
+    need(root==explicit_root and matches(HEX,plan_sha) and matches(HEX,progress_sha)
+         and generation.is_absolute() and generation.resolve(strict=True)==generation
+         and Path(__file__).resolve()==generation/"resource_compatible_upgrade.py"
+         and Path.cwd()==generation)
+    home=Path.home()
+    need(generation==home/".local/admission-versions"/generation.name and matches(GEN,generation.name))
+    sys.path.insert(0,str(generation))
+    gate,controller,borrowed=borrowed_locks(proof,home)
+    import resource_package as pkg
+    import resource_migration_route as route
+    login=route.safe_home(root.parent.parent,private=False)
+    need(home==route.safe_home(home,private=True) and home!=login and home not in login.parents
+         and not home.is_relative_to(login/".local/state") and not home.is_relative_to(root))
+    raw=private_file(root/PROGRESS,128*1024)
+    need(sha(raw)==progress_sha)
+    progress=pkg.strict_json(raw)
+    fields={"schema","plan_sha256","phase","new_generation","old_selector_hex","before","shim_links"}
+    need(type(progress) is dict and set(progress)==fields and type(progress["schema"]) is int
+         and progress["schema"]==1 and progress["phase"]=="RECOVERY_IN_PROGRESS"
+         and progress["plan_sha256"]==plan_sha and progress["new_generation"]==generation.name)
+    p=load_plan(plan_path,plan_sha,login,home)
+    pending=p["pending"];before=progress["before"]
+    need(p["schema"]==1 and pending is not None and type(before) is dict
+         and before.get("pending") is True and before.get("target_registered") is False)
+    root_pin=pin(root.lstat())[:4]
+    lock=os.fstat(proof["fds"][0])
+    selector=private_file(root/"selector.json",16384)
+    previous=pkg.strict_json(bytes.fromhex(progress["old_selector_hex"]))
+    need(previous["schema"]==1 and selector==canonical({**previous,"state":"CLOSED"}))
+
+    def pinned():
+        borrowed()
+        need(os.getppid()==proof["parent"] and pin(root.lstat())[:4]==root_pin
+             and private_file(root/"selector.json",16384)==selector
+             and private_file(root/PROGRESS,128*1024)==raw
+             and sha(private_file(plan_path,1024*1024))==plan_sha
+             and (home/".local/bin").resolve(strict=True)==generation)
+
+    old,new,_=closed_state(route,root,lock,pinned,login,home,p,progress)
+    need(new==generation and old!=new)
+    import resource_runtime as rt
+    import resource_park as park
+    from resource_delivery import _dispatch_digest
+    from resource_history_runtime import _migration_raw,closed_observation
+    from resource_protected import InstalledTransport
+    need(rt.INSTALLED and rt.H==home and Path(rt.__file__).resolve()==generation/"resource_runtime.py")
+    with closed_observation(root,home,generation,gate,controller,pinned,expect_history=False):
+        with park.tick_budget(seconds=15):
+            rt.activate_protected_fixture_observer()
+            t=rt.SOURCE_DELIVERY
+            need(type(t) is InstalledTransport and t.history_runtime is None and t.ctx is None and t.payload is None)
+            snapshot=_migration_raw(t)
+            need(group_digest(t.ad,snapshot)==before["groups"] and len(snapshot["tasks"])==before["native_count"]
+                 and pending["task_id"] in snapshot["tasks"])
+            whole=_dispatch_digest(snapshot);target=_dispatch_digest(snapshot["tasks"][pending["task_id"]])
+            authority=SimpleNamespace(check=pinned,task=pending["task_id"],journal_sha256=pending["journal_sha256"],
+                                      native_digest=whole,target_digest=target,raw=lambda:_migration_raw(t))
+            recovered=park._reconcile_registration_locked(pending["request_id"],gate,closed=authority)
+            need(recovered==pending["task_id"])
+        pinned()
+    print(recovered)
+
+
 def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confirm_recover=False):
     import resource_package as pkg
     import resource_migration_route as route
@@ -914,20 +982,29 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                 actor_state(login,p,new,False)
                 with manager_fence(home,budget=budget) as (check,gate_fd,controller_fd):
                     need(observe(route,home,new,helper,pending,None,root,fd,gate_fd,controller_fd)==progress["before"])
-                # Old start/controller fences released only while EX/CLOSED;
-                # the new normal reconciliation acquires its own Gate.
-                # Mark attempt first: a lost response never auto-retries.
-                progress["phase"]="RECOVERY_IN_PROGRESS";record(progress)
-                code="import sys,runpy; from pathlib import Path; g=Path(sys.argv.pop(1)); sys.path.insert(0,str(g)); sys.argv[0]=str(g/'resource_park.py'); runpy.run_path(sys.argv[0],run_name='__main__')"
-                result=subprocess.run([str(route.fixed_python()),"-I","-B","-c",code,str(new),
-                    "reconcile-registration",pending["request_id"]],env=env_for(route,home),stdin=subprocess.DEVNULL,
-                    cwd=new,capture_output=True,pass_fds=(fd,),timeout=90)
-                need(result.returncode==0 and result.stdout==pending["task_id"].encode()+b"\n" and not result.stderr)
-                with manager_fence(home,budget=budget) as (check,gate_fd,controller_fd):
+                    check();stable()
+                    # An uncertain outcome leaves CLOSED, with no automatic
+                    # replay. Start/controller and worker fences never drop.
+                    progress["phase"]="RECOVERY_IN_PROGRESS";record(progress)
+                    progress_raw=canonical(progress)
+                    need(private_file(progress_path,128*1024)==progress_raw)
+                    proof=lock_witness(root,home,fd,gate_fd,controller_fd)
+                    try:
+                        result=subprocess.run([str(route.fixed_python()),"-I","-B",str(new/"resource_compatible_upgrade.py"),
+                            "--recover-registration-closed",str(new),str(root),str(plan_path),plan_sha,sha(progress_raw),
+                            canonical(proof).decode("ascii")],env=env_for(route,home),stdin=subprocess.DEVNULL,
+                            cwd=new,capture_output=True,pass_fds=(fd,gate_fd,controller_fd),timeout=90)
+                    finally:
+                        check();stable()
+                    need(result.returncode==0 and result.stdout==pending["task_id"].encode()+b"\n" and not result.stderr
+                         and private_file(progress_path,128*1024)==progress_raw)
                     after=observe(route,home,new,helper,None,pending["task_id"],root,fd,gate_fd,controller_fd);before=progress["before"]
                     need(all(after[k]==before[k] for k in ("native","native_count","manager","groups","histories","registry"))
                          and after["record_count"]==before["record_count"]+1 and not after["pending"] and after["target_registered"])
+                    check();stable()
+                    _,_,verified=closed_state(route,root,lock,stable,login,home,p,progress);need(verified==active)
                     progress["phase"]="RECOVERED_CLOSED";progress["recovered"]=after;record(progress)
+                    need(private_file(progress_path,128*1024)==canonical(progress))
                 print("RECOVERED_CLOSED; dispatcher remains held");return
             need(not confirm_recover and ((pending is None and progress["phase"]==("HISTORY_READY_CLOSED" if p["schema"]==2 else "READY_CLOSED")) or
                  (pending is not None and progress["phase"]=="RECOVERED_CLOSED")))
@@ -980,7 +1057,9 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
 if __name__=="__main__":
     try:
         need(sys.flags.isolated and sys.dont_write_bytecode)
-        if sys.argv[1:2]==["--history"]:
+        if sys.argv[1:2]==["--recover-registration-closed"]:
+            need(len(sys.argv)==8);closed_registration_child(sys.argv[2:])
+        elif sys.argv[1:2]==["--history"]:
             need(len(sys.argv)==9);history_child(sys.argv[2:])
         else:
             need(sys.argv[1:2] in (["--probe"],["--probe-history-old"]) and len(sys.argv)==(8 if sys.argv[1]=="--probe-history-old" else 7))

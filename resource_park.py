@@ -241,87 +241,134 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  except OSError:pass # durable record already exists; retry same request ID if acknowledgment lost
  return i
 
+def _registration_recovery_available(request_id):
+ return rt.INSTALLED and rt.SOURCE_DELIVERY is not None and isinstance(request_id,str) and _INDEX_REQUEST.fullmatch(request_id)
+
 def reconcile_registration(request_id):
  # Explicit operator action, not an automatic recovery or a second submit.
- # Only an already sealed/bound, never-released protected stash is eligible.
- # This same gate excludes normal registry writers and worker authorization.
- from resource_payload import _strict_json
- transport=rt.SOURCE_DELIVERY
- if (not rt.INSTALLED or transport is None or not isinstance(request_id,str)
-     or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',request_id)):
+ if not _registration_recovery_available(request_id):
   raise rt.Deferred('protected registration recovery unavailable')
  try:
   with rt.Gate(wait=30) as gate,tick_budget(seconds=15):
-   rt.ensure_current_config()
-   if journal_exists():raise rt.Deferred('interrupted reconciliation')
-   rt.check_emergency()
-   def private(path,limit=1024*1024):
-    return _strict_json(transport.endpoint.private(path,limit))
-   owned=registration_identity(REGISTRATION.lstat())
-   intent=private(REGISTRATION,4096)
-   expected={'phase','token','class','group','created','payload_hash','request_id'}
-   if (type(intent) is not dict or set(intent)!=expected or intent['phase']!='registering'
-       or not isinstance(intent['token'],str) or not re.fullmatch('[0-9a-f]{32}',intent['token'])
-       or intent['class'] not in ad.DURABLE or intent['group']!=ad.GROUP[intent['class']]
-       or type(intent['created']) not in (int,float) or not math.isfinite(intent['created'])
-       or intent['created']<=0 or intent['created']>time.time()
-       or any(type(intent[k]) is not str or not re.fullmatch('[0-9a-f]{64}',intent[k])
-              for k in ('payload_hash','request_id'))):
-    raise rt.Deferred('invalid registration intent')
-   records=_read_records(private)
-   expected_index=_validate_index(registration_index(records))
-   index=_read_index(expected_index,recovery=True)
-   with transport.dispatch_read_scope(gate):
-    i,rec,raw=transport.registration_recovery_proof(intent,request_id,records)
-    # Only the candidate's own write may be missing from the index.
-    # An index-only entry implies record loss, not a possible write order.
-    # Never repair an unrelated index discrepancy or replace any record.
-    previous=records.get(i)
-    if previous is not None:
-     if (set(previous)!=set(rec) or any(type(previous[k]) is not type(rec[k]) or previous[k]!=rec[k]
-                     for k in rec if k!='created')
-          or type(previous['created']) not in (int,float) or not math.isfinite(previous['created'])
-          or not intent['created']<=previous['created']<=time.time()):
-      raise rt.Deferred('registration record changed')
-     rec=previous
-    others={k:v for k,v in records.items() if k!=i}
-    candidate={**others,i:rec}
-    def exact(a,b):return json.dumps(a,sort_keys=True,allow_nan=False)==json.dumps(b,sort_keys=True,allow_nan=False)
-    previous_index=_validate_index(registration_index(others))
-    candidate_index=_validate_index(registration_index(candidate))
-    if (not _exact_index(index,previous_index) and
-        (previous is None or not _exact_index(index,candidate_index))):
-     raise rt.Deferred('registration index changed')
-    if sum(r['phase']=='parked' for r in others.values())>=MAX_PARKED:
-     raise rt.Deferred('parked capacity reached')
-    transport._reconfirm_dispatch()
-    def unchanged():
-     rt.ensure_current_config()
-     fresh=transport.raw()
-     if (registration_identity(REGISTRATION.lstat())!=owned or private(REGISTRATION,4096)!=intent
-         or fresh['tasks'].get(i)!=raw or journal_exists()
-         or transport.token_inventory(fresh).get(intent['token'])!=[(i,rec['task_created_at'],True)]):
-      raise rt.Deferred('registration recovery evidence changed')
-     rt.check_emergency()
-     transport.assert_unreleased_registration(intent['token'])
-    unchanged()
-    if previous is None:save(i,rec)
-    # Existing record may reflect an interrupted directory fsync.
-    rt.sync_directory(ROOT)
-    if not _exact_index(index,candidate_index):rt.write_lease(INDEX,candidate_index)
-    sync_state()
-    if not exact(_read_records(private),candidate) or not _exact_index(_read_index(candidate_index,recovery=True),candidate_index):
-     raise rt.Deferred('registration recovery verification failed')
-    transport._reconfirm_dispatch()
-    unchanged()
-    # Only now can the existing dispatcher observe a normal parked record.
-    REGISTRATION.unlink()
-    try:sync_state()
-    except OSError:pass # durable registry/index, possible reboot re-fence
-    return i
+   return _reconcile_registration_locked(request_id,gate)
  except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,TickExpired,subprocess.SubprocessError):
   # Do not surface raw native rows, payloads or exceptions.
   raise rt.Deferred('protected registration recovery held') from None
+
+def _reconcile_registration_locked(request_id,gate,*,closed=None):
+ # Recovery can only record an already sealed, bound, never-released stash.
+ # The installed compatible child verifies its borrowed gate and extra
+ # authority before calling this helper. Never reacquire or unlock that OFD.
+ from resource_payload import _strict_json
+ from resource_delivery import _dispatch_digest
+ transport=rt.SOURCE_DELIVERY
+ if (not _registration_recovery_available(request_id) or gate.fd is None
+     or (closed and (getattr(transport,'history_runtime',None) is not None or transport.ctx is not None
+                     or transport.payload is not None))):
+  raise rt.Deferred('protected registration recovery unavailable')
+ def fence():
+  if closed:
+   closed.check()
+   rt.check_emergency()
+   if rt.lease_names():raise rt.Deferred('closed recovery lease changed')
+ def read_native():
+  return closed.raw() if closed else transport.raw()
+ fence()
+ rt.ensure_current_config()
+ if journal_exists():raise rt.Deferred('interrupted reconciliation')
+ rt.check_emergency()
+ def private(path,limit=1024*1024):
+  return _strict_json(transport.endpoint.private(path,limit))
+ owned=registration_identity(REGISTRATION.lstat())
+ def intent_bytes():
+  data=transport.endpoint.private(REGISTRATION,4096)
+  if closed and hashlib.sha256(data).hexdigest()!=closed.journal_sha256:
+   raise rt.Deferred('registration intent changed')
+  return data
+ intent=_strict_json(intent_bytes())
+ expected={'phase','token','class','group','created','payload_hash','request_id'}
+ if (type(intent) is not dict or set(intent)!=expected or intent['phase']!='registering'
+     or not isinstance(intent['token'],str) or not re.fullmatch('[0-9a-f]{32}',intent['token'])
+     or intent['class'] not in ad.DURABLE or intent['group']!=ad.GROUP[intent['class']]
+     or type(intent['created']) not in (int,float) or not math.isfinite(intent['created'])
+     or intent['created']<=0 or intent['created']>time.time()
+     or any(type(intent[k]) is not str or not re.fullmatch('[0-9a-f]{64}',intent[k])
+            for k in ('payload_hash','request_id'))):
+  raise rt.Deferred('invalid registration intent')
+ records=_read_records(private)
+ expected_index=_validate_index(registration_index(records))
+ index=_read_index(expected_index,recovery=True)
+ with transport.dispatch_read_scope(gate):
+  i,rec,raw=transport.registration_recovery_proof(intent,request_id,records)
+  if closed and (i!=closed.task or i in records
+                 or _dispatch_digest(raw)!=closed.target_digest):
+   raise rt.Deferred('closed recovery task changed')
+  # Only the candidate's own write may be missing from the index.
+  # An index-only entry implies record loss, not a possible write order.
+  # Never repair an unrelated index discrepancy or replace any record.
+  previous=records.get(i)
+  if previous is not None:
+   if (set(previous)!=set(rec) or any(type(previous[k]) is not type(rec[k]) or previous[k]!=rec[k]
+                   for k in rec if k!='created')
+        or type(previous['created']) not in (int,float) or not math.isfinite(previous['created'])
+        or not intent['created']<=previous['created']<=time.time()):
+    raise rt.Deferred('registration record changed')
+   rec=previous
+  others={k:v for k,v in records.items() if k!=i}
+  candidate={**others,i:rec}
+  def exact(a,b):return json.dumps(a,sort_keys=True,allow_nan=False)==json.dumps(b,sort_keys=True,allow_nan=False)
+  previous_index=_validate_index(registration_index(others))
+  candidate_index=_validate_index(registration_index(candidate))
+  if (not _exact_index(index,previous_index) and
+      (previous is None or not _exact_index(index,candidate_index))):
+   raise rt.Deferred('registration index changed')
+  if sum(r['phase']=='parked' for r in others.values())>=MAX_PARKED:
+   raise rt.Deferred('parked capacity reached')
+  transport._reconfirm_dispatch()
+  def unchanged():
+   fence()
+   rt.ensure_current_config()
+   fresh=read_native()
+   if (registration_identity(REGISTRATION.lstat())!=owned or _strict_json(intent_bytes())!=intent
+       or (closed and _dispatch_digest(fresh)!=closed.native_digest)
+       or fresh['tasks'].get(i)!=raw or journal_exists()
+       or transport.token_inventory(fresh).get(intent['token'])!=[(i,rec['task_created_at'],True)]):
+    raise rt.Deferred('registration recovery evidence changed')
+   rt.check_emergency()
+   transport.assert_unreleased_registration(intent['token'])
+  unchanged()
+  if previous is None:
+   fence()
+   save(i,rec)
+  # Existing record may reflect an interrupted directory fsync.
+  rt.sync_directory(ROOT)
+  if not _exact_index(index,candidate_index):
+   if closed:
+    unchanged()
+    if not exact(_read_records(private),candidate) or not _exact_index(_read_index(expected_index,recovery=True),index):
+     raise rt.Deferred('closed recovery registry changed')
+    fence()
+   rt.write_lease(INDEX,candidate_index)
+  sync_state()
+  if not exact(_read_records(private),candidate) or not _exact_index(_read_index(candidate_index,recovery=True),candidate_index):
+   raise rt.Deferred('registration recovery verification failed')
+  transport._reconfirm_dispatch()
+  unchanged()
+  # Only now can the existing dispatcher observe a normal parked record.
+  fence()
+  REGISTRATION.unlink()
+  if closed:
+   sync_state()
+   fence()
+   if (markers.present(REGISTRATION) or _dispatch_digest(read_native())!=closed.native_digest
+       or not exact(_read_records(private),candidate)
+       or not _exact_index(_read_index(candidate_index,recovery=True),candidate_index)):
+    raise rt.Deferred('closed recovery verification failed')
+   transport.assert_unreleased_registration(intent['token'])
+  else:
+   try:sync_state()
+   except OSError:pass # durable registry/index, possible reboot re-fence
+  return i
 
 def intake_enabled():
  # Deliberate freeze returns ordinary submissions to the old route. Unknown

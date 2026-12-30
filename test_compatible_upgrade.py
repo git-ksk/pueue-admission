@@ -141,6 +141,22 @@ class BorrowedLockTests(unittest.TestCase):
             self.assertNotEqual(self.child(bad,fds=(wrong,*self.fds[1:])).returncode,0)
         finally:os.close(wrong)
 
+    def test_closed_writer_cli_rejects_missing_or_foreign_authority_in_real_child(self):
+        self.lock_all();proof=self.witness()
+        generation=Path(update.__file__).resolve().parent
+        alternate=self.root.parent.parent/"foreign"/".local"/self.root.name
+        alternate.mkdir(parents=True,mode=0o700)
+        for root,witness,fds in ((alternate,proof,self.fds),(self.root,{**proof,"parent":os.getpid()+1},self.fds),
+                                 (self.root,proof,())):
+            with self.subTest(root=root,fds=fds):
+                r=subprocess.run([sys.executable,"-I","-B",str(generation/"resource_compatible_upgrade.py"),
+                    "--recover-registration-closed",str(generation),str(root),str(root/"plan.json"),
+                    "a"*64,"b"*64,json.dumps(witness)],cwd=generation,pass_fds=tuple(fds),
+                    capture_output=True,stdin=subprocess.DEVNULL,timeout=5)
+                self.assertEqual((r.returncode,r.stdout,r.stderr),(75,b"",b"HOLD: compatible update observation unavailable\n"))
+                self.assertFalse((root/update.PROGRESS).exists())
+        self.assert_exclusive()
+
     def test_standalone_old_probe_argv_no_authority_is_held(self):
         r=subprocess.run([sys.executable,"-I","-B",str(Path(update.__file__)),
                           "--probe","/missing","/missing","null",""],
@@ -262,8 +278,14 @@ class UpgradeTests(unittest.TestCase):
         # Must not activate a still-pending registry.
         with self.assertRaises(ValueError):self.phase("finalize")
         def recover(argv,**kw):
-            self.assertEqual(argv[-2:],["reconcile-registration","fixture-new-pending"])
-            self.assertIn("-I",argv);self.assertIn("-B",argv)
+            self.assertEqual(argv[1:-1],["-I","-B",str(new/"resource_compatible_upgrade.py"),
+                "--recover-registration-closed",str(new),str(self.routes),str(self.plan_path),
+                self.plan_sha,update.sha(self.progress.read_bytes())])
+            proof=json.loads(argv[-1])
+            self.assertEqual(tuple(proof["fds"]),kw["pass_fds"])
+            self.assertEqual(update.lock_witness(self.routes,self.manager,*kw["pass_fds"]),proof)
+            for path,fd,pin in zip(update.lock_paths(self.routes,self.manager),kw["pass_fds"],proof["pins"]):
+                update.inherited_exclusive(path,fd,tuple(pin))
             self.assertEqual(json.loads(self.selector.read_bytes())["state"],"CLOSED")
             self.assertEqual(json.loads(self.progress.read_bytes())["phase"],"RECOVERY_IN_PROGRESS")
             self.recovered=True
