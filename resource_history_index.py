@@ -25,6 +25,14 @@ SHARD_LIMIT = 2 * 1024 * 1024
 SHARD_ENTRIES = 2048
 BUCKETS = 256
 HOT_LIMIT = 256
+# Conservative absolute encoded terminal-record bound. Each HOT token in a
+# C-enabled shard reserves this entire future record capacity before intake.
+TERMINAL_RECORD_LIMIT = 4096
+TERMINAL_FACT_LIMIT = 1536
+PROJECTION_DAYS = 15
+PROJECTION_DAY_ROWS = 1024
+PROJECTION_DAY_BYTES = 512 * 1024
+PROJECTION_RETENTION = 14 * 86400
 MAX_SEQ = 2**63 - 1
 ROOT = "root.json"
 ANCHOR = "current-anchor.json"
@@ -143,11 +151,55 @@ def _archive(value, token, state):
           and _hex(value["proof_sha256"], _HEX64))
 
 
+def _finite_time(value):
+    return type(value) in (int,float) and 0 < value < 253402300800 and math.isfinite(value)
+
+
+def _terminal_facts(value, binding, terminal, state):
+    """Typed sanitized C fact, independent of payload/argv/native authority."""
+    _need(_shape(value, ("schema", "proof_kind", "group", "telemetry"))
+          and type(value["schema"]) is int and value["schema"] == 1
+          and value["group"] in ("cloud-review", "unit", "heavy", "default", "opportunistic", "build"))
+    kind=value["proof_kind"];fact=value["telemetry"]
+    if state=="ABORTED":
+        _need(kind=="ABORTED" and terminal is None and fact is None)
+    else:
+        _need(state=="ARCHIVED" and kind in ("STARTED_EXIT", "VERIFIED_NO_START"))
+        _terminal(terminal,binding)
+        _need(_shape(fact, ("task_id","key","created","kind","repo_hash","command_hash",
+                            "enqueued","started","ended","result","exit_code","registry_created"))
+              and fact["task_id"]==binding["task_id"]
+              and fact["key"]==_sha((binding["task_id"]+"|"+binding["created_at"]).encode())
+              and _finite_time(fact["created"]) and _finite_time(fact["ended"])
+              and datetime.fromisoformat(binding["created_at"].replace("Z","+00:00")).timestamp()==fact["created"]
+              and fact["kind"] in ("review","unit","build","heavy","emulator","simulator","deploy","parallel")
+              and all(_hex(fact[k],_HEX64) for k in ("repo_hash","command_hash"))
+              and all(fact[k] is None or _finite_time(fact[k]) for k in ("enqueued","started","registry_created"))
+              and fact["ended"]>=fact["created"])
+        for prior,later in ((fact["created"],fact["enqueued"]),(fact["enqueued"],fact["started"]),
+                            (fact["enqueued"],fact["ended"]),(fact["started"],fact["ended"])):
+            _need(prior is None or later is None or prior<=later)
+        wrapper=terminal["wrapper_result"]
+        expected=wrapper if wrapper in ("Success","Failed","Killed","DependencyFailed") else "Other"
+        _need(fact["result"]==expected and fact["exit_code"]==terminal["wrapper_code"]
+              and (_integer(fact["exit_code"],-(2**31),2**31-1) if wrapper=="Failed" else fact["exit_code"] is None))
+        if kind=="STARTED_EXIT":
+            _need(terminal["payload_state"]=="EXIT_OBSERVED" and fact["enqueued"] is not None and fact["started"] is not None
+                  and fact["started"]>=fact["created"])
+        else:
+            _need(wrapper in ("DependencyFailed","FailedToSpawn") and terminal["payload_state"]=="UNKNOWN"
+                  and fact["started"] is None)
+    _need(len(_canonical(value))<=TERMINAL_FACT_LIMIT)
+
+
 def _token_entry(value, token, scope, identity_ref):
     fields = ("alias", "contract", "key_ref", "key_proof", "state", "binding", "terminal", "archive")
     _need(type(value) is dict)
     if value.get("state") == "ARCHIVED":
         fields += ("native_presence", "native_row_proof", "projected_fingerprint", "manager_config", "policy")
+    if "terminal_facts" in value:
+        _need(value.get("state") in ("ARCHIVED","ABORTED"))
+        fields += ("terminal_facts",)
     _need(_shape(value, fields)
           and _hex(token, _HEX32) and _hex(value["alias"], _HEX64) and _hex(value["contract"], _HEX64)
           and _hex(value["key_proof"], _HEX64) and value["state"] in ("HOT", "ARCHIVED", "ABORTED"))
@@ -167,6 +219,9 @@ def _token_entry(value, token, scope, identity_ref):
         _terminal(value["terminal"], binding)
     else:
         _need(value["terminal"] is None)
+    if "terminal_facts" in value:
+        _terminal_facts(value["terminal_facts"],binding,value["terminal"],value["state"])
+        _need(len(_canonical(value))<=TERMINAL_RECORD_LIMIT)
 
 
 def _alias_entry(value):
@@ -202,9 +257,46 @@ def runtime_projection(pairs):
     return {"count": len(pairs), "digest": projection_digest(pairs)}
 
 
+_RUNTIME_BASE=("pair_count","native_count","cold","hot","policy","endpoint_config","pending_token","raw","raw_pending","cold_registry_max_created")
+_RUNTIME_C=("retirement","projection","removed_count","aborted_count")
+
+
+def _c_enabled(value):
+    return type(value) is dict and set(value)==set(_RUNTIME_BASE+_RUNTIME_C)
+
+
+def _projection(value):
+    # Serialized C2 compact root. Real bucket custody remains a separate
+    # gate-held proof, not implied by these bounded descriptors.
+    _need(_shape(value,("latest","days","watermark","omitted_max")) and _finite_time(value["watermark"]))
+    latest=value["latest"];days=value["days"];maximum=value["omitted_max"]
+    _need(type(latest) is list and len(latest)<=8 and type(days) is list and len(days)<=PROJECTION_DAYS
+          and (maximum is None or _finite_time(maximum) and maximum<value["watermark"]-PROJECTION_RETENTION))
+    for v in latest:
+        _need(type(v) is list and len(v)==2 and _finite_time(v[0]) and _integer(v[1],0,10**20-1))
+    _need(latest==sorted(latest) and len({v[1] for v in latest})==len(latest))
+    for d in days:
+        _need(_shape(d,("day","count","size","digest","max_end")) and _integer(d["day"])
+              and _integer(d["count"],1,PROJECTION_DAY_ROWS) and _integer(d["size"],1,PROJECTION_DAY_BYTES)
+              and _hex(d["digest"],_HEX64) and _finite_time(d["max_end"])
+              and int(d["max_end"]//86400)==d["day"]
+              and value["watermark"]-PROJECTION_RETENTION<=d["max_end"]<=value["watermark"])
+    _need([d["day"] for d in days]==sorted({d["day"] for d in days}))
+
+
+def _retirement_marker(value):
+    if value is None:return
+    _need(_shape(value,("schema","kind","phase","token","plan_sha256","prior_seq"))
+          and type(value["schema"]) is int and value["schema"]==1
+          and value["kind"] in ("archive","remove")
+          and value["phase"] in ("prepared","archive_committed")
+          and (value["kind"]=="archive" or value["phase"]=="prepared")
+          and _hex(value["token"],_HEX32) and _hex(value["plan_sha256"],_HEX64)
+          and _integer(value["prior_seq"],0,MAX_SEQ-1))
+
+
 def _runtime_fields(value):
-    _need(_shape(value, ("pair_count", "native_count", "cold", "hot", "policy",
-                         "endpoint_config", "pending_token", "raw", "raw_pending", "cold_registry_max_created"))
+    _need((_shape(value,_RUNTIME_BASE) or _c_enabled(value))
           and _integer(value["pair_count"]) and _integer(value["native_count"])
           and _hex(value["policy"], _HEX64) and _hex(value["endpoint_config"], _HEX64)
           and (value["pending_token"] is None or _hex(value["pending_token"], _HEX32))
@@ -214,7 +306,14 @@ def _runtime_fields(value):
     _need(maximum is None or (type(maximum) in (int,float) and 0<maximum<=1e20 and math.isfinite(maximum)))
     for name in ("hot", "cold", "raw"):
         _inventory_entry(value[name])
-    _need(maximum is None or value["cold"]["count"]>0)
+    if _c_enabled(value):
+        _retirement_marker(value["retirement"]);_projection(value["projection"])
+        _need(_integer(value["removed_count"]) and _integer(value["aborted_count"])
+              and value["pair_count"]==value["hot"]["count"]+value["cold"]["count"]+value["removed_count"]+value["aborted_count"]
+              and (value["retirement"] is None or (value["pending_token"] is None and value["raw_pending"] is None))
+              and (maximum is None or value["cold"]["count"]+value["removed_count"]>0))
+    else:
+        _need(maximum is None or value["cold"]["count"]>0)
     _need(value["hot"]["count"] <= HOT_LIMIT
           and value["hot"]["count"] + value["cold"]["count"] <= value["pair_count"]
           and value["hot"]["count"] - int(value["pending_token"] is not None) + value["cold"]["count"]
@@ -222,11 +321,14 @@ def _runtime_fields(value):
 
 
 def _manifest(value, scope, generation, tail, pair_count, projection=None):
-    _need(_shape(value, ("schema", "source_schema", "source_version", "source_revision", "deployment",
-                         "config_digest", "pairs", "projection_sha256", "inventory", "generation", "native_tail"))
-          and type(value["schema"]) is int and value["schema"] == 1
-          and type(value["source_schema"]) is int and value["source_schema"] == 4
-          and value["source_version"] == "0.1.5" and _hex(value["source_revision"], _REV)
+    fields=("schema","source_schema","source_version","source_revision","deployment","config_digest","pairs",
+            "projection_sha256","inventory","generation","native_tail")
+    fresh=type(value) is dict and type(value.get("schema")) is int and value["schema"]==2
+    _need(_shape(value,fields+("kind",) if fresh else fields)
+          and type(value["schema"]) is int and value["schema"]==(2 if fresh else 1)
+          and (not fresh or value["kind"]=="fresh")
+          and type(value["source_schema"]) is int and value["source_schema"]==4
+          and value["source_version"]==("0.1.6" if fresh else "0.1.5") and _hex(value["source_revision"], _REV)
           and value["deployment"] == scope["deployment"] and _hex(value["config_digest"], _HEX64)
           and _integer(value["pairs"]) and value["pairs"] == pair_count and _hex(value["projection_sha256"], _HEX64)
           and _shape(value["inventory"], ("native", "registry", "manager", "lineage")))
@@ -237,6 +339,8 @@ def _manifest(value, scope, generation, tail, pair_count, projection=None):
     _need(value["inventory"]["manager"]["count"] == pair_count
           and (value["inventory"]["native"]["count"] == 0) == (tail is None)
           and value["inventory"]["lineage"]["count"] >= 1)
+    if fresh:
+        _need(pair_count==0 and tail is None and all(value["inventory"][k]["count"]==0 for k in ("native","registry","manager")))
     if projection is not None:
         _need(value["projection_sha256"] == projection)
 
@@ -387,11 +491,14 @@ class HistoryIndex:
         if runtime is not None:
             _need(root["migration_pairs"] <= count <= root["migration_pairs"] + root["seq"]
                   and (runtime["native_count"] == 0) == (root["native_tail"] is None))
+            if _c_enabled(runtime) and runtime["retirement"] is not None:
+                marker=runtime["retirement"]
+                _need(root["seq"]==marker["prior_seq"]+(2 if marker["phase"]=="archive_committed" else 1))
 
     def _anchor_value(self, root, raw):
         return {"schema": 1, "scope": self.scope, "epoch": root["epoch"], "seq": root["seq"], "root_sha256": _sha(raw)}
 
-    def _load(self, fd, afd, *, allow_intent=False):
+    def _load(self, fd, afd, *, allow_intent=False, allow_retirement=False):
         if not allow_intent:
             _need(_absent(afd, INTENT))
         raw_a, pin_a = _read(afd, ANCHOR, ANCHOR_LIMIT)
@@ -406,6 +513,9 @@ class HistoryIndex:
         raw, pin = _read(fd, ROOT, ROOT_LIMIT)
         root = self._decode(ROOT, epoch, raw)
         self._root_schema(root)
+        runtime=root.get("runtime")
+        if _c_enabled(runtime) and not allow_retirement:
+            _need(runtime["retirement"] is None)
         _need(anchor == self._anchor_value(root, raw))
         _same_file(fd, ROOT, pin); _same_file(afd, ANCHOR, pin_a)
         if not allow_intent:
@@ -415,8 +525,8 @@ class HistoryIndex:
     def _witness(self, root, root_read):
         return RootWitness(root["epoch"], root["seq"], _sha(root_read[0]))
 
-    def _recheck(self, fd, afd, snapshot, pins=(), *, allow_intent=False):
-        _need(self._load(fd, afd, allow_intent=allow_intent) == snapshot)
+    def _recheck(self, fd, afd, snapshot, pins=(), *, allow_intent=False, allow_retirement=False):
+        _need(self._load(fd, afd, allow_intent=allow_intent, allow_retirement=allow_retirement) == snapshot)
         for bucket, pin in pins:
             _same_file(fd, _shard_name(bucket), pin)
         _same_file(fd, ROOT, snapshot[1][1]); _same_file(afd, ANCHOR, snapshot[2][1])
@@ -433,6 +543,17 @@ class HistoryIndex:
             else:
                 _token_entry(value, token, self.scope, self.identity_ref)
                 self._check_generation(value, generation)
+
+    def _terminal_capacity(self, name, epoch, data):
+        # Reserve the maximum eventual terminal entry for EVERY HOT token in
+        # this shard, not merely the newly inserted one. This bounds skew and
+        # prevents an otherwise admissible registration from becoming forever
+        # unretirable because the terminal receipt is larger than the intent.
+        raw=self._encode(name,epoch,data,SHARD_LIMIT)
+        reserve=sum(TERMINAL_RECORD_LIMIT-len(_canonical(v))
+                    for k,v in data.items() if k.startswith("token:") and v["state"]=="HOT")
+        _need(reserve>=0 and all(len(_canonical(v))<=TERMINAL_RECORD_LIMIT for k,v in data.items() if k.startswith("token:"))
+              and len(raw)+reserve<=SHARD_LIMIT)
 
     def _shard(self, fd, root, bucket):
         name = _shard_name(bucket)
@@ -525,9 +646,18 @@ class HistoryIndex:
                     "manifest_sha256": _sha(raw_manifest), "migration_pairs": len(pairs),
                     "config_digest": migration_manifest["config_digest"], "generation": generation, "native_tail": native_tail,
                     "shards": [{"digest": _sha(raw), "count": len(data)} for raw, data in zip(raw_shards, shards)]}
+            if migration_manifest["schema"]==2:
+                _need(_c_enabled(runtime) and runtime["projection"]["latest"]==[] and runtime["projection"]["days"]==[]
+                      and runtime["projection"]["omitted_max"] is None)
             if runtime is not None:
                 runtime = copy.deepcopy(runtime)
                 _runtime_fields(runtime)
+                if _c_enabled(runtime):
+                    _need(runtime["retirement"] is None
+                          and runtime["removed_count"]==sum(r["state"]=="ARCHIVED" and r["native_presence"]=="REMOVED" for _,r in pairs)
+                          and runtime["aborted_count"]==sum(r["state"]=="ABORTED" for _,r in pairs)
+                          and all(r["state"]=="HOT" or "terminal_facts" in r for _,r in pairs))
+                    for bucket,data in enumerate(shards):self._terminal_capacity(_shard_name(bucket),epoch,data)
                 _need(runtime["pair_count"] == len(pairs)
                       and runtime["native_count"] == migration_manifest["inventory"]["native"]["count"]
                       and runtime["pending_token"] is None and runtime["raw_pending"] is None
@@ -653,6 +783,11 @@ class HistoryIndex:
         else:
             hot = [(t, r) for t, r in pairs if r["state"] == "HOT"]
             pending = [t for t, r in hot if r["binding"] is None]
+            if _c_enabled(runtime):
+                _need(runtime["retirement"] is None
+                      and runtime["removed_count"]==sum(r["state"]=="ARCHIVED" and r["native_presence"]=="REMOVED" for _,r in pairs)
+                      and runtime["aborted_count"]==sum(r["state"]=="ABORTED" for _,r in pairs)
+                      and all(r["state"]=="HOT" or "terminal_facts" in r for _,r in pairs))
             _need(len(pairs) == runtime["pair_count"] and runtime["hot"] == runtime_projection(hot)
                   and pending == ([] if runtime["pending_token"] is None else [runtime["pending_token"]])
                   and runtime["cold"]["count"] == sum(r["state"] == "ARCHIVED" and r["native_presence"] == "RETAINED" for _, r in pairs))
@@ -733,6 +868,9 @@ class HistoryIndex:
                     "task_id": "9"*20, "created_at": "9999-12-31T23:59:59.999999999+23:59",
                     "config_digest": runtime["endpoint_config"]}
                 self._encode(_shard_name(bucket), root["epoch"], hypothetical, SHARD_LIMIT)
+                if _c_enabled(runtime):
+                    for changed_bucket,(data,_) in loaded.items():
+                        self._terminal_capacity(_shard_name(changed_bucket),root["epoch"],data)
             return self._commit_changes(fd, afd, snap, new_root, loaded, "insert_pair",check_only=check_only)
 
     def bind_pair(self, expected_root, token, record, binding, hot_pairs):
@@ -758,6 +896,7 @@ class HistoryIndex:
             bound = {**record, "binding": binding}
             _token_entry(bound, token, self.scope, self.identity_ref)
             bucket = int(token[:2], 16); loaded[bucket][0]["token:" + token] = bound
+            if _c_enabled(runtime):self._terminal_capacity(_shard_name(bucket),root["epoch"],loaded[bucket][0])
             new_root = copy.deepcopy(root); new_root["seq"] += 1
             new_root["native_tail"] = {**{k: binding[k] for k in ("task_id", "created_at", "queue", "config_digest")},
                                        "kind": "protected", "identity": token}
