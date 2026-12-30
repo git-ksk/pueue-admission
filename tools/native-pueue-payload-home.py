@@ -202,6 +202,30 @@ class Fixture:
             self.cli("group","add",group,"--parallel",str(cap))
         self.cli("parallel","1")
         self.run([setup,"activate","--confirm-private","--client",self.client,"--daemon-pid",str(self.child.pid),"--enable-dispatch"])
+        self.stage="fresh-history-native-genesis"
+        generation=(self.manager/".local/bin").resolve()
+        code="""import os,sys
+from pathlib import Path
+g=Path(sys.argv[1]);sys.path.insert(0,str(g))
+import resource_package as pkg
+if pkg.verify_generation(g)["version"]=="0.1.6":
+    import resource_runtime as rt,resource_history_index as hi
+    rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY;h=t.history_runtime
+    assert t.endpoint.activation["schema"]==3 and h is not None
+    w,r=h.read_root();assert w.seq==0 and h.index.audit()==0 and t.raw()["tasks"]=={}
+    with h.index._dirs() as (fd,afd):
+        snapshot=h.index._load(fd,afd)
+        raw,_=hi._read(fd,hi.MANIFEST,hi.MANIFEST_LIMIT)
+        manifest=h.index._decode(hi.MANIFEST,w.epoch,raw)
+        assert hi._sha(raw)==r["manifest_sha256"] and manifest["schema"]==2 and manifest["kind"]=="fresh"
+        assert manifest["source_version"]=="0.1.6" and manifest["pairs"]==0 and manifest["native_tail"] is None
+    assert (rt.S/"resource-history-fresh-required-v1.json").is_file()
+    print("FRESH_HISTORY_GENESIS_OK")
+else:print("LEGACY_FIXTURE")
+"""
+        proof=self.run([PY,"-I","-B","-c",code,str(generation)],cwd=generation)
+        need(proof.strip() in (b"FRESH_HISTORY_GENESIS_OK",b"LEGACY_FIXTURE"))
+        fresh_history=proof.strip()==b"FRESH_HISTORY_GENESIS_OK"
         authority=self.q/"worker-authority.json";old=authority.read_bytes()
         stable={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.state/"resource-protected-delivery-v1.json",self.q/"queue.yml",self.manager/".config/pueue-admission/config.json",self.q/"custody/keys-v1.json")}
         self.stage="keyed-intake"
@@ -260,7 +284,7 @@ class Fixture:
         need(outcome.read_bytes()==proof)
         need(all(hashlib.sha256(p.read_bytes()).hexdigest()==v for p,v in stable.items()))
         self.stage="scan";self.stop();self.scan()
-        return {"installed_synthetic_account_fixture":True,"manager_identity_unchanged":True,"normal_home_child_exit":0,
+        return {"installed_synthetic_account_fixture":True,"fresh_authenticated_genesis":fresh_history,"manager_identity_unchanged":True,"normal_home_child_exit":0,
                 "private_default_child_exit":0,"same_id_once_after_restart":True,"changed_home_hold":True,
                 "unsafe_mode_hold":True,"ordinary_deploy_child_exit":0,"deploy_invalid_submission_no_add":True,
                 "deploy_guard_hold":True,"deploy_exclusivity_hold":True,"deploy_worker_home_drift_hold":True,
