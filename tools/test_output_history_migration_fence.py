@@ -314,6 +314,32 @@ class OutputHistoryMigrationFence(unittest.TestCase):
         # A newly eligible record is still classified at the fixed cutoff.
         self.assertEqual((proof["hot_count"],proof["cold_count"]),(1,0))
 
+    def test_preflight_archive_byte_floor_and_shard_count_before_write(self):
+        t=self.transport;self.clock+=15*86400
+        with rt.lock(self.state/'resource-park-controller.lock') as controller,rt.Gate(wait=1) as gate, \
+             upgrade.migration_output_fence(self.endpoint.root) as (output,_):
+            state_names=set(os.listdir(self.state));endpoint_names=set(os.listdir(self.endpoint.root))
+            def plan():
+                return history_runtime.migration_preflight(t,gate,controller,'b'*40,lambda:True,
+                    cutoff=self.clock,output_snapshot=lambda:upgrade.verify_output_quiescent(t,output))
+            for limit in ("SHARD_ENTRIES","SHARD_LIMIT"):
+                with patch.object(history_runtime.hi,limit,0),self.assertRaises(history_runtime.hi.HistoryHeld):
+                    plan()
+            with patch.object(history_runtime,"ARCHIVE_LIMIT",1),self.assertRaises(history_runtime.hi.HistoryHeld):
+                plan()
+            with patch.object(history_runtime.os,"statvfs",return_value=type("Full",(),{"f_bavail":0,"f_frsize":4096})()), \
+                 self.assertRaises(history_runtime.hi.HistoryHeld):
+                plan()
+            self.assertEqual(set(os.listdir(self.state)),state_names)
+            self.assertEqual(set(os.listdir(self.endpoint.root)),endpoint_names)
+            witness=plan()
+            self.assertEqual((witness["hot"],witness["archive"]),(0,1))
+            h,proof=history_runtime.migrate_shadow(t,gate,controller,'b'*40,lambda:True,
+                host_root=self.host,_clock=lambda:self.clock,output_check=output,preflight=witness)
+        self.assertEqual(proof["cold_count"],1)
+        self.assertEqual(sum(p.stat().st_size for p in h.archive.iterdir()),witness["archive_bytes"])
+        self.assertEqual(sum(p.stat().st_size for p in h.index.index_root.glob("shard-*.json")),witness["shard_bytes"])
+
     def test_migration_hot_capacity_exact_boundary_once_and_old_unchanged(self):
         before=self.snapshot_output();native=copy.deepcopy(self.queue)
         with rt.lock(self.state/'resource-park-controller.lock') as controller,rt.Gate(wait=1) as gate, \

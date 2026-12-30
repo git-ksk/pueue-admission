@@ -790,6 +790,66 @@ def _migration_archive_names(indexes,exact,token,alias):
             "outcome":indexes["outcome"].get(token,())}
 
 
+def _migration_archive_size(lengths):
+    """Exact canonical JSON/base64 and AEAD framing size without loading bytes."""
+    _need(bool(lengths) and sum(lengths.values())<=ARCHIVE_LIMIT)
+    manifest=[[name,size,"0"*64] for name,size in sorted(lengths.items())]
+    empty={"manifest":manifest,"items":dict.fromkeys(lengths,"")}
+    plain=len(hi._canonical(empty))+sum(4*((size+2)//3) for size in lengths.values())
+    _need(plain<=ARCHIVE_LIMIT*2)
+    return plain+28  # 12-byte nonce + 16-byte authentication tag
+
+
+def _migration_archive_file_size(root,name,modes):
+    path=root/name
+    st=path.lstat()
+    _need(path.resolve(strict=True)==path and stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid()
+          and st.st_nlink==1 and stat.S_IMODE(st.st_mode) in modes and 0<=st.st_size<=ARCHIVE_LIMIT)
+    return st.st_size
+
+
+def _migration_disk_space(root,needed):
+    """Archive and shard byte floor; other files and filesystem overhead remain."""
+    usage=os.statvfs(root)
+    return 0<=needed<=usage.f_bavail*usage.f_frsize
+
+
+def _migration_archive_sources(t,old_names,old_history,old_diag,old_manager):
+    roots={"envelope":old_history,"diagnostic":old_diag,"manager":old_manager,
+           "waiting":t.rt.S/"resource-waiting","outcome":t.rt.S/"resource-outcomes"}
+    indexes={kind:_migration_name_index(old_names[roots[kind]],separator)
+             for kind,separator in (("envelope","."),("diagnostic","."),("outcome","-"))}
+    exact={kind:frozenset(old_names[roots[kind]]) for kind in ("envelope","manager","waiting")}
+    return roots,indexes,exact
+
+
+def _migration_shard_sizes(pairs,terminals,archives):
+    """Measure typed JSON with fixed-width placeholders, never sign/publish it."""
+    shards=[{} for _ in range(hi.BUCKETS)]
+    placeholder="0"*64
+    for token,record in pairs:
+        value=record
+        if terminals[token] is not None:
+            value={**record,"state":"ARCHIVED","terminal":terminals[token],"archive":{
+                "kind":"terminal","ref":token,"manifest_sha256":placeholder,
+                "bytes":archives[token],"proof_sha256":placeholder},
+                "native_presence":"RETAINED","native_row_proof":placeholder,
+                "projected_fingerprint":placeholder,"manager_config":placeholder,"policy":placeholder}
+        for key,entry in (("token:"+token,value),("alias:"+record["alias"],{"token":token,"contract":record["contract"]})):
+            _,_,bucket=hi._typed_key(key)
+            shard=shards[bucket]
+            _need(key not in shard and len(shard)<hi.SHARD_ENTRIES)
+            shard[key]=entry
+    sizes=[len(hi._canonical({"data":shard,"tag":placeholder})) for shard in shards]
+    _need(all(size<=hi.SHARD_LIMIT for size in sizes))
+    return sizes
+
+
+def _archive_modes(category):
+    return (0o400,0o600) if category in ("waiting","outcome") else (0o600,)
+
+
+
 def _sync_dir(path):
     with PrivateRecords(path)._directory() as fd:os.fsync(fd)
 
@@ -1032,18 +1092,34 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
     t._recheck_dispatch_keys(obs.evidence["custody"]);obs.check();t.rt.check_emergency()
     old_names={path:_file_names(path) for path in (old_history,old_diag,old_manager,old_registry,
                     t.rt.S/"resource-waiting",t.rt.S/"resource-outcomes")}
+    roots,indexes,exact=_migration_archive_sources(t,old_names,old_history,old_diag,old_manager)
+    archive_sizes={}
+    for token,record in old_pairs:
+        if terminals[token] is None:continue
+        ident=record["binding"]["task_id"]
+        filenames=_migration_archive_names(indexes,exact,token,record["alias"])
+        lengths={category+"/"+name:_migration_archive_file_size(roots[category],name,_archive_modes(category))
+                 for category,names in filenames.items() for name in names}
+        if ident in records:
+            lengths["registry/"+ident+".json"]=_migration_archive_file_size(old_registry,ident+".json",(0o600,))
+        lengths["native/row.json"]=len(hi._canonical(raw["tasks"][ident]))
+        archive_sizes[token]=_migration_archive_size(lengths)
+    archive_bytes=sum(archive_sizes.values())
+    shard_sizes=_migration_shard_sizes(old_pairs,terminals,archive_sizes)
+    shard_bytes=sum(shard_sizes)
+    _need(_migration_disk_space(t.endpoint.root,archive_bytes+shard_bytes))
     _need(output_snapshot()==output_digest and verify_source() is True)
-    plan={"cutoff":cutoff,"hot":len(hot),"archive":len(old_pairs)-len(hot),
+    plan={"cutoff":cutoff,"hot":len(hot),"archive":len(archive_sizes),"archive_bytes":archive_bytes,"shard_bytes":shard_bytes,
           "sha256":_manifest_digest(history.keys["mode"],"preflight",[
               source_revision,cutoff,obs.evidence["raw"].hex(),t.rt.CONFIG.identity_digest,
               t.policy_digest(),t.endpoint.config_digest,identity,generation,output_digest,
               sorted(records.items()),sorted(old_pairs),sorted(terminals.items()),hot_witness,
-              [sorted(names) for names in old_names.values()]])}
+              [sorted(names) for names in old_names.values()],sorted(archive_sizes.items()),shard_sizes])}
     return SimpleNamespace(plan=plan,t=t,history=history,identity=identity,generation=generation,
         old_pairs=old_pairs,old_names=old_names,old_history=old_history,old_diag=old_diag,
         old_manager=old_manager,old_registry=old_registry,records=records,registry_pin=registry_pin,
         raw=raw,obs=obs,protected=protected,terminals=terminals,hot=hot,hot_witness=hot_witness,
-        output_digest=output_digest,tail=tail,lock=lock)
+        output_digest=output_digest,tail=tail,lock=lock,archive_sources=(roots,indexes,exact),archive_sizes=archive_sizes)
 
 
 def migration_preflight(transport,gate,controller,source_revision,verify_source,*,cutoff,output_snapshot):
@@ -1088,11 +1164,7 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
     for name,data in _read_matching(old_history,lambda n:n==".identity-v4" or n.startswith(".generation-"),names=old_names[old_history]).items():
         _write(history.envelopes,name,data)
     _write(history.manager,delivery._MANAGER_IDENTITY,private_file(old_manager/delivery._MANAGER_IDENTITY,4096,0o600))
-    archive_roots={"envelope":old_history,"diagnostic":old_diag,"manager":old_manager,
-                   "waiting":t.rt.S/"resource-waiting","outcome":t.rt.S/"resource-outcomes"}
-    archive_index={kind:_migration_name_index(old_names[archive_roots[kind]],separator)
-                   for kind,separator in (("envelope","."),("diagnostic","."),("outcome","-"))}
-    archive_exact={kind:frozenset(old_names[archive_roots[kind]]) for kind in ("envelope","manager","waiting")}
+    archive_roots,archive_index,archive_exact=inputs.archive_sources
     out=[];cold_rows={};cold_ids=set();hot_tokens=set()
     for token,record in old_pairs:
         ident=record["binding"]["task_id"];bound=protected[ident]
@@ -1102,7 +1174,7 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
         files={}
         names=_migration_archive_names(archive_index,archive_exact,token,record["alias"])
         for category,filenames in names.items():
-            modes=(0o400,0o600) if category in ("waiting","outcome") else (0o600,)
+            modes=_archive_modes(category)
             files.update({category+"/"+name:data for name,data in _read_matching(
                 archive_roots[category],lambda _:True,modes=modes,names=filenames).items()})
         if ident in records:files["registry/"+ident+".json"]=private_file(old_registry/(ident+".json"),ARCHIVE_LIMIT,0o600)
@@ -1110,6 +1182,7 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
         # byte-for-byte in their old locations; no archive-before-remove needed.
         files["native/row.json"]=hi._canonical(raw["tasks"][ident])
         ar=_archive(history.archive,token,files,history.keys["archive"],[history.index.scope,identity,epoch])
+        _need(ar["bytes"]==inputs.archive_sizes[token])
         issuance=hc.ColdIssuance(_scope_tuple(history.index.scope),_ref_tuple(identity),epoch,
             record["alias"],record["contract"],hl.Binding(**record["binding"]),_ref_tuple(record["key_ref"]),
             record["key_proof"],bound.context.manager_config,bound.context.policy,obs.fingerprint(obs.state["tasks"][ident]),

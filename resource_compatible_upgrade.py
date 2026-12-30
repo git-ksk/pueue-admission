@@ -753,10 +753,10 @@ def env_for(route,home):
 
 
 def valid_history_plan(value):
-    return (type(value) is dict and set(value)=={"cutoff","hot","archive","sha256"}
+    return (type(value) is dict and set(value)=={"cutoff","hot","archive","archive_bytes","shard_bytes","sha256"}
             and type(value["cutoff"]) is int and 0<value["cutoff"]<=time.time()<2**53
             and matches(HEX,value["sha256"])
-            and all(type(value[k]) is int and value[k]>=0 for k in ("hot","archive")))
+            and all(type(value[k]) is int and value[k]>=0 for k in ("hot","archive","archive_bytes","shard_bytes")))
 
 
 def observe(route,home,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd,*,history=False,output_proof=None,preflight=None):
@@ -1008,6 +1008,12 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                     check();stable();route.verify_manager(home,old,selected)
                     need(private_file(root/"selector.json")==raw and load_plan(plan_path,plan_sha,login,home)==p)
                     actor_state(login,p,old,False)
+                    if history_plan is not None:
+                        # A fresh check at the actual switch boundary. The
+                        # child measured exact archive/shard bytes only; not a promise
+                        # that other copied files or filesystem overhead fit.
+                        disk=os.statvfs(home/".local/state/resource-protected-v1")
+                        need(history_plan["archive_bytes"]+history_plan["shard_bytes"]<=disk.f_bavail*disk.f_frsize)
                     closed={**selected,"state":"CLOSED"}
                     # No changed link/actor before durable CLOSED.
                     replace_file(root/"selector.json",canonical(closed),0o600)
