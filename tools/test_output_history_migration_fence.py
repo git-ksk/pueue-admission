@@ -301,6 +301,13 @@ class OutputHistoryMigrationFence(unittest.TestCase):
                 plan()
             witness=plan()
             self.assertEqual(witness,plan())
+            class PreviousTransport:
+                def __getattr__(self,name):
+                    if name=="manager_root":raise AttributeError(name)
+                    return getattr(t,name)
+            self.assertEqual(witness,history_runtime.migration_preflight(
+                PreviousTransport(),gate,controller,'b'*40,lambda:True,
+                cutoff=self.clock,output_snapshot=lambda:upgrade.verify_output_quiescent(t,output)))
             self.assertEqual((witness["hot"],witness["archive"]),(1,0))
             for prior,now in (({**witness,"sha256":"a"*64},self.clock),(witness,self.clock-1)):
                 with self.assertRaises(history_runtime.hi.HistoryHeld):

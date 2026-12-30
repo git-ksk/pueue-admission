@@ -1196,7 +1196,10 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
     raw=_migration_raw(t);obs=t.capture_dispatch(gate,controller)
     _need(delivery._dispatch_digest(raw)==obs.evidence["raw"])
     t.unfinished_direct()
-    old_history,old_diag,old_manager,old_registry=t.history,t.diagnostic_root,t.manager_root,park.ROOT
+    # The installed 0.1.5 transport reads manager proofs directly from
+    # rt.S. Preserve an explicit witness directory on newer transports.
+    old_manager=getattr(t,"manager_root",t.rt.S)
+    old_history,old_diag,old_registry=t.history,t.diagnostic_root,park.ROOT
     now=cutoff
     _need(type(now) in (int,float) and 0<now<2**53)
     status_module=runpy.run_path(str(Path(t.rt.__file__).resolve().parent/"resource-status"))
