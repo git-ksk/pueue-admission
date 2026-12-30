@@ -4,11 +4,12 @@ Notable user-facing changes will be recorded here. The project follows [Semantic
 
 ## [0.1.6] — Candidate: bounded authenticated history
 
-- #45: Explicit compatible history migration from the exact v0.1.5 source, authenticated permanent alias/token index, retained terminal history proofs and bounded hot payload/registry reads. Preserve the original history, native identities, custody and no-replay behavior; no native removal or archive pruning.
+- **Breaking:** v0.1.6 requires a clean install. History and state from v0.1.5 or earlier are not carried over; drain the queue and move old state aside first.
+- #45: Authenticated alias/token index, retained terminal history proofs and bounded hot payload/registry reads for history created by v0.1.6.
 - #53: Skip terminal rows before pending-group token parsing; preserve existing active-group validation and scheduler semantics.
 - Scope each independent dispatch target recheck to a pure authenticated history view; preserve full native/registry/key/metadata verification and the existing release fences.
-- Planned, not implemented or accepted: ongoing authenticated terminal retention/pruning with scheduler/telemetry parity, and fresh history-mode initialization with explicit epoch boundaries and replay protection.
-- Isolated native history migration, clean-install and actual unchanged intake/dispatch budget acceptance are required before publication or any controlled update.
+- Required before release, not yet accepted: automatic authenticated terminal archive/prune and fresh history-mode initialization with replay protection.
+- Clean-install, upgrade-refusal, automatic archive and unchanged intake/dispatch budget acceptance are required before publication. See docs/ACCEPTANCE_MATRIX.md.
 
 ## [0.1.5] — Candidate: bounded protected intake reliability
 

@@ -4,7 +4,7 @@ Resource-aware admission control for local development and coding agents, built 
 
 **v0.1.6 candidate · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
-The v0.1.6 candidate addresses growing authenticated history (#45, #53) with an explicit history migration from the exact v0.1.5 package. The implemented migration preserves existing native rows; historical identity is never replay permission, and ordinary intake/dispatch deadlines are unchanged. Continuous authenticated retention and fresh history-mode initialization are planned for v0.1.6 and are not yet implemented or accepted. See [the isolation and acceptance boundary](docs/design/history-index-b3.md); candidate source does not establish publication, native acceptance or a live update. Earlier release notes remain in the [changelog](CHANGELOG.md).
+The v0.1.6 candidate addresses growing authenticated history (#45, #53). **It is a breaking change that requires a clean install**; history from v0.1.5 or earlier is not migrated. Automatic retention and fresh history-mode initialization are not yet accepted. See the [release criteria](docs/ACCEPTANCE_MATRIX.md); candidate source does not establish publication, native acceptance or a live update. Earlier release notes remain in the [changelog](CHANGELOG.md).
 
 ## Architecture
 
