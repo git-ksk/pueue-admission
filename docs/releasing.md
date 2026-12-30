@@ -227,3 +227,30 @@ Publication and a controlled live update are separate: rerun required main
 checks on the final revision, verify the exact package artifact and checksum,
 and publish only after all release gates have succeeded. Do not imply that
 any existing installation has been updated from isolated acceptance.
+
+
+## v0.1.5 acceptance and publication boundary
+
+The narrow candidate scope is #86. The existing fifteen-second intake
+budget and every registration, custody and recovery fence remain unchanged.
+Independent review and complete prior regression are required. In addition:
+
+- Compare exact protected post-bind row/contract evidence and scan counts
+  with the earlier path, with mixed synthetic history and a genuine
+  isolated native daemon retaining at least 103 older authenticated rows.
+  A normal keyed request must complete intake within the existing budget,
+  return the original ID on a same-request retry, and execute once with an
+  independently observed successful payload and no cleanup fence.
+- Validate an independently interrupted post-bind request with the existing
+  same-ID reconciliation, and a pre-bind interruption that leaves the
+  unstarted original native stash and durable journal held. Identity,
+  contract, custody or evidence drift remains HOLD; do not replay.
+- Verify the actual previous v0.1.4 package against its exact source and
+  artifact pins; preserve the original daemon, task identities, encrypted
+  custody and registry/index through a controlled compatible update.
+  Published artifact verification and a separately authorized local
+  prerelease update from an exact verified previous package are distinct.
+
+The formal release requires the ordinary required CI, review and exact
+artifact/checksum gates. The scope does not include a new cancellation
+protocol or general history compaction.

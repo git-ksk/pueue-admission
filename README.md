@@ -2,9 +2,9 @@
 
 Resource-aware admission control for local development and coding agents, built on [Pueue](https://github.com/Nukesor/pueue).
 
-**v0.1.4 candidate · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
+**v0.1.5 candidate · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
-The v0.1.4 candidate addresses bounded capacity recovery, shared status/telemetry observations, queue timing and strict receipt examples, parked defer diagnostics, protected batch status, and committed registration retirement (#75–#80, #82, #84). Its supported compatible-update source is the exact published v0.1.3 package. See [the acceptance boundary](docs/releasing.md#v014-acceptance-and-publication-boundary); candidate source does not establish publication or a live update. Earlier release notes remain in the [changelog](CHANGELOG.md).
+The v0.1.5 candidate narrowly addresses protected keyed intake verification at larger authenticated histories (#86), preserving the fifteen-second intake budget and the existing fail-closed registration/recovery behavior. Its supported compatible-update source is the exact v0.1.4 package. See [the acceptance boundary](docs/releasing.md#v015-acceptance-and-publication-boundary); candidate source does not establish publication or a live update. Earlier release notes remain in the [changelog](CHANGELOG.md).
 
 ## Architecture
 

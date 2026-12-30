@@ -37,16 +37,16 @@ def scale_seed(root,generation,dependency,partial=False):
     before=t.raw()["tasks"];start=time.monotonic()
     need(dependency in before and before[dependency]["status"]["Done"]["result"]=={"Failed":1})
     specs=[("park","partial",False)] if partial else [
-        ("park","scale-terminal-"+str(n),True) for n in range(58)
-    ]+[("direct","scale-direct-"+str(n),True) for n in range(5)]+[
-        ("park","scale-stashed-"+str(n),False) for n in range(18)]
+        ("park","scale-terminal-"+str(n),True) for n in range(93)
+    ]+[("direct","scale-direct-"+str(n),True) for n in range(5)]
     for role,key,terminal in specs:
         with rt.Gate(wait=30):
             rt.ensure_current_config();rt.check_emergency()
             need(not rt.lease_names() and not park.journal_exists() and not os.path.lexists(park.REGISTRATION))
             records=park.read();kind="unit";disk=128;floor=10.0;group="unit"
-            payload=Payload((b"/bin/sh",b"-c",b"printf forbidden > forbidden"),os.fsencode(work),
-                            t.payload_environment(),b"compatible-observer-scale-fixture")
+            payload=Payload((b"/bin/sh",b"-c",b"printf 'run\\n' >> executions" if partial else b"printf forbidden > forbidden"),
+                            os.fsencode(root/"work-partial" if partial else work),
+                            t.payload_environment(),b"compatible-fixture" if partial else b"compatible-observer-scale-fixture")
             lane=t.lane();token=t.new_token()
             t.preflight_token(token);t.endpoint.preflight_payload(payload,role,"",False)
             ctx=lane.context(key.encode() if role=="park" else token.encode(),payload,
@@ -120,7 +120,7 @@ def scale_seed(root,generation,dependency,partial=False):
 
 
 class UpgradeFixture(Fixture):
-    def direct(self,key,mode,*,fault=False,expected=0):
+    def direct(self,key,mode,*,fault=False,expected=0,profile=False):
         work=self.root/("work-"+mode)
         # Tiny synthetic marker append; use the real default 10 GiB
         # policy floor, preserving the independent 128 MiB reservation.
@@ -135,13 +135,61 @@ class UpgradeFixture(Fixture):
                 interruption=("import resource_delivery as d; original=d.NativeDelivery.confirm_parked_commit; "
                               "d.NativeDelivery.confirm_parked_commit=lambda self,*a,**kw: "
                               "(original(self,*a,**kw), (_ for _ in ()).throw(OSError('fixture interrupted after commit')))[0]; ")
+            elif fault in ("post-bind","pre-bind"):
+                method="capture_parked_intake" if fault=="post-bind" else "_native_after_add"
+                interruption=("import resource_delivery as d,resource_park as park; original=d.NativeDelivery."+method+"; "
+                              "d.NativeDelivery."+method+"=lambda self,*a,**kw: "
+                              "(original(self,*a,**kw), (_ for _ in ()).throw(park.TickExpired('fixture intake boundary')))[0]; ")
             else:
                 # Existing interrupted-before-registry acceptance unchanged.
                 interruption=("import resource_park as park; "
                               "park.save=lambda *_: (_ for _ in ()).throw(OSError('fixture interrupted')); ")
             code=prefix+interruption+"sys.argv[0]=str(g/'resource-submit'); runpy.run_path(sys.argv[0],run_name='__main__')"
             command=[PY,"-I","-B","-c",code,str((self.manager/".local/bin").resolve()),*args]
-        result=self.run(command,cwd=work,expected=expected)
+        if profile:
+            # Observation-only fixture instrumentation on the actual
+            # installed producer. Fixed counters and stage times only.
+            need(not fault and expected==0)
+            code="""import sys,runpy,time,json,atexit
+from pathlib import Path
+g=Path(sys.argv.pop(1));sys.path.insert(0,str(g))
+import resource_delivery as d
+from resource_payload import ManagedLane
+start=time.monotonic();last=start;stage='startup';counts={};times={}
+normal=d.NativeDelivery.intake_stage
+def stage_hook(self,name):
+ global last,stage
+ now=time.monotonic();times[stage]=round(now-last,4);stage=name;last=now
+ return normal(self,name)
+def counter(owner,name,key):
+ original=getattr(owner,name)
+ def invoke(self,*args,**kwargs):
+  per=counts.setdefault(stage,{})
+  per[key]=per.get(key,0)+1
+  return original(self,*args,**kwargs)
+ setattr(owner,name,invoke)
+d.NativeDelivery.intake_stage=stage_hook
+counter(d.NativeDelivery,'manager_proofs','manager')
+counter(ManagedLane,'_generation_history','generation')
+counter(d.ConfiguredEndpoint,'verify','endpoint')
+def output():
+ times[stage]=round(time.monotonic()-last,4)
+ print(json.dumps({'intake_profile':{'counts':counts,'seconds':times}},sort_keys=True),file=sys.stderr,flush=True)
+atexit.register(output)
+sys.argv[0]=str(g/'resource-submit');runpy.run_path(sys.argv[0],run_name='__main__')
+"""
+            command=[PY,"-I","-B","-c",code,str((self.manager/".local/bin").resolve()),*args]
+            r=subprocess.run(command,cwd=work,env=self.runtime,stdin=subprocess.DEVNULL,
+                             capture_output=True,timeout=35)
+            self.absent(r.stdout+r.stderr)
+            lines=r.stderr.splitlines()
+            need(len(lines)==1 or r.returncode==75 and len(lines)==2 and lines[0].startswith(b"INTAKE HOLD stage="))
+            profile_data=json.loads(lines[-1])["intake_profile"]
+            print("COMPATIBLE_LARGE_INTAKE_PROFILE "+json.dumps(profile_data,sort_keys=True),flush=True)
+            need(r.returncode==0)
+            self.last_intake_profile=profile_data
+            result=r.stdout
+        else:result=self.run(command,cwd=work,expected=expected)
         return None if expected else result.strip().decode("ascii")
 
     def tick(self):
@@ -171,8 +219,8 @@ class UpgradeFixture(Fixture):
         result=subprocess.run(args,cwd=self.root,env=self.runtime,stdin=subprocess.DEVNULL,capture_output=True,timeout=600)
         self.absent(result.stdout+result.stderr)
         need(result.returncode==0 and not result.stderr)
-        value=json.loads(result.stdout);need(value["seeded"]==(1 if partial else 81)
-             and value["dependency_failed"]==(0 if partial else 63) and value["partial"] is partial)
+        value=json.loads(result.stdout);need(value["seeded"]==(1 if partial else 98)
+             and value["dependency_failed"]==(0 if partial else 98) and value["partial"] is partial)
         print("COMPATIBLE_NATIVE_SCALE_SEED "+json.dumps(value),flush=True)
 
     def scenario(self,a,scale=False):
@@ -222,7 +270,7 @@ class UpgradeFixture(Fixture):
         else:
             self.direct(key("partial"),"partial",fault=True,expected=75)
             rows=self.rows();partial=(set(rows)-{terminal,parked}).pop()
-        need(len(rows)==(86 if scale else 3) and rows[partial]["status"]=={"Stashed":{"enqueue_at":None}}
+        need(len(rows)==(103 if scale else 3) and rows[partial]["status"]=={"Stashed":{"enqueue_at":None}}
              and rows[parked]["status"]=={"Stashed":{"enqueue_at":None}}
              and not (self.state/"resource-parked"/(partial+".json")).exists())
         journal=self.state/"resource-park-registration.json";need(journal.exists())
@@ -269,19 +317,18 @@ class UpgradeFixture(Fixture):
             need(login==self.normal and p==plan and active==loaded)
         self.stage="switch-closed"
         observations=[];original_observe=update.observe
+        # The exact previous v0.1.4 package also requires real inherited
+        # host/START/controller lock witnesses. Compare its supported scoped
+        # observer, not the removed historical no-FD probe.
+        old_observe=runpy.run_path(str(old/"resource_compatible_upgrade.py"))["observe"]
         def observe_fixture(route_,manager,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd):
             start=time.monotonic()
             result=original_observe(route_,manager,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd)
             elapsed=time.monotonic()-start
             need(elapsed<90)
             if not scale:
-                # Actual old unscoped observer at small history only; its
-                # original bytes are unchanged. Compare every output field.
-                baseline=subprocess.run([PY,"-I","-B",str(old/"resource_compatible_upgrade.py"),"--probe",
-                         str(generation),str(helper),json.dumps(pending,separators=(",",":")),ignore or ""],
-                        cwd=generation,env=update.env_for(route_,manager),stdin=subprocess.DEVNULL,
-                        capture_output=True,pass_fds=(fd,),timeout=90)
-                need(baseline.returncode==0 and not baseline.stderr and json.loads(baseline.stdout)==result)
+                baseline=old_observe(route_,manager,generation,old/"resource_registration_recovery.py",pending,ignore,root,fd,gate_fd,controller_fd)
+                need(baseline==result)
             observations.append({"side":"old" if generation==old else "new","seconds":round(elapsed,3),
                                  "native_count":result["native_count"],"record_count":result["record_count"]})
             return result
@@ -305,19 +352,82 @@ class UpgradeFixture(Fixture):
         if scale:
             after=self.rows();records={path.stem:json.loads(path.read_bytes()) for path in (self.state/"resource-parked").glob("*.json")}
             index=json.loads((self.state/"resource-registration-index.json").read_bytes())
-            need(after==rows and set(records)==set(index) and len(records)==79
+            need(after==rows and set(records)==set(index) and len(records)==96
                  and all(index[i]==[r.get(k) for k in ("token","fingerprint","request_id","request_hash","created")]
                          for i,r in records.items())
-                 and sum(r["status"].get("Done",{}).get("result")=="DependencyFailed" for r in after.values())==63
-                 and sum("Stashed" in r["status"] for r in after.values())==20
+                 and sum(r["status"].get("Done",{}).get("result")=="DependencyFailed" for r in after.values())==98
+                 and sum("Stashed" in r["status"] for r in after.values())==2
                  and len(observations)==5 and {x["side"] for x in observations}=={"old","new"}
-                 and all(x["native_count"]==86 for x in observations)
-                 and {x["record_count"] for x in observations}=={78,79}
+                 and all(x["native_count"]==103 for x in observations)
+                 and {x["record_count"] for x in observations}=={95,96}
                  and not (self.root/"work-scale-only/forbidden").exists())
+            self.stage="large-intake-old-stash-drain"
+            for ident,mode in ((parked,"parked"),(partial,"partial")):
+                need(self.routed("tick").strip()==("DISPATCH "+ident).encode())
+                self.terminal(ident,mode)
+            prior=self.rows();need(len(prior)==103 and all("Done" in r["status"] for r in prior.values()))
+            registry=self.state/"resource-parked";index_path=self.state/"resource-registration-index.json"
+            def record_bytes():return {p.name:p.read_bytes() for p in registry.glob("*.json")}
+            def same_peers(current,removed,previous):
+                need({i:r for i,r in current.items() if i!=removed}==previous)
+            def confirm_new(ident,mode):
+                need(self.routed("tick").strip()==("DISPATCH "+ident).encode())
+                self.terminal(ident,mode)
+                receipt=json.loads(self.routed("observe","protected","wait",ident))
+                need(receipt["native_state"]=="Done" and receipt["payload_exit_code"]==0
+                     and receipt["cleanup_fence"]=="NO_FENCE_OBSERVED")
+            self.stage="large-intake-normal"
+            start=time.monotonic()
+            fresh=self.direct(key("fresh"),"fresh",profile=True)
+            seconds=time.monotonic()-start
+            current=self.rows()
+            need(seconds<15 and fresh not in prior and len(current)==104 and not journal.exists())
+            same_peers(current,fresh,prior)
+            need(self.direct(key("fresh"),"fresh")==fresh and self.rows()==current)
+            confirm_new(fresh,"fresh")
+            need(self.direct(key("fresh"),"fresh")==fresh)
+            self.stage="large-intake-post-bind-hold"
+            (self.root/"work-postbind").mkdir(mode=0o700)
+            prior=self.rows();old_records=record_bytes();old_index=index_path.read_bytes()
+            self.direct(key("postbind"),"postbind",fault="post-bind",expected=75)
+            current=self.rows();added=set(current)-set(prior);need(len(added)==1)
+            post=added.pop();same_peers(current,post,prior)
+            need(current[post]["status"]=={"Stashed":{"enqueue_at":None}} and journal.exists()
+                 and record_bytes()==old_records and index_path.read_bytes()==old_index
+                 and not (self.root/"work-postbind/executions").exists())
+            intent=json.loads(journal.read_bytes());token=intent["token"]
+            history=self.q/"envelopes"
+            need((history/(token+".sealed")).is_file() and (history/(token+".bound")).is_file()
+                 and not (history/(token+".release")).exists())
+            need(self.routed("reconcile-registration",key("postbind")).strip()==post.encode()
+                 and not journal.exists() and self.rows()==current)
+            confirm_new(post,"postbind")
+            need(self.direct(key("postbind"),"postbind")==post)
+            self.stage="large-intake-pre-bind-hold"
+            (self.root/"work-prebind").mkdir(mode=0o700);(self.root/"work-blocked").mkdir(mode=0o700)
+            prior=self.rows();old_records=record_bytes();old_index=index_path.read_bytes()
+            self.direct(key("prebind"),"prebind",fault="pre-bind",expected=75)
+            current=self.rows();added=set(current)-set(prior);need(len(added)==1)
+            pre=added.pop();same_peers(current,pre,prior)
+            need(current[pre]["status"]=={"Stashed":{"enqueue_at":None}} and journal.exists()
+                 and record_bytes()==old_records and index_path.read_bytes()==old_index)
+            original=journal.read_bytes();intent=json.loads(original);token=intent["token"]
+            need((history/(token+".reserved")).is_file() and (history/(intent["request_id"]+".intent")).is_file()
+                 and (self.state/("resource-payload-token-"+token+".json")).is_file()
+                 and not any(os.path.lexists(history/(token+s)) for s in (".sealed",".bound",".release",".invoked",".attempt-observed",".entered",".claimed")))
+            self.direct(key("prebind"),"prebind",expected=75)
+            self.direct(key("blocked"),"blocked",expected=75)
+            need(self.rows()==current and journal.read_bytes()==original and record_bytes()==old_records
+                 and index_path.read_bytes()==old_index and not (self.root/"work-prebind/executions").exists()
+                 and not (self.root/"work-blocked/executions").exists() and not (self.root/"work-scale-only/forbidden").exists()
+                 and self.child.pid==daemon_pid and all(update.sha(path.read_bytes())==value for path,value in stable.items()))
             self.stop();self.scan()
-            return {"native_scale_rows":86,"native_scale_observations":observations,
-                    "native_scale_real_dependency_failed_rows":63,"native_scale_no_seed_payload":True,
-                    "native_scale_same_daemon_ids_registry_custody":True}
+            return {"native_scale_rows":103,"native_scale_observations":observations,
+                    "native_scale_real_dependency_failed_rows":98,"native_scale_no_seed_payload":True,
+                    "native_scale_same_daemon_ids_registry_custody":True,"large_intake_seconds":round(seconds,3),
+                    "large_intake_profile":self.last_intake_profile,
+                    "large_intake_fresh_same_id_once":True,"large_intake_post_bind_recovery_once":True,
+                    "large_intake_pre_bind_hold_no_replay":True}
         need(len(observations)==5)
         self.stage="same-native-id-dispatch"
         self.routed("status","--json")
@@ -384,7 +494,7 @@ class UpgradeFixture(Fixture):
                 "new_active_facade_status_tick_receipt":True,"new_installed_keyed_direct_child_exit":0,
                 "new_native_count_delta":1,"new_registry_index_exact":True,
                 "committed_journal_retirement_only":True,"committed_same_native_id_child_exit":0,
-                "committed_native_count_delta":1,"committed_no_duplicate_execution":True,"compatible_small_unscoped_parity":True}
+                "committed_native_count_delta":1,"committed_no_duplicate_execution":True,"compatible_small_scoped_parity":True}
 
 
 def main():

@@ -271,18 +271,22 @@ class Release(unittest.TestCase):
             old_meta,old_files=pkg.parse_artifact(old_migrated,pkg.digest(old_migrated),revision)
             self.assertEqual(old_meta["version"],pkg.LEGACY_VERSION)
             self.assertNotIn("resource_compatible_upgrade.py",old_files)
-            # The complete v0.1.2, v0.1.3 and v0.1.4 inventories have the same
+            # The complete v0.1.2 through v0.1.5 inventories have the same
             # filenames, but each package retains its externally pinned
             # artifact digest, source revision and declared exact version.
             full_previous={**metadata,"version":pkg.PREVIOUS_VERSION}
             prev_full=archive({**entries,"package.json":pkg.canonical(full_previous)})
             prev_meta,prev_files=pkg.parse_artifact(prev_full,pkg.digest(prev_full),revision)
-            self.assertEqual(prev_meta["version"],"0.1.3")
+            self.assertEqual(prev_meta["version"],"0.1.4")
             self.assertEqual(prev_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES}, "release.zip":prev_full})
             historical=archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.HISTORICAL_FULL_VERSION})})
             historic_meta,historic_files=pkg.parse_artifact(historical,pkg.digest(historical),revision)
             self.assertEqual(historic_meta["version"],"0.1.2")
             self.assertEqual(historic_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES},"release.zip":historical})
+            historical_previous=archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.HISTORICAL_PREVIOUS_VERSION})})
+            old_meta,old_files=pkg.parse_artifact(historical_previous,pkg.digest(historical_previous),revision)
+            self.assertEqual(old_meta["version"],"0.1.3")
+            self.assertEqual(old_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES},"release.zip":historical_previous})
             # Legacy-only inventories cannot claim a modern version;
             # full modern inventory cannot claim the legacy version, nor
             # can any inventory authorize an unknown version.
