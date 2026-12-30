@@ -1111,12 +1111,41 @@ class HistoryIndex:
         _need(plan["kind"]==kind and plan["prior"]["epoch"]==root["epoch"] and _canonical(plan["tail"])==_canonical(root["native_tail"])
               and plan["new_record"]["manager_config"]==root["config_digest"]
               and _sha(_canonical(plan))==plan_sha and runtime["retirement"]==self._retirement_mark(plan,phase))
-        applied=phase=="archive_committed";expected=self._retirement_runtime(plan,applied)
+        applied=phase in ("archive_committed","verified");expected=self._retirement_runtime(plan,applied)
         _need(_canonical({**runtime,"retirement":None})==_canonical(expected))
         loaded={};record=self._retirement_pair(fd,root,plan["token"],loaded)
         _need(_canonical(record)==_canonical(plan["new_record"] if applied else plan["old_record"]))
         self._recheck(fd,afd,snap,[(b,v[1]) for b,v in loaded.items()],allow_retirement=True,retirement_plan=journal)
         return snap,plan,journal,loaded
+
+    @contextlib.contextmanager
+    def _retirement_read_scope(self, expected_plan, phase):
+        """Operation-local PENDING observation, never an ordinary read.
+
+        Requires the complete exact authenticated plan, expected phase and
+        root sequence; a plan-only/old journal or partial commit cannot
+        authorize this read. The actual runtime must independently keep
+        the existing host/START/controller/worker locks throughout.
+        """
+        self._validate_retirement(expected_plan)
+        kind=expected_plan["kind"]
+        offsets={"archive":{"prepared":1,"archive_committed":2,"verified":3},
+                 "remove":{"prepared":1,"verified":2}}
+        _need(phase in offsets[kind])
+        sha=_sha(_canonical(expected_plan))
+        with self._dirs() as (fd,afd):
+            initial=self._load(fd,afd,allow_retirement=True)
+            expected=self._witness(initial[0],initial[1])
+            _need(expected.epoch==expected_plan["prior"]["epoch"]
+                  and expected.seq==expected_plan["prior"]["seq"]+offsets[kind][phase])
+            snap,plan,journal,loaded=self._retirement_context(fd,afd,expected,sha,kind,phase)
+            _need(snap==initial and _canonical(plan)==_canonical(expected_plan))
+            pins=[(bucket,value[1]) for bucket,value in loaded.items()]
+            def recheck():
+                self._recheck(fd,afd,snap,pins,allow_retirement=True,retirement_plan=journal)
+                return True
+            yield expected,copy.deepcopy(snap[0]),recheck
+            recheck()
 
     @staticmethod
     def _retirement_proof(plan,verify,stage):

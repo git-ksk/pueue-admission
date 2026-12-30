@@ -121,6 +121,31 @@ class RetirementTransactionTests(unittest.TestCase):
         bad=copy.deepcopy(updated);bad["omitted_max"]=base+1
         self.held(hi._projection_advance,prior,bad,fact)
 
+    def test_operation_local_pending_view_requires_exact_plan_and_phase(self):
+        root,digest,plan=self.prepare()
+        with self.store._retirement_read_scope(plan,"prepared") as (witness,descriptor,check):
+            self.assertEqual(witness,root);self.assertTrue(check())
+            self.assertEqual(descriptor["runtime"]["retirement"]["phase"],"prepared")
+            self.held(self.store.current)
+            bad=copy.deepcopy(plan);bad["source_before"]="e"*64
+            with self.assertRaises(hi.HistoryHeld):
+                with self.store._retirement_read_scope(bad,"prepared"):pass
+            with self.assertRaises(hi.HistoryHeld):
+                with self.store._retirement_read_scope(plan,"archive_committed"):pass
+        root=self.store.commit_archive(root,digest,self.hot,self.verify)
+        with self.store._retirement_read_scope(plan,"archive_committed") as (witness,_,check):
+            self.assertEqual(witness,root);self.assertTrue(check())
+        phases=[]
+        def verify(p,stage):
+            phase="archive_committed" if not phases else "verified"
+            with self.store._retirement_read_scope(p,phase) as (_,descriptor,check):
+                phases.append(descriptor["runtime"]["retirement"]["phase"]);self.assertTrue(check())
+            return self.verify(p,stage)
+        self.store.finish_archive(root,digest,[],verify)
+        self.assertEqual(phases,["archive_committed","verified"])
+        with self.assertRaises(hi.HistoryHeld):
+            with self.store._retirement_read_scope(plan,"verified"):pass
+
     def test_plan_only_orphan_is_denial_only_before_index_marker(self):
         plan=self.plan()
         with patch.object(self.store,"_commit_changes",side_effect=OSError("synthetic-before-index-marker")):
