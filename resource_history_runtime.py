@@ -31,6 +31,7 @@ import resource_history_cold as hc
 import resource_history_lookup as hl
 
 MARKER = "resource-history-active-v1.json"
+FRESH_INTENT = "resource-history-fresh-required-v1.json"
 REQUIRED = "resource-history-required-v1.json"
 SHADOW = "history-v6"
 ANCHOR_ROOT = "resource-history-anchor-v1"
@@ -221,6 +222,68 @@ def closed_observation(root,manager,generation,gate,controller,check,*,expect_hi
         finally:_CLOSED_OBSERVATION=None
 
 
+def _host_selection(root,home):
+    """Validate host selector identity without borrowing a foreign queue or lock."""
+    import resource_migration_route as route
+    from resource_package import private_file,strict_json
+    if not _present(root):return None
+    selector=root/"selector.json"
+    route.safe_home(root,private=True)
+    root_pin=route.identity(root.lstat())[:4]
+    # Determine ownership before requiring the host transition to be
+    # ACTIVE. This is not authority to inspect an unrelated queue.
+    _need(_present(selector))
+    raw=private_file(selector,16384,0o600)
+    data=strict_json(raw)
+    schema=data.get("schema") if type(data) is dict else None
+    _need(type(schema) is int and schema in (1,2)
+          and set(data)==(route.FIXED|({"history"} if schema==2 else set()))
+          and data["state"] in ("PROTECTED_ACTIVE","CLOSED") and data["legacy_fenced"] is True
+          and type(data["manager_home"]) is str and Path(data["manager_home"]).is_absolute()
+          and hi._hex(data["generation"],hi._HEX32) and hi._hex(data["revision"],hi._REV)
+          and all(hi._hex(data[k],hi._HEX64) for k in ("artifact_sha256","manager_config","activation_digest","legacy_digest"))
+          and (data["quarantine_digest"] is None or hi._hex(data["quarantine_digest"],hi._HEX64)))
+    if schema==2:
+        mode=data["history"]
+        _need(hi._shape(mode,("epoch","manifest","marker_sha256")) and hi._hex(mode["epoch"],hi._HEX32)
+              and all(hi._hex(mode[k],hi._HEX64) for k in ("manifest","marker_sha256")))
+    lock=(root/"handoff.lock").lstat()
+    _need(stat.S_ISREG(lock.st_mode) and stat.S_IMODE(lock.st_mode)==0o600
+          and lock.st_uid==os.geteuid() and lock.st_nlink==1 and lock.st_size==0
+          and type(data["lock"]) is list and all(type(x) is int for x in data["lock"])
+          and data["lock"]==[lock.st_dev,lock.st_ino])
+    login=root.parent.parent
+    manager=Path(data["manager_home"])
+    _need(manager==route.safe_home(manager,private=True) and str(manager)==data["manager_home"]
+          and manager!=login and manager not in login.parents
+          and not manager.is_relative_to(login/".local/state") and not manager.is_relative_to(root))
+    if manager!=home:
+        own=route.safe_home(home,private=True)
+        manager_pin=route.identity(manager.lstat())[:4]
+        own_pin=route.identity(own.lstat())[:4]
+        _need(manager_pin[:2]!=own_pin[:2] and manager not in own.parents and own not in manager.parents)
+        # A different manager never borrows this host lock or uses
+        # its state. Refuse a moving or unverified selector.
+        _need(private_file(selector,16384,0o600)==raw
+              and route.identity(root.lstat())[:4]==root_pin
+              and route.identity((root/"handoff.lock").lstat())==route.identity(lock)
+              and route.identity(manager.lstat())[:4]==manager_pin and route.identity(own.lstat())[:4]==own_pin)
+    return raw,manager
+
+
+def fresh_activation(t):
+    activation=getattr(t.endpoint,"activation",None)
+    return type(activation) is dict and activation.get("schema")==3
+
+
+def fresh_host_exclusion(home):
+    import resource_migration_route as route
+    root=route.login_home()/".local"/route.ROOT_NAME
+    selected=_host_selection(root,home)
+    _need(selected is None or selected[1]!=home)
+    return root
+
+
 def preselect(transport):
     """Denial-only exact path selection before any invocation record/custody.
 
@@ -231,6 +294,10 @@ def preselect(transport):
     import resource_migration_route as route
     from resource_package import private_file,strict_json
     t=transport;required=RuntimeHistory.expected(t);local=RuntimeHistory.present(t)
+    fresh=fresh_activation(t)
+    _need(_present(t.rt.S/FRESH_INTENT)==fresh and
+          (required is None or (required["data"].get("kind")=="fresh-private")==fresh))
+    if fresh:_need(required is not None and local and _CLOSED_OBSERVATION is None)
     closed=_CLOSED_OBSERVATION
     if closed is not None:
         root,manager,generation,selected,expect_history,stable=closed
@@ -244,72 +311,37 @@ def preselect(transport):
             return False
         _need(expect_history is not False and (selected["schema"]==2 or selected["state"]=="CLOSED"))
     else:
-        root=Path(required["data"]["host_root"]) if required else route.login_home()/".local"/route.ROOT_NAME
+        root=Path(required["data"]["host_root"]) if required and not fresh else route.login_home()/".local"/route.ROOT_NAME
         selected=None
         selector=root/"selector.json"
-        if _present(root):
-            route.safe_home(root,private=True)
-            # The selected manager may atomically update its progress
-            # marker while another manager leaves it alone. Only pin this
-            # directory's identity, not its expected mutable timestamps.
-            root_pin=route.identity(root.lstat())[:4]
-            # Determine ownership before requiring the host transition to be
-            # ACTIVE. This is not authority to inspect an unrelated queue.
-            _need(_present(selector))
-            raw=private_file(selector,16384,0o600)
-            data=strict_json(raw)
-            schema=data.get("schema") if type(data) is dict else None
-            _need(type(schema) is int and schema in (1,2)
-                  and set(data)==(route.FIXED|({"history"} if schema==2 else set()))
-                  and data["state"] in ("PROTECTED_ACTIVE","CLOSED") and data["legacy_fenced"] is True
-                  and type(data["manager_home"]) is str and Path(data["manager_home"]).is_absolute()
-                  and hi._hex(data["generation"],hi._HEX32) and hi._hex(data["revision"],hi._REV)
-                  and all(hi._hex(data[k],hi._HEX64) for k in ("artifact_sha256","manager_config","activation_digest","legacy_digest"))
-                  and (data["quarantine_digest"] is None or hi._hex(data["quarantine_digest"],hi._HEX64)))
-            if schema==2:
-                mode=data["history"]
-                _need(hi._shape(mode,("epoch","manifest","marker_sha256")) and hi._hex(mode["epoch"],hi._HEX32)
-                      and all(hi._hex(mode[k],hi._HEX64) for k in ("manifest","marker_sha256")))
-            lock=(root/"handoff.lock").lstat()
-            _need(stat.S_ISREG(lock.st_mode) and stat.S_IMODE(lock.st_mode)==0o600
-                  and lock.st_uid==os.geteuid() and lock.st_nlink==1 and lock.st_size==0
-                  and type(data["lock"]) is list and all(type(x) is int for x in data["lock"])
-                  and data["lock"]==[lock.st_dev,lock.st_ino])
+        found=_host_selection(root,t.rt.H)
+        if found is not None and found[1]==t.rt.H:
+            raw,_=found
+            _need(not fresh and not _present(root/"compatible-upgrade-pending.json"))
             login=root.parent.parent
-            manager=Path(data["manager_home"])
-            _need(manager==route.safe_home(manager,private=True) and str(manager)==data["manager_home"]
-                  and manager!=login and manager not in login.parents
-                  and not manager.is_relative_to(login/".local/state") and not manager.is_relative_to(root))
-            if manager==t.rt.H:
-                _need(data["state"]=="PROTECTED_ACTIVE" and not _present(root/"compatible-upgrade-pending.json"))
-                with route.select_lock(login) as (actual,lock,stable,fd):
-                    _need(actual==root)
-                    active_raw,selected,manager,generation=route.read_active(root,lock,login)
-                    _need(active_raw==raw and manager==t.rt.H and generation==Path(t.rt.__file__).resolve().parent)
-                    stable()
-            else:
-                own=route.safe_home(t.rt.H,private=True)
-                manager_pin=route.identity(manager.lstat())[:4]
-                own_pin=route.identity(own.lstat())[:4]
-                _need(manager_pin[:2]!=own_pin[:2] and manager not in own.parents and own not in manager.parents)
-                # A different manager never borrows this host lock or uses
-                # its state. Refuse a moving or unverified selector.
-                _need(private_file(selector,16384,0o600)==raw
-                      and route.identity(root.lstat())[:4]==root_pin
-                      and route.identity((root/"handoff.lock").lstat())==route.identity(lock)
-                      and route.identity(manager.lstat())[:4]==manager_pin and route.identity(own.lstat())[:4]==own_pin)
-        if selected is None:
+            with route.select_lock(login) as (actual,lock,stable,fd):
+                _need(actual==root)
+                active_raw,selected,manager,generation=route.read_active(root,lock,login)
+                _need(active_raw==raw and manager==t.rt.H and generation==Path(t.rt.__file__).resolve().parent)
+                stable()
+        if selected is None and not fresh:
             _need(not local);return False
-        if selected.get("schema")==1:
+        if fresh:
+            _need(selected is None and local)
+        elif selected.get("schema")==1:
             _need(not local);return False
-        _need(selected.get("schema")==2 and local)
-    _need(required is not None and required["data"]["host_root"]==str(root))
+        else:_need(selected.get("schema")==2 and local)
+    _need(required is not None and (fresh or required["data"]["host_root"]==str(root)))
     marker=t.rt.S/MARKER;mode_raw=private_file(marker,MODE_LIMIT,0o600);mode=hi._parse(mode_raw)
     adoption=required["data"]
     _need(hi._shape(mode,("data","tag")) and hi._hex(mode["tag"],hi._HEX64)
           and mode["data"]["epoch"]==adoption["epoch"] and mode["data"]["manifest"]==adoption["manifest"]
           and hi._sha(mode_raw)==adoption["marker_sha256"])
-    if selected.get("schema")==2:
+    if fresh:
+        activation=t.endpoint.activation
+        _need(activation["history"]=={k:adoption[k] for k in ("epoch","manifest","marker_sha256")}
+              and hi._sha(t.endpoint.activation_raw)==adoption["activation_sha256"])
+    elif selected.get("schema")==2:
         _need(selected.get("history")=={k:adoption[k] for k in ("epoch","manifest","marker_sha256")})
     shadow=t.endpoint.root/SHADOW
     for name,path in (("shadow",shadow),("envelopes",shadow/"hot-envelopes"),
@@ -349,19 +381,24 @@ class RuntimeHistory:
         path=transport.rt.H/".local"/REQUIRED
         if not _present(path):return None
         value=hi._parse(private_file(path,MODE_LIMIT,0o600))
-        _need(hi._shape(value,("data","tag")) and hi._hex(value["tag"],hi._HEX64)
-              and hi._shape(value["data"],("epoch","manifest","marker_sha256","host_root"))
-              and hi._hex(value["data"]["epoch"],hi._HEX32)
-              and all(hi._hex(value["data"][k],hi._HEX64) for k in ("manifest","marker_sha256"))
-              and type(value["data"]["host_root"]) is str and Path(value["data"]["host_root"]).is_absolute()
-              and Path(value["data"]["host_root"]).name=="pueue-admission-route"
-              and Path(value["data"]["host_root"]).parent.name==".local")
+        _need(hi._shape(value,("data","tag")) and hi._hex(value["tag"],hi._HEX64))
+        data=value["data"]
+        _need(type(data) is dict and hi._hex(data.get("epoch"),hi._HEX32)
+              and all(hi._hex(data.get(k),hi._HEX64) for k in ("manifest","marker_sha256")))
+        if data.get("kind")=="fresh-private":
+            _need(hi._shape(data,("kind","epoch","manifest","marker_sha256","activation_sha256"))
+                  and hi._hex(data["activation_sha256"],hi._HEX64))
+        else:
+            _need(hi._shape(data,("epoch","manifest","marker_sha256","host_root"))
+                  and type(data["host_root"]) is str and Path(data["host_root"]).is_absolute()
+                  and Path(data["host_root"]).name=="pueue-admission-route"
+                  and Path(data["host_root"]).parent.name==".local")
         return value
 
     @staticmethod
     def present(transport):
         return any(_present(p) for p in (transport.endpoint.root/SHADOW,
-            transport.rt.S/ANCHOR_ROOT, transport.rt.S/MARKER, transport.rt.H/".local"/REQUIRED))
+            transport.rt.S/ANCHOR_ROOT, transport.rt.S/MARKER, transport.rt.S/FRESH_INTENT,transport.rt.H/".local"/REQUIRED))
 
     def _mode_tag(self, mode):
         return hmac.new(self.keys["mode"], b"history-active-mode-v1\0"+hi._canonical(mode),hashlib.sha256).hexdigest()
@@ -378,9 +415,13 @@ class RuntimeHistory:
                   and st.st_uid==os.geteuid() and stat.S_IMODE(st.st_mode)==0o700)
             dirs[name]=list(hi._dir_pin(st))
         _need(len({tuple(pin[:2]) for pin in dirs.values()})==len(dirs))
-        return {"schema":1,"scope":self.index.scope,"identity_ref":self.index.identity_ref,"epoch":root["epoch"],
+        mode={"schema":1,"scope":self.index.scope,"identity_ref":self.index.identity_ref,"epoch":root["epoch"],
                 "manifest":root["manifest_sha256"],"manager_config":root["config_digest"],
                 "policy":root["runtime"]["policy"],"endpoint_config":root["runtime"]["endpoint_config"],"dirs":dirs}
+        if fresh_activation(self.transport):
+            _need(hi._c_enabled(root["runtime"]) and "projection" in dirs)
+            mode["origin"]={"kind":"fresh-private","closed_sha256":self.transport.endpoint.activation["closed_sha256"]}
+        return mode
 
     def _verify_active_root(self,witness,root,before,check_root):
         """Authenticate mode/custody against one scoped index witness.
@@ -401,8 +442,11 @@ class RuntimeHistory:
         expected=self._mode(root)
         required=self.expected(t)
         _need(required is not None)
-        adoption={"epoch":root["epoch"],"manifest":root["manifest_sha256"],"marker_sha256":hi._sha(before),
-                  "host_root":required["data"]["host_root"]}
+        adoption={"epoch":root["epoch"],"manifest":root["manifest_sha256"],"marker_sha256":hi._sha(before)}
+        if fresh_activation(t):
+            _need(t.endpoint.activation["history"]==adoption)
+            adoption.update(kind="fresh-private",activation_sha256=hi._sha(t.endpoint.activation_raw))
+        else:adoption["host_root"]=required["data"]["host_root"]
         _need(required=={"data":adoption,"tag":self._mode_tag(["adoption",adoption])})
         _need(mode == {"data":expected,"tag":self._mode_tag(expected)}
               and root["config_digest"]==t.rt.CONFIG.identity_digest
@@ -522,6 +566,27 @@ class RuntimeHistory:
         t=self.transport
         witness,descriptor=self.read_root()
         required=self.expected(t)
+        if fresh_activation(t):
+            fresh_host_exclusion(t.rt.H)
+            owner=(os.getpid(),threading.get_ident())
+            st=os.fstat(gate.fd);pin=hi._pin(st)
+            _need(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600
+                  and st.st_uid==os.geteuid() and st.st_nlink==1 and pin==hi._pin(t.rt.START.lstat()))
+            raw=t.endpoint.activation_raw
+            gate_hash=hmac.new(self.keys["gate"],hi._canonical([list(owner),id(gate),gate.fd,list(pin)]),hashlib.sha256).hexdigest()
+            def observe_local():
+                fresh_host_exclusion(t.rt.H)
+                _need(owner==(os.getpid(),threading.get_ident()) and gate.fd is not None
+                      and hi._pin(os.fstat(gate.fd))==pin==hi._pin(t.rt.START.lstat())
+                      and t.endpoint.activation_raw==raw)
+                witness,descriptor=self.read_root();g=descriptor["generation"]
+                return hl.Authority(hl.HistoryMode.EXPECTED_ACTIVE,hl.Evidence.CURRENT,
+                    _scope_tuple(self.index.scope),_ref_tuple(self.index.identity_ref),
+                    (*_ref_tuple(g["key_ref"]),g["key_proof"]),hi._sha(raw),descriptor["config_digest"],
+                    gate_hash,True,True,witness)
+            yield observe_local
+            observe_local()
+            return
         login=Path(required["data"]["host_root"]).parent.parent
         with route.select_lock(login) as (root,lock,stable,_):
             raw,selected,manager,generation=route.read_active(root,lock,login)
@@ -1017,6 +1082,77 @@ def _migration_raw(transport):
     raw=_strict_json(transport.endpoint.call(["status","--json"]))
     _need(type(raw) is dict and type(raw.get("tasks")) is dict and type(raw.get("groups")) is dict)
     return raw
+
+
+def initialize_fresh(t,gate,controller,revision,closed_sha,activation_base,verify_closed):
+    """One-time empty installed manager bootstrap; never imports old history."""
+    import resource_park as park
+    from resource_package import private_file
+    _need(hi._hex(revision,hi._REV) and hi._hex(closed_sha,hi._HEX64))
+    lock=park.dispatch_lock_pin(gate,controller)
+    def stable():
+        _need(verify_closed() is True and park.dispatch_lock_pin(gate,controller)==lock
+              and _migration_raw(t)["tasks"]=={} and not t.rt.lease_names()
+              and not t.rt.exists_strict(park.REGISTRATION) and not park.journal_exists())
+        t.rt.check_emergency();t.endpoint.verify();_need(park.read()=={})
+    stable()
+    root=t.endpoint.root/SHADOW
+    anchor=t.rt.S/ANCHOR_ROOT
+    required=t.rt.H/".local"/REQUIRED;marker=t.rt.S/MARKER
+    _need(not any(_present(p) for p in (root,anchor,required,marker)))
+    # Each directory is an exclusive creation beneath the already pinned
+    # private manager; later mode HMAC binds its exact identity.
+    parent_pins={p:hi._dir_pin(p.lstat()) for p in (root.parent,anchor.parent,required.parent)}
+    created={};created_names=set()
+    def parents():
+        _need(all(p.resolve(strict=True)==p and hi._dir_pin(p.lstat())==pin
+                  and stat.S_IMODE(p.lstat().st_mode)==0o700 for p,pin in {**parent_pins,**created}.items()))
+        if root in created:_need(set(os.listdir(root))<=created_names|{"hot-registration-index.json"})
+        stable()
+    for p in (root,anchor):
+        parents();p.mkdir(mode=0o700);created[p]=hi._dir_pin(p.lstat());_sync_dir(p.parent)
+    for name in ("hot-envelopes","hot-diagnostics","hot-manager","hot-registry","archive","index","projection"):
+        parents();p=root/name;p.mkdir(mode=0o700);created[p]=hi._dir_pin(p.lstat());created_names.add(name)
+    _sync_dir(root);parents()
+    t.history=root/"hot-envelopes";t.diagnostic_root=root/"hot-diagnostics";t.manager_root=root/"hot-manager"
+    _write(root,"hot-registration-index.json",_json({}))
+    lane=t.lane(initialize=True)
+    current=lane._current();ref=KeyRef(current.key_id,current.version)
+    generation={"key_ref":ref.record(),"key_proof":lane._commitment(ref,current.key)}
+    history=RuntimeHistory(t,lane);epoch=secrets.token_hex(16)
+    # Bind the mode to the final marker's immutable CLOSED commitment,
+    # while the independent required proof binds the final ACTIVE bytes.
+    t.endpoint.activation={**activation_base,"schema":3,"state":"PROTECTED_ACTIVE","mode":"fresh-private","closed_sha256":closed_sha}
+    config=t.rt.CONFIG.identity_digest;policy=t.policy_digest();endpoint=t.endpoint.config_digest
+    context=[history.index.scope,history.index.identity_ref,epoch,config,generation,policy,endpoint]
+    runtime={"pair_count":0,"native_count":0,"cold":retained_descriptor({},context,history.keys["aggregate"]),
+             "hot":hi.runtime_projection([]),"raw":raw_descriptor({},context,history.keys["aggregate"]),
+             "policy":policy,"endpoint_config":endpoint,"pending_token":None,"raw_pending":None,"cold_registry_max_created":None,
+             "retirement":None,"projection":{"latest":[],"days":[],"watermark":time.time(),"omitted_max":None},
+             "removed_count":0,"aborted_count":0}
+    inventory={}
+    for name,value in (("native",{}),("registry",{}),("manager",[]),("lineage",generation)):
+        digest=hmac.new(history.keys["mode"],b"history-fresh-inventory-v1\0"+name.encode()+b"\0"+hi._canonical(value),hashlib.sha256).hexdigest()
+        inventory[name]={"digest":digest,"count":1 if name=="lineage" else 0}
+    manifest={"schema":2,"kind":"fresh","source_schema":4,"source_version":"0.1.6","source_revision":revision,
+        "deployment":t.endpoint.queue,"config_digest":config,"pairs":0,"projection_sha256":hi.projection_digest([]),
+        "inventory":inventory,"generation":generation,"native_tail":None}
+    parents()
+    witness=history.index.initialize([],manifest,generation,None,epoch,runtime=runtime)
+    _need(history.index.audit()==0 and history.index.current()==witness)
+    witness2,body=history.index.runtime_root();_need(witness2==witness)
+    mode=history._mode(body);raw_mode=hi._canonical({"data":mode,"tag":history._mode_tag(mode)})
+    adoption={"epoch":witness.epoch,"manifest":body["manifest_sha256"],"marker_sha256":hi._sha(raw_mode)}
+    activation={**t.endpoint.activation,"history":adoption}
+    activation_raw=hi._canonical(activation)
+    t.endpoint.activation=activation;t.endpoint.activation_raw=activation_raw
+    required_data={**adoption,"kind":"fresh-private","activation_sha256":hi._sha(activation_raw)}
+    parents();_write(required.parent,required.name,hi._canonical({"data":required_data,"tag":history._mode_tag(["adoption",required_data])}))
+    parents();_write(marker.parent,marker.name,raw_mode)
+    parents()
+    _need(history.read_root()[0]==witness and history.verify_hot(t.lane())[2]==[] and history.index.audit()==0
+          and not os.listdir(history.registry) and private_file(history.registration_index,4096,0o600)==_json({}))
+    return activation_raw
 
 
 def migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,host_root,_clock=time.time,output_check=None,preflight=None,before=None):

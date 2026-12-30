@@ -1,6 +1,8 @@
 #!/opt/homebrew/bin/python3
 """Prepare and explicitly activate a fresh isolated file-custody installation."""
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -16,9 +18,9 @@ import resource_runtime as rt
 import resource_admission as ad
 import resource_package as pkg
 from resource_payload import CustodyScope, PrivateRecords, reject
-from resource_file_custody import initialize
-from resource_delivery import ConfiguredEndpoint
-from resource_protected import MARKER, ENDPOINT
+from resource_file_custody import initialize,FileCustody
+from resource_delivery import ConfiguredEndpoint,NativeDelivery
+from resource_protected import MARKER, ENDPOINT, FRESH_INTENT, InstalledEndpoint, pin_file
 
 DENY=b"#!/bin/sh\nexit 75\n"
 CAPS={"default":1,"heavy":1,"opportunistic":1,"unit":4,"cloud-review":4,"build":2}
@@ -55,8 +57,9 @@ def namespace():
 
 def fresh_state(*,prepared=False):
     rt.ensure_current_config();rt.check_emergency()
-    allowed={"resource-parked","resource-registration-index.json","resource-start.lock"}
+    allowed={"resource-parked","resource-registration-index.json","resource-start.lock","resource-park-controller.lock"}
     if prepared:allowed.add(ENDPOINT)
+    need(not os.path.lexists(rt.H/".local/resource-history-required-v1.json"))
     need(set(os.listdir(rt.S))<=allowed and not rt.lease_names())
     root=rt.S/"resource-parked"
     pkg.private_dir(root,0o700);need(not os.listdir(root))
@@ -112,18 +115,53 @@ def native_owner(q,client,pid):
     for path,label,pin in ((client,"pueue",client_id),(daemon,"pueued",daemon_id)):
         check=subprocess.run([str(path),"--version"],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
         need(check.returncode==0 and check.stdout.strip()==(label+" 4.0.5").encode() and executable(path,label)==pin)
-    return sock.st_dev,sock.st_ino,client_id,daemon_id
+    # A PID alone is not a process identity. Recheck its actual birth
+    # under the same native executable/socket proof across stages.
+    birth=subprocess.run(["/bin/ps","-p",str(pid),"-o","lstart="],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
+    need(birth.returncode==0 and bool(birth.stdout.strip()))
+    return sock.st_dev,sock.st_ino,client_id,daemon_id,birth.stdout.strip()
+
+
+@contextlib.contextmanager
+def fresh_host_guard(home):
+    from resource_history_runtime import fresh_host_exclusion
+    import resource_migration_route as route
+    root=fresh_host_exclusion(home)
+    if not os.path.lexists(root):
+        def verify():
+            need(fresh_host_exclusion(home)==root and not os.path.lexists(root))
+        verify();yield verify;verify()
+        return
+    with route.select_lock(root.parent.parent) as (observed,lock,stable,fd):
+        need(observed==root);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        def verify():
+            stable();need(fresh_host_exclusion(home)==root)
+        verify();yield verify;verify()
+
+
+def empty_native(raw):
+    state=pkg.strict_json(raw)
+    need(type(state) is dict and state.get("tasks")=={} and type(state.get("groups")) is dict
+         and set(state["groups"])==set(CAPS) and all(state["groups"][g]=={"parallel_tasks":n,"status":"Running"} for g,n in CAPS.items()))
+    return state
 
 
 def activate(client,pid,enable_dispatch):
+    from resource_history_runtime import initialize_fresh,SHADOW,ANCHOR_ROOT,REQUIRED,MARKER as HISTORY_MARKER
+    import resource_park as park
     home,q=namespace()
-    need(not os.path.lexists(rt.S/MARKER) and not os.path.lexists(q/"worker-authority.json"))
-    with rt.Gate(wait=10):
+    intent_path=rt.S/FRESH_INTENT
+    need(not any(os.path.lexists(p) for p in (rt.S/MARKER,intent_path,q/"worker-authority.json",home/".local"/REQUIRED)))
+    with fresh_host_guard(home) as verify_host,rt.lock(rt.S/"resource-park-controller.lock") as controller,rt.Gate(wait=10) as gate:
         fresh_state(prepared=True)
+        lock=park.dispatch_lock_pin(gate,controller)
         pkg.private_dir(q,0o700)
         for name in FOLDERS:pkg.private_dir(q/name,0o700)
-        need(set(os.listdir(q))==set(FOLDERS)|{"prepared.json","queue.yml","p.sock","p.pid"}
-             or set(os.listdir(q))==set(FOLDERS)|{"prepared.json","queue.yml","p.sock","p.pid","aliases.yml"})
+        allowed_names=set(FOLDERS)|{"prepared.json","queue.yml","p.sock","p.pid"}
+        if os.path.lexists(q/"aliases.yml"):allowed_names.add("aliases.yml")
+        if os.path.lexists(q/"aliases.yml"):
+            pkg.private_file(q/"aliases.yml",8192,0o600)
+        need(set(os.listdir(q))==allowed_names)
         data=pkg.strict_json(pkg.private_file(q/"prepared.json",4096,0o600))
         dep=data.get("deployment") if type(data) is dict else None
         need(type(dep) is str and re.fullmatch(r"[0-9a-f]{32}",dep) is not None and dep!="0"*32
@@ -131,26 +169,59 @@ def activate(client,pid,enable_dispatch):
              and pkg.private_file(home/"private-client",1024,0o700)==DENY)
         for name in ("envelopes","diagnostics","custody","output-control","output-exports"):
             need(not os.listdir(q/name))
+        generation=rt.B.resolve()
+        manifest=pkg.verify_generation(generation);need(manifest["version"]==pkg.VERSION)
         owner=native_owner(q,client,pid)
+        # Read-only before the first durable CLOSED intent. No provisional
+        # worker authority is published merely to query an empty queue.
+        probe=object.__new__(ConfiguredEndpoint);probe.root=q;probe.rt=rt
+        initial=subprocess.run([str(client),"--config",str(q/"queue.yml"),"--color","never","status","--json"],
+            cwd=q,env=probe.native_env(),stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
+        need(initial.returncode==0);empty_native(initial.stdout)
+        need(native_owner(q,client,pid)==owner)
+        verify_host();need(park.dispatch_lock_pin(gate,controller)==lock)
+        intent=pkg.canonical({"schema":1,"mode":"fresh-private","state":"CLOSED","revision":manifest["revision"],
+            "artifact_sha256":manifest["artifact_sha256"],"manager_config":data["manager_config"],"deployment":dep,
+            "queue_config":data["queue_config"],"enable_dispatch":enable_dispatch})
+        record(rt.S,FRESH_INTENT,intent)
+        intent_pin=pin_file(intent_path);need(pkg.private_file(intent_path,4096,0o600)==intent)
+        root_pins={p:pin_file(p)[:4] for p in (home,home/".local",rt.S,q,*(q/name for name in FOLDERS))}
         auth={"queue":dep,"pid":pid,"client":str(client)}
         record(q,"worker-authority.json",pkg.canonical(auth))
         endpoint=ConfiguredEndpoint(rt,ad,q,(str(rt.B/"resource-submit"),))
-        def fresh_native():
-            need(native_owner(q,client,pid)==owner and endpoint.verify()==(dep,data["queue_config"]))
-            state=pkg.strict_json(endpoint.call(["status","--json"]))
-            need(type(state) is dict and state.get("tasks")=={} and type(state.get("groups")) is dict
-                 and set(state["groups"])==set(CAPS) and all(state["groups"][g]["parallel_tasks"]==n for g,n in CAPS.items()))
-        fresh_native()
+        allowed_state=set(os.listdir(rt.S))|{ANCHOR_ROOT,HISTORY_MARKER}
+        def verified():
+            verify_host();rt.ensure_current_config();rt.check_emergency()
+            need(park.dispatch_lock_pin(gate,controller)==lock and not rt.lease_names()
+                 and (home/".local/bin").resolve(strict=True)==generation
+                 and pkg.private_file(intent_path,4096,0o600)==intent and pin_file(intent_path)==intent_pin
+                 and all(pin_file(p)[:4]==pin and p.resolve(strict=True)==p for p,pin in root_pins.items())
+                 and set(os.listdir(q))<=allowed_names|{"worker-authority.json",SHADOW}
+                 and set(os.listdir(rt.S))<=allowed_state
+                 and not os.path.lexists(rt.S/MARKER)
+                 and pkg.private_file(q/"prepared.json",4096,0o600)==pkg.canonical(data)
+                 and pkg.private_file(home/"private-client",1024,0o700)==DENY
+                 and not any(os.listdir(q/name) for name in ("envelopes","diagnostics","output-control","output-exports"))
+                 and park.read()=={}
+                 and native_owner(q,client,pid)==owner and endpoint.verify()==(dep,data["queue_config"]))
+            empty_native(endpoint.call(["status","--json"]))
+            return True
+        verified()
         scope=CustodyScope(os.geteuid(),"pueue-admission",dep)
-        digest=initialize(q/"custody",scope)
-        fresh_native();fresh_state(prepared=True)
-        # Explicit activation is the only writer. Partial failure leaves
-        # private custody/reservation, with no automatic repair or retry.
-        raw=pkg.canonical({"schema":2,"provider":"file","deployment":dep,"manager_config":data["manager_config"],
-                           "queue_config":data["queue_config"],"key_file_sha256":digest})
+        digest=initialize(q/"custody",scope);verified()
+        transport=NativeDelivery(rt,ad,endpoint,FileCustody(scope,q/"custody",digest),scope,q/"envelopes",q/"diagnostics")
+        raw=initialize_fresh(transport,gate,controller,manifest["revision"],hashlib.sha256(intent).hexdigest(),
+            {"provider":"file","deployment":dep,"manager_config":data["manager_config"],"queue_config":data["queue_config"],"key_file_sha256":digest},verified)
+        verified()
+        if enable_dispatch:
+            allowed_state.add("resource-auto-intake-enabled")
+            record(rt.S,"resource-auto-intake-enabled",b"owner enabled protected auto intake\n")
+        verified()
+        # Last durable publication. All earlier incomplete states remain
+        # CLOSED and cannot be retried or admitted as legacy.
         record(rt.S,MARKER,raw)
-        if enable_dispatch:record(rt.S,"resource-auto-intake-enabled",b"owner enabled protected auto intake\n")
-    print("ACTIVATED: file custody; protected private endpoint only")
+        active=InstalledEndpoint(rt,ad);need(active.activation_raw==raw)
+    print("ACTIVATED: fresh authenticated private history; protected endpoint only")
 
 
 def main():

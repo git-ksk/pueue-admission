@@ -19,17 +19,23 @@ from resource_payload import CustodyScope,PrivateRecords,_strict_json,reject
 
 MARKER="resource-protected-delivery-v1.json"
 ENDPOINT="resource-protected-v1"
+FRESH_INTENT="resource-history-fresh-required-v1.json"
 _HEX32=re.compile(r"[0-9a-f]{32}",re.ASCII)
 _HEX64=re.compile(r"[0-9a-f]{64}",re.ASCII)
 
 
 def selected(rt):
     """Denial-only evidence, before importing or reading any key."""
-    if os.path.lexists(rt.S/MARKER) or os.path.lexists(rt.S/ENDPOINT):return True
+    if any(os.path.lexists(rt.S/name) for name in (MARKER,ENDPOINT,FRESH_INTENT,"resource-history-active-v1.json","resource-history-anchor-v1")) or os.path.lexists(rt.H/".local/resource-history-required-v1.json"):return True
     if not os.path.lexists(rt.S):return False
     with PrivateRecords(rt.S)._directory() as fd:
         return any(name.startswith(("resource-payload","resource-envelope","resource-diagnostics"))
                    for name in os.listdir(fd))
+
+
+def pin_file(path):
+    st=path.lstat()
+    return st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink,st.st_size,st.st_mtime_ns,st.st_ctime_ns
 
 
 class InstalledEndpoint(ConfiguredEndpoint):
@@ -40,14 +46,37 @@ class InstalledEndpoint(ConfiguredEndpoint):
         with PrivateRecords(rt.S)._directory():pass
         self.activation_raw=self.private(self.marker,4096)
         data=_strict_json(self.activation_raw)
-        if (type(data) is not dict or set(data)!={"schema","provider","deployment","manager_config","queue_config","key_file_sha256"}
-                or type(data["schema"]) is not int or data["schema"]!=2 or data["provider"]!="file"
+        self.fresh_intent=None
+        base={"schema","provider","deployment","manager_config","queue_config","key_file_sha256"}
+        fresh={"state","mode","closed_sha256","history"}
+        if (type(data) is not dict or type(data.get("schema")) is not int or data["schema"] not in (2,3)
+                or set(data)!=(base|fresh if data["schema"]==3 else base) or data["provider"]!="file"
                 or any(type(data[k]) is not str or not regex.fullmatch(data[k])
                        for k,regex in (("deployment",_HEX32),("manager_config",_HEX64),
                                        ("queue_config",_HEX64),("key_file_sha256",_HEX64)))
                 or data["deployment"]=="0"*32 or data["manager_config"]!=rt.CONFIG.identity_digest):
             raise reject()
         self.activation=data
+        if data["schema"]==3:
+            import hashlib
+            import resource_package as pkg
+            value=data["history"]
+            if (data["state"]!="PROTECTED_ACTIVE" or data["mode"]!="fresh-private"
+                or type(data["closed_sha256"]) is not str or not _HEX64.fullmatch(data["closed_sha256"])
+                or type(value) is not dict or set(value)!={"epoch","manifest","marker_sha256"}
+                or not all(type(value[k]) is str and pattern.fullmatch(value[k]) for k,pattern in
+                           (("epoch",_HEX32),("manifest",_HEX64),("marker_sha256",_HEX64)))):raise reject()
+            path=rt.S/FRESH_INTENT
+            raw=pkg.private_file(path,4096,0o600);intent=pkg.strict_json(raw)
+            manifest=pkg.verify_generation(Path(rt.__file__).resolve().parent)
+            if (hashlib.sha256(raw).hexdigest()!=data["closed_sha256"] or type(intent) is not dict
+                or set(intent)!={"schema","mode","state","revision","artifact_sha256","manager_config","deployment","queue_config","enable_dispatch"}
+                or intent["schema"]!=1 or intent["mode"]!="fresh-private" or intent["state"]!="CLOSED"
+                or intent["revision"]!=manifest["revision"] or intent["artifact_sha256"]!=manifest["artifact_sha256"]
+                or any(intent[k]!=data[k] for k in ("manager_config","deployment","queue_config"))
+                or type(intent["enable_dispatch"]) is not bool):raise reject()
+            self.fresh_intent=(raw,pin_file(path))
+        elif os.path.lexists(rt.S/FRESH_INTENT):raise reject()
         super().__init__(rt,ad,rt.S/ENDPOINT,(str(rt.B/"resource-submit"),))
         self.custody_root=self.root/"custody"
         for root in (self.root/"envelopes",self.root/"diagnostics"):
@@ -59,6 +88,12 @@ class InstalledEndpoint(ConfiguredEndpoint):
     def verify(self):
         self.rt.ensure_current_config()
         if self.private(self.marker,4096)!=self.activation_raw:raise reject()
+        if getattr(self,"fresh_intent",None) is not None:
+            from resource_package import private_file
+            from resource_history_runtime import fresh_host_exclusion
+            fresh_host_exclusion(self.rt.H)
+            path=self.rt.S/FRESH_INTENT
+            if (private_file(path,4096,0o600),pin_file(path))!=self.fresh_intent:raise reject()
         queue,digest=super().verify()
         if (queue,digest)!=(self.activation["deployment"],self.activation["queue_config"]):
             raise reject()

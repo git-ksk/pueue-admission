@@ -72,8 +72,17 @@ HOME="$private_target" "$private_target/.local/bin/resource-protected-setup" act
 The command checks the prepared config, owner-only directories, daemon identity,
 canonical executable, empty native queue and group capacities. It initializes
 one random identity key and one separate AES-GCM encryption key in `custody/`
-(0700) / `keys-v1.json` (0600), then publishes the pinned file-provider activation
-under the manager gate. It never prints either key. `--enable-dispatch` explicitly
+(0700) / `keys-v1.json` (0600). Starting with v0.1.6, it first durably
+records the private CLOSED initialization intent, then initializes an empty
+authenticated history index, manager identity, generation commitment, root
+and independent anchor. The final owner-private ACTIVE marker is published
+last; until then neither producers nor the protected dispatcher may operate.
+It never prints either key. The new private installation has its own queue and
+epoch; this is not a history migration, and numeric task IDs from an older
+queue do not establish identity in this one. On any interruption, preserve
+all evidence and inspect the outcome; do not delete state or retry setup
+blindly. Compatible upgrades of existing installations use their separate
+reviewed procedure, not fresh activation. `--enable-dispatch` explicitly
 allows automatic parked intake; the owner separately schedules the existing
 `resource_park.py service-tick` against this exact private HOME. Omit this option
 if parked intake is not wanted. No timer or launchd installation is automatic.

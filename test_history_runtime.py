@@ -288,6 +288,59 @@ assert allowed==(allow=="yes")
             (b/".local"/hr.REQUIRED).touch(mode=0o600)
             child(b,False)
 
+    def test_fresh_bootstrap_real_file_provider_and_empty_index(self):
+        import resource_runtime as rt,resource_admission as ad,resource_park as park
+        import resource_delivery as delivery,resource_file_custody as fc
+        from resource_payload import CustodyScope
+        from contextlib import ExitStack
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        root=Path(temp.name).resolve();home=root/"manager";local=home/".local";state=local/"state";endpoint=state/"private"
+        for path in (home,local,state,endpoint,*(endpoint/n for n in ("envelopes","diagnostics","custody")),state/"resource-parked"):
+            path.mkdir(mode=0o700)
+        index=state/"resource-registration-index.json";index.touch(mode=0o600);index.write_bytes(b"{}")
+        intent=state/hr.FRESH_INTENT;intent.touch(mode=0o600);intent.write_bytes(b"{}")
+        scope=CustodyScope(os.geteuid(),"pueue-admission","3"*32)
+        # Same real file provider; Linux fixture substitutes only Darwin ACL API.
+        acl=patch.object(fc,"_no_acl");acl.start();self.addCleanup(acl.stop)
+        digest=fc.initialize(endpoint/"custody",scope)
+        provider=fc.FileCustody(scope,endpoint/"custody",digest)
+        e=Mock();e.root=endpoint;e.queue=scope.deployment;e.config_digest="4"*64
+        e.private=lambda p,n:delivery.ConfiguredEndpoint.private(e,p,n)
+        e.call.return_value=b'{"groups":{},"tasks":{}}'
+        with ExitStack() as stack:
+            for module,name,value in ((rt,"H",home),(rt,"S",state),(rt,"START",state/"resource-start.lock"),(rt,"INSTALLED",True),
+                (park,"ROOT",state/"resource-parked"),(park,"INDEX",index),(park,"REGISTRATION",state/"registration.json"),
+                (park,"JOURNAL",state/"reconcile.json")):
+                stack.enter_context(patch.object(module,name,value))
+            stack.enter_context(patch.object(rt,"ensure_current_config"))
+            transport=delivery.NativeDelivery(rt,ad,e,provider,scope,endpoint/"envelopes",endpoint/"diagnostics")
+            base={"provider":"file","deployment":scope.deployment,"manager_config":rt.CONFIG.identity_digest,
+                  "queue_config":e.config_digest,"key_file_sha256":digest}
+            verify=Mock(return_value=True)
+            with rt.lock(state/"resource-park-controller.lock") as controller,rt.Gate(wait=1) as gate:
+                raw=hr.initialize_fresh(transport,gate,controller,"a"*40,"b"*64,base,verify)
+                self.assertFalse((state/"resource-protected-delivery-v1.json").exists())
+                self.assertGreater(verify.call_count,10)
+                self.assertEqual(hi._parse(raw)["schema"],3)
+                self.assertEqual(hi._parse(raw)["history"],e.activation["history"])
+                self.assertEqual(list((endpoint/"envelopes").iterdir()),[])
+                self.assertEqual(list((endpoint/"history-v6/hot-manager").iterdir())[0].name,"resource-payload-delivery-identity.json")
+                import resource_migration_route as route
+                login=root/"login";login.mkdir(mode=0o700)
+                with patch.object(route,"login_home",return_value=login):
+                    self.assertTrue(hr.preselect(transport))
+                    lane=transport.lane();history=hr.RuntimeHistory(transport,lane)
+                    with history.authority_scope(gate) as read:
+                        self.assertEqual(read().root.seq,0)
+                    required=home/".local"/hr.REQUIRED
+                    raw_required=required.read_bytes();required.unlink()
+                    with self.assertRaises(hi.HistoryHeld):hr.preselect(transport)
+                    required.touch(mode=0o600);required.write_bytes(raw_required)
+                    self.assertTrue(hr.preselect(transport))
+                with self.assertRaises(hi.HistoryHeld):
+                    hr.initialize_fresh(transport,gate,controller,"a"*40,"b"*64,base,verify)
+            e.call.assert_called_with(["status","--json"])
+
     def test_unavailable_revoke_mode_sanitized_no_original_or_shadow_write(self):
         import io,sys,runpy,contextlib
         import resource_park as park
