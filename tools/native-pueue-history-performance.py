@@ -98,10 +98,6 @@ def repeat_capacity(count, prior_rows):
          and 103 <= prior_rows and prior_rows + 2*count + 1 <= 256)
     return 2*count
 
-OLD_SEED_POLL_SECONDS=.25
-
-
-
 class HistoryFixture(Fixture):
     def local(self,program,args,*,cwd=None,expected=0):
         need(program in ("resource-submit","resource_park.py","resource-status","resource-guard"))
@@ -174,11 +170,12 @@ class HistoryFixture(Fixture):
                 self.last_route_wall["dispatch_seconds"]=getattr(self,"last_tick_wall",None)
             dispatcher=self.last_tick_seconds
         row=self.terminal(ident,mode)
-        need(row['group']==group and all(self.rows()[i]==r for i,r in before.items()))
+        need(row['group']==group)
         receipt=self.receipt(ident)
         need(receipt['pueue_state']=='Done' and receipt['payload_exit_code']==0
              and receipt['cleanup_fence']=='NO_FENCE_OBSERVED')
         after=self.rows()
+        need(all(after[i]==r for i,r in before.items()))
         if keyed:
             again,_=self.local('resource-submit',args,cwd=work)
             need(again.strip().decode()==ident and self.rows()==after)
@@ -252,10 +249,10 @@ class HistoryFixture(Fixture):
         self.installed("activate","--confirm-private","--client",self.client,"--daemon-pid",
                        str(self.child.pid),"--enable-dispatch")
 
-    def populate(self,count):
+    def populate(self,count,*,start=0):
         # Use the ordinary private CLI. Every successful seed has a real
         # started worker, exit receipt and unique marker, no imported rows.
-        for n in range(count):
+        for n in range(start,start+count):
             mode="seed-"+str(n)
             work=self.root/("work-"+mode);work.mkdir(mode=0o700)
             out,err=self.local("resource-submit",["unit","--label","performance-seed",
@@ -264,6 +261,34 @@ class HistoryFixture(Fixture):
             need(not err and ident.isdigit())
             self.terminal(ident,mode)
             if (n+1)%16==0:print(json.dumps({"completed":n+1}),flush=True)
+
+    def exercise_retirement(self):
+        """Reach the smallest supported HOT cap, then refill after each cycle."""
+        self.stage="retirement-enable"
+        self.installed("history","enable","--confirm-retirement","--hot-high","8","--hot-hard","9")
+        self.populate(9)
+        for cycle in range(3):
+            self.stage="retirement-capacity"
+            before=self.rows()
+            status=json.loads(self.installed("history","status"))
+            need(len(before)==status["hot"]==9 and status["pressure"]=="HARD"
+                 and status["removed"]==cycle)
+            self.local("resource-submit",["unit","--label","capacity-denial","--","/usr/bin/true"],expected=75)
+            need(self.rows()==before)
+            self.stage="retirement-archive"
+            need(self.installed("history","tick").strip()==b"HISTORY ARCHIVED" and self.rows()==before)
+            self.stage="retirement-remove"
+            need(self.installed("history","tick").strip()==b"HISTORY REMOVED")
+            oldest=min(before,key=int)
+            need(self.rows()=={k:v for k,v in before.items() if k!=oldest})
+            self.stage="retirement-refill"
+            self.populate(1,start=9+cycle)
+        status=json.loads(self.installed("history","status"))
+        need(status["removed"]==3 and status["native"]==status["hot"]==9)
+        need(all((self.root/f"work-seed-{n}/executions").read_bytes()==b"run\n" for n in range(12)))
+        self.installed("history","disable","--confirm-retirement")
+        self.stop()
+        print(json.dumps({"capacity_restored":3,"executions":12,"native":9}))
 
     def audit(self,a,count):
         rows=self.rows()
@@ -386,12 +411,13 @@ def history_args(argv=None):
     for name in ("pueue","pueued","artifact","sha256","revision"):p.add_argument("--"+name,required=True)
     choice=p.add_mutually_exclusive_group(required=True)
     choice.add_argument("--create",type=int,choices=(3,128,200))
+    choice.add_argument("--exercise-retirement",action="store_true")
     choice.add_argument("--reuse",type=Path)
     p.add_argument("--dataset-sha256")
     p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
     a=p.parse_args(argv)
     if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
-    if a.create and a.repeat_headroom:p.error("measure only a verified dataset")
+    if not a.reuse and a.repeat_headroom:p.error("measure only a verified dataset")
     return a
 
 def main():
@@ -402,6 +428,9 @@ def main():
     fd=os.open(root,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if a.exercise_retirement:
+            f.prepare(a);f.exercise_retirement()
+            return
         if a.create:
             f.prepare(a);f.populate(a.create);f.seal(a,a.create)
             return

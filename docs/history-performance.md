@@ -20,6 +20,11 @@ uses genuine terminal jobs from the fresh installed CLI. The timer stays
 disabled so the accumulated history is retained. The test takes its own
 private daemon offline before issuing a receipt. Keep the directory in place.
 
+Run `"${driver[@]}" --exercise-retirement` separately to check capacity recovery.
+This creates an independent queue, enables retirement with a nine-job HOT cap,
+checks admission refusal at the cap and runs three archive/remove/refill cycles.
+It calls the installed tick explicitly and does not load a LaunchAgent.
+
 Reuse checks the external digest, fixture format, endpoint path and inode,
 package and executable digests, owner and file inventory before daemon startup.
 It consumes the old receipt, starts only that fixture, checks native row parity,

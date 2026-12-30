@@ -171,15 +171,17 @@ class HistoryHeadroomMetrics(unittest.TestCase):
     def test_refactored_route_preserves_direct_and_keyed_argv_and_single_marker(self):
         for route in ("deploy","unit"):
             with self.subTest(route=route),tempfile.TemporaryDirectory() as folder:
-                f=object.__new__(Fixture);f.root=Path(folder);state={}
+                f=object.__new__(Fixture);f.root=Path(folder)
+                state={str(i):{"status":{"Done":{"result":"Success"}}} for i in range(2,130)}
                 commands=[]
                 def local(program,argv,**kw):
                     commands.append((program,argv))
-                    if not state:
+                    if "1" not in state:
                         state["1"]={"status":{"Stashed":{"enqueue_at":None}}}
                     return b"1\n",b""
                 f.local=local
-                f.rows=lambda:json.loads(json.dumps(state))
+                from unittest.mock import Mock
+                f.rows=Mock(side_effect=lambda:json.loads(json.dumps(state)))
                 f.tick_history=lambda:"DISPATCH 1"
                 f.last_tick_seconds=3.1
                 def terminal(ident,mode):
@@ -196,6 +198,7 @@ class HistoryHeadroomMetrics(unittest.TestCase):
                 if route=="unit":first+=["--request-id","current-route-unit"]
                 first+=["--","/bin/sh","-c","printf 'run\\n' >> executions"]
                 self.assertEqual(commands,[("resource-submit",first)]*(3 if route=="unit" else 1))
+                self.assertLessEqual(f.rows.call_count,6)
                 self.assertEqual(proof["dispatch_seconds"],3.1 if route=="unit" else None)
 
 
