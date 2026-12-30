@@ -172,3 +172,282 @@ def _retire_sources(source,check_committed,check_archive):
                 del expected[name]
                 hi._need(_directory_inventory(fd)==(directory.parent,expected))
     hi._need(_check_sources(source,retired=True) and check_committed() is True and check_archive() is True)
+
+
+def _source_identity(source,retired):
+    # Only HMAC of this private identity is stored in the plan. Include exact
+    # peers as well as selected filenames; never export raw payload or paths.
+    return [[d.category,list(d.parent),[[n,list(p)] for n,p in d.entries.items()
+                 if not retired or n not in d.selected]] for d in source.directories]
+
+def _source_proof(key,raw,hot,records,source,index_bytes,retired):
+    return hmac.new(key,b"history-retirement-source-v1\0"+hi._canonical([
+        raw,hot,records,_source_identity(source,retired),hi._sha(index_bytes),retired]),hashlib.sha256).hexdigest()
+
+def _source_specs(t,history,token,record,ident):
+    return (("envelope",history.envelopes,lambda n:n.startswith(token+".") or n==record["alias"]+".intent"),
+            ("diagnostic",history.diagnostics,lambda n:n.startswith(token+".")),
+            ("manager",history.manager,lambda n:n=="resource-payload-token-"+token+".json"),
+            ("waiting",t.rt.S/"resource-waiting",lambda n:n==token+".json"),
+            ("outcome",t.rt.S/"resource-outcomes",lambda n:n in (token+"-launch.json",token+"-exit.json")),
+            ("registry",history.registry,lambda n:n==ident+".json"))
+
+def _verify_no_target_output(t,token):
+    """Existing controls are not retired by C3. Preserve their access rights."""
+    from resource_compatible_upgrade import output_snapshot
+    from resource_output import OutputService,OutputPolicy
+    root=t.endpoint.root;control=output_snapshot(root)["dirs"]["output-control"]
+    if control is None:return
+    names=[name for name,_ in control[1] if name.endswith(".grant")]
+    if not names:return
+    service=OutputService(t,OutputPolicy(),root/"output-control",root/"output-exports")
+    lane=t.lane()
+    with PrivateRecords(root/"output-control")._directory() as fd:
+        for name in names:
+            grant=service.control.signed(lane,fd,name)
+            hi._need(grant["request"]["token"]!=token)
+
+def _lock_target_worker(t,token,kind,stack):
+    """Nonblocking existing lock acquisition, no worker creation or stop."""
+    import fcntl
+    from resource_compatible_upgrade import lock_pin
+    slot="extra" if kind=="parallel" else "v2-"+token
+    names=["resource-"+slot+("-slot" if slot=="extra" else "")+".lock",
+           "resource-"+slot+"-health.lock"]
+    held=[]
+    for name in names:
+        p=t.rt.S/name
+        fd=os.open(p,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK)
+        stack.callback(os.close,fd)
+        pin=lock_pin(p,fd,empty=False)
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        hi._need(lock_pin(p,fd,empty=False)==pin)
+        held.append((p,fd,pin))
+    def check():
+        hi._need(all(lock_pin(p,fd,empty=False)==pin for p,fd,pin in held))
+        return True
+    return check
+
+def _archive_locked(t,token,gate,controller,check_host,check_worker,output_check,now):
+    """One real Gate/controller-held, already-terminal archive transition.
+
+    Does not remove a native row, start a job, resolve ambiguity or retry a
+    journal. A partial operation is denied by the authenticated index fence.
+    """
+    import runpy
+    import resource_delivery as delivery
+    import resource_history_runtime as hr
+    import resource_history_lookup as hl
+    import resource_history_cold as hc
+    import resource_history_projection as projection
+    import resource_migration_route as route
+    import resource_park as park
+    import resource_waiting as waiting
+    from resource_compatible_upgrade import verify_output_quiescent
+    from resource_payload import _json
+    history=t.history_runtime
+    hi._need(history is not None and history.transport is t and hi._hex(token,hi._HEX32)
+             and t.history==history.envelopes and t.manager_root==history.manager
+             and t.diagnostic_root==history.diagnostics and park.ROOT==history.registry
+             and park.INDEX==history.registration_index and hi._finite_time(now))
+    lock=park.dispatch_lock_pin(gate,controller)
+    def fence():
+        hi._need(check_host() is True and check_worker() is True
+                 and park.dispatch_lock_pin(gate,controller)==lock and not t.rt.lease_names()
+                 and not t.rt.exists_strict(park.REGISTRATION) and not park.journal_exists()
+                 and not t.rt.exists_strict(park.FREEZE))
+        t.rt.ensure_current_config();t.rt.check_emergency();t.endpoint.verify()
+        return True
+    fence()
+    output_digest=verify_output_quiescent(t,output_check)
+    _verify_no_target_output(t,token)
+    records,registry_pin=park._dispatch_registry()
+    hi._need(not any(rec["phase"]=="dispatching" for rec in records.values()))
+    t.unfinished_direct()
+    obs=t.capture_dispatch(gate,controller);raw=hr._migration_raw(t)
+    hi._need(delivery._dispatch_digest(raw)==obs.evidence["raw"]
+             and all(set(row["status"]) in ({"Done"},{"Stashed"}) for row in raw["tasks"].values()))
+    park._registration_queue_proof(obs.state,records,obs.fingerprint)
+    with t.dispatch_read_scope(gate):
+        lane=t.lane()
+        with lane.snapshot_generation():
+            witness,root,pairs=history.verify_hot(lane)
+            hi._need(hi._c_enabled(root["runtime"]))
+            pair=dict(pairs).get(token)
+            hi._need(pair is not None and pair["binding"] is not None)
+            ident=pair["binding"]["task_id"]
+            hi._need(root["native_tail"] is not None and int(ident)<int(root["native_tail"]["task_id"])
+                     and ident in obs.evidence["rows"])
+            for row in raw["tasks"].values():
+                deps=row["dependencies"]
+                hi._need(type(deps) is list and all(type(v) is int and v>=0 for v in deps) and int(ident) not in deps)
+            bound,digest,contract,_=obs.evidence["rows"][ident]
+            hi._need(bound.token==token and pair["contract"]==contract and bound.context.request_alias==pair["alias"]
+                     and hi._canonical(hr._record(lane,bound.context,bound.native))==hi._canonical(pair))
+            row=obs.state["tasks"][ident]
+            hi._need(set(row["status"])=={"Done"})
+            lane.verify_release(bound)
+            attempt=waiting.native_attempt(row["status"])
+            hi._need(attempt is not None)
+            lane.verify_entered(bound,attempt)
+            status_module=runpy.run_path(str(Path(t.rt.__file__).resolve().parent/"resource-status"))
+            terminal=route.normalize_protected_receipt(status_module["payload_observation"](obs.state,ident),ident)
+            hi._terminal(terminal,pair["binding"])
+            hi._need(terminal["payload_state"]=="EXIT_OBSERVED")
+            payload=lane.inspect(bound)
+            telemetry=runpy.run_path(str(Path(t.rt.__file__).resolve().parent/"resource-telemetry"))
+            hashes=lane.telemetry_digests(row,list(map(os.fsdecode,payload.argv)))
+            info=telemetry["managed"](row,lookup=lambda r,argv:hashes if r is row and argv==list(map(os.fsdecode,payload.argv)) else None)
+            hi._need(info is not None and info[:2]==(bound.context.kind,token))
+            rec=records.get(ident);order=None
+            if bound.context.route=="park":
+                hi._need(rec is not None and rec["phase"]=="dispatched" and rec["authorized"] is True
+                         and rec["token"]==token and rec["request_id"]==pair["alias"] and rec["request_hash"]==contract
+                         and rec["task_created_at"]==pair["binding"]["created_at"] and rec["fingerprint"]==digest)
+                order=rec["created"]
+            else:hi._need(rec is None)
+            inventory_fact=(ident,row["created_at"],telemetry["timestamp"](row["created_at"]),
+                            telemetry["job_key"](ident,row),info,telemetry["state_fields"](row))
+            # Exact existing telemetry semantics, including no fabricated
+            # payload result or registry order when no dispatch record exists.
+            fact={"task_id":inventory_fact[0],"key":inventory_fact[3],"created":inventory_fact[2],
+                  "kind":info[0],"repo_hash":info[2],"command_hash":info[3],
+                  "enqueued":inventory_fact[5][1],"started":inventory_fact[5][2],"ended":inventory_fact[5][3],
+                  "result":inventory_fact[5][4],"exit_code":inventory_fact[5][5],"registry_created":order}
+            facts={"schema":1,"proof_kind":"STARTED_EXIT","kind":info[0],"group":row["group"],"telemetry":fact}
+            hi._terminal_facts(facts,pair["binding"],terminal,"ARCHIVED")
+            _,cold,_,_=history._partition(raw,(witness,root,pairs))
+            t._reconfirm_dispatch()
+    # No read-only custody view survives any journal, ciphertext, registry,
+    # index or source mutation. The exact captured private bytes are bounded.
+    source=_capture_sources(_source_specs(t,history,token,pair,ident))
+    envelope={k.split("/",1)[1] for k in source.items if k.startswith("envelope/")}
+    hi._need({pair["alias"]+".intent",*(token+s for s in (".reserved",".sealed",".bound",".release",
+              ".invoked",".attempt-observed",".entered",".claimed"))}<=envelope
+             and source.items["envelope/"+token+".claimed"]==b"claimed\n"
+             and "manager/resource-payload-token-"+token+".json" in source.items
+             and "waiting/"+token+".json" in source.items and "outcome/"+token+"-launch.json" in source.items
+             and "outcome/"+token+"-exit.json" in source.items
+             and ("registry/"+ident+".json" in source.items)==(ident in records))
+    if bound.context.route in ("direct","deploy"):
+        hi._need(token+".direct-returned" in envelope)
+    # Full source proof establishes the exact historical raw row and
+    # ciphertext, before changing the HOT identity or any artifact.
+    items={**source.items,"native/row.json":hi._canonical(raw["tasks"][ident])}
+    context=[history.index.scope,history.index.identity_ref,witness.epoch]
+    prepared=_prepare_archive(token,items,history.keys["archive"],context)
+    issuance=hc.ColdIssuance(hr._scope_tuple(history.index.scope),hr._ref_tuple(history.index.identity_ref),
+        witness.epoch,pair["alias"],contract,hl.Binding(**pair["binding"]),hr._ref_tuple(pair["key_ref"]),
+        pair["key_proof"],bound.context.manager_config,bound.context.policy,digest,terminal,prepared.descriptor,True)
+    pinned=hc.pin_full_auth_source(raw["tasks"][ident],issuance,history.keys["cold"])
+    archived={**pair,"state":"ARCHIVED","terminal":terminal,"archive":prepared.descriptor,
+              **hc.issue_retained_fields(raw["tasks"][ident],pinned,history.keys["cold"]),"terminal_facts":facts}
+    projected=projection.prepare_append(history,root,facts,now)
+    hot_after=[(k,v) for k,v in pairs if k!=token];records_after={i:r for i,r in records.items() if i!=ident}
+    index_path=history.registration_index
+    with PrivateRecords(index_path.parent)._directory() as fd:
+        index_bytes,index_pin=hi._read(fd,index_path.name,max(park.REGISTRATION_INDEX_LIMIT,park._index_size(park.registration_index(records))))
+    index_after=_json(park.registration_index(records_after)) if rec is not None else index_bytes
+    hi._need(park._exact_index(park._validate_index(hi._parse(index_bytes)),park.registration_index(records)))
+    cold_after=hr.retained_descriptor({**cold,ident:raw["tasks"][ident]},hr.aggregate_context(history.index,root),history.keys["aggregate"])
+    def source_digest(retired,observed_hot,observed_records,observed_index):
+        return _source_proof(history.keys["archive"],obs.evidence["raw"],hi.runtime_projection(observed_hot),
+                             observed_records,source,observed_index,retired)
+    before=source_digest(False,pairs,records,index_bytes);after=source_digest(True,hot_after,records_after,index_after)
+    plan=history.index.plan_retirement(witness,token,archived,pairs,cold_after,projected.projection_after,before,after)
+    plan_sha=hi._sha(hi._canonical(plan))
+    fence();obs.check();t._recheck_dispatch_keys(obs.evidence["custody"])
+    hi._need(t._snapshot_metadata_pin()==obs.evidence["metadata"] and park._dispatch_registry(records)[1]==registry_pin
+             and delivery._dispatch_digest(hr._migration_raw(t))==obs.evidence["raw"]
+             and verify_output_quiescent(t,output_check)==output_digest and _check_sources(source))
+    root_witness=history.index.begin_retirement(witness,plan,pairs)
+    phase=["prepared"]
+    def check_plan():
+        fence()
+        with history._retirement_active_scope(plan,phase[0]):pass
+        hi._need(output_check()==output_digest)
+        return True
+    _publish_archive(history.archive,prepared,items,history.keys["archive"],check_plan)
+    projection.publish(projected,check_plan)
+    def check_archive():
+        return (_read_archive(history.archive,prepared,items,history.keys["archive"])==archived["archive"]
+                and projection.verify(projected,plan["projection_after"]) is True)
+    def verify(expected,stage):
+        hi._need(hi._canonical(expected)==hi._canonical(plan))
+        retired=stage=="archive_retired"
+        if retired and phase[0]=="archive_committed" and verify.finished:phase[0]="verified"
+        check_plan();hi._need(check_archive() and _check_sources(source,retired=retired)
+             and delivery._dispatch_digest(hr._migration_raw(t))==obs.evidence["raw"]
+             and verify_output_quiescent(t,output_check)==output_digest)
+        t._recheck_dispatch_keys(obs.evidence["custody"])
+        with t.dispatch_read_scope(gate):
+            fresh=t.lane()
+            with fresh.snapshot_generation():
+                observed_hot=history.hot_pairs(fresh)
+                with history._retirement_active_scope(plan,phase[0]) as (_,pending_root):
+                    hi._need(hi.runtime_projection(observed_hot)==pending_root["runtime"]["hot"])
+                t._reconfirm_dispatch()
+        observed_records=park.read()
+        with PrivateRecords(index_path.parent)._directory() as fd:
+            observed_index,_=hi._read(fd,index_path.name,max(park.REGISTRATION_INDEX_LIMIT,len(index_bytes),len(index_after)))
+        hi._need(hi._canonical(observed_records)==hi._canonical(records_after if retired else records)
+                 and observed_index==(index_after if retired else index_bytes))
+        proof=source_digest(retired,observed_hot,observed_records,observed_index)
+        hi._need(proof==(after if retired else before))
+        if retired:verify.finished=True
+        return {"plan_sha256":plan_sha,"stage":stage,"archive":archived["archive"],
+                "projection":projected.projection_after,"source_proof":proof}
+    verify.finished=False
+    root_witness=history.index.commit_archive(root_witness,plan_sha,pairs,verify)
+    phase[0]="archive_committed"
+    _retire_sources(source,check_plan,check_archive)
+    if rec is not None:
+        check_plan()
+        with PrivateRecords(index_path.parent)._directory() as fd:
+            hi._need(hi._read(fd,index_path.name,max(park.REGISTRATION_INDEX_LIMIT,len(index_bytes)))==(index_bytes,index_pin))
+            hi._replace(fd,index_path.name,index_after,index_pin)
+    result=history.index.finish_archive(root_witness,plan_sha,hot_after,verify)
+    fence()
+    hi._need(history.read_root()[0]==result and _check_sources(source,retired=True) and check_archive()
+             and hi._canonical(park.read())==hi._canonical(records_after)
+             and delivery._dispatch_digest(hr._migration_raw(t))==obs.evidence["raw"])
+    return result
+
+def archive_one(transport,token):
+    """One explicit owner-authorized C operation; no default/periodic call yet."""
+    import contextlib
+    import time
+    import resource_park as park
+    import resource_migration_route as route
+    from resource_compatible_upgrade import migration_output_fence
+    t=transport;history=t.history_runtime
+    hi._need(history is not None and hi._hex(token,hi._HEX32))
+    # Host selected authority is held continuously before manager locks;
+    # normal observers always use read_root and deny pending transactions.
+    history.read_root();required=history.expected(t)
+    login=Path(required["data"]["host_root"]).parent.parent
+    with route.select_lock(login) as (host,lock,stable,_):
+        raw,selected,manager,generation=route.read_active(host,lock,login)
+        hi._need(manager==t.rt.H and selected.get("schema")==2
+                 and Path(t.rt.__file__).resolve()==generation/"resource_runtime.py")
+        def check_host():
+            stable()
+            hi._need(route.package.private_file(host/"selector.json",16384,0o600)==raw
+                     and not os.path.lexists(host/"compatible-upgrade-pending.json"))
+            route.verify_manager(manager,generation,selected)
+            return True
+        with t.rt.lock(t.rt.S/"resource-park-controller.lock") as controller,t.rt.Gate(wait=0) as gate:
+            with contextlib.ExitStack() as stack:
+                # Determine kind only from actual scoped authenticated B3
+                # binding; _archive_locked independently recaptures all.
+                with t.dispatch_read_scope(gate):
+                    lane=t.lane()
+                    _,_,pairs=history.verify_hot(lane)
+                    pair=dict(pairs).get(token)
+                    hi._need(pair is not None and pair["binding"] is not None)
+                    binding=__import__("resource_payload").ManagedBinding(**pair["binding"])
+                    kind=lane.bound_attempt(binding).context.kind
+                    t._reconfirm_dispatch()
+                check_worker=_lock_target_worker(t,token,kind,stack)
+                output_check,_=stack.enter_context(migration_output_fence(t.endpoint.root))
+                return _archive_locked(t,token,gate,controller,check_host,check_worker,output_check,time.time())

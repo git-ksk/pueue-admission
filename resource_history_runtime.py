@@ -379,12 +379,14 @@ class RuntimeHistory:
                 "manifest":root["manifest_sha256"],"manager_config":root["config_digest"],
                 "policy":root["runtime"]["policy"],"endpoint_config":root["runtime"]["endpoint_config"],"dirs":dirs}
 
-    def read_root(self):
+    def _verify_active_root(self,witness,root,before,check_root):
+        """Authenticate mode/custody against one scoped index witness.
+        Internal retirement callers must supply the exact pending-plan scope;
+        normal read_root retains its ordinary denial behavior.
+        """
         t=self.transport
         t.endpoint.verify()
-        before=t.endpoint.private(self.marker,MODE_LIMIT)
         mode=hi._parse(before)
-        witness,root=self.index.runtime_root()
         provider=t._dispatch_custody or t.provider
         lane=ManagedLane(self.envelopes,t.scope,provider,t.authority)
         current=provider.current_encrypt_key(t.scope);ref=KeyRef(current.key_id,current.version)
@@ -406,8 +408,23 @@ class RuntimeHistory:
         # Archive path identity is pinned by the marker without opening
         # its directory or files on an ordinary read.
         _need(t.endpoint.private(self.marker,MODE_LIMIT)==before and self.expected(t)==required
-              and self.index.current()==witness)
+              and check_root() is True)
         return witness,root
+
+    def read_root(self):
+        self.transport.endpoint.verify()
+        before=self.transport.endpoint.private(self.marker,MODE_LIMIT)
+        witness,root=self.index.runtime_root()
+        return self._verify_active_root(witness,root,before,lambda:self.index.current()==witness)
+
+    @contextlib.contextmanager
+    def _retirement_active_scope(self,plan,phase):
+        self.transport.endpoint.verify()
+        before=self.transport.endpoint.private(self.marker,MODE_LIMIT)
+        with self.index._retirement_read_scope(plan,phase) as (witness,root,check_root):
+            self._verify_active_root(witness,root,before,check_root)
+            yield witness,root
+            self._verify_active_root(witness,root,before,check_root)
 
     def activate(self):
         self.read_root()
