@@ -173,7 +173,11 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  if rt.INSTALLED and not protected:raise rt.Deferred('protected submission required')
  if rt.INSTALLED:_check_index_capacity(records,request_id)
  token=transport.new_token() if protected else uuid.uuid4().hex
- if protected:transport.preflight_token(token)
+ if protected:
+  transport.preflight_token(token)
+  if getattr(transport,'history_runtime',None) is not None:
+   transport.history_runtime.check_pending_order(records,time.time())
+   transport.history_preflight_capacity(token)
  elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
  argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2',*rt.config_worker_args(),'--',*cmd]
  stage=getattr(transport,'intake_stage',None) if protected else None
@@ -181,6 +185,8 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  # Persist intent before the non-idempotent external action. A crash, lost
  # response or failed registry sync leaves the journal to block dispatch.
  intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':(rt.SOURCE_DELIVERY.request_hash(kind,label,disk,floor,cmd,cwd) if rt.SOURCE_DELIVERY is not None else hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest()),'request_id':request_id}
+ if protected and getattr(transport,'history_runtime',None) is not None:
+  transport.history_runtime.check_pending_order(records,intent['created'])
  owned=write_registration_intent(intent)
  sync_state()
  try:rt.ensure_current_config()
@@ -213,6 +219,8 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
    # record/index or retire the journal after an ambiguous external add.
    if _index_size(index)>REGISTRATION_INDEX_LIMIT:
     raise rt.Deferred('registration index size exceeds reserved capacity')
+  if protected and getattr(transport,'history_runtime',None) is not None:
+   transport.history_runtime.check_pending_order(records,rec['created'])
   if stage is not None:stage('registry-commit')
   save(i,rec)
   if rt.INSTALLED:
@@ -736,6 +744,7 @@ def _recover_committed_registration(transport,gate,controller,deadline,report):
 def _protected_read(transport,gate,controller,expected):
  _dispatch_fence()
  records,pin=_dispatch_registry(expected)
+ if getattr(transport,'history_runtime',None) is not None:transport.history_runtime.check_pending_order(records)
  observation=transport.capture_dispatch(gate,controller)
  if _dispatch_registry(records)[1]!=pin:raise rt.Deferred('dispatch registry changed')
  _dispatch_fence()
@@ -1004,7 +1013,14 @@ def pending_groups(s):
  # remains a global hold. Running leased work is evaluated by admission.
  blocked=set();all_groups=set(ad.CAP)
  for t in s['tasks'].values():
-  status=t['status'];info=ad.task_info(t)
+  status=t['status']
+  # Only unambiguous native inactive states bypass wrapper parsing. Keep
+  # the old path for unknown, mixed or malformed status/command shapes.
+  if (type(status) is dict and len(status)==1
+      and (('Done' in status and type(status['Done']) is dict)
+           or ('Stashed' in status and type(status['Stashed']) is dict))
+      and type(t.get('command','')) is str):continue
+  info=ad.task_info(t)
   if 'Queued' not in status and 'Running' not in status and 'Paused' not in status:continue
   if not info or 'Paused' in status:return all_groups
   if 'Running' in status and rt.exists_strict(rt.lease_path('v2-'+info[1])):continue
@@ -1053,9 +1069,24 @@ def main():
   except (rt.Deferred,RuntimeError,ValueError,TypeError,KeyError,AttributeError):diagnostic('HOLD authority')
  elif a.action=='revoke':
   with rt.Gate(wait=30):
+   if rt.INSTALLED:
+    from types import SimpleNamespace
+    from resource_history_runtime import preselect
+    from resource_protected import ENDPOINT
+    # Denial remains available in verified legacy-disabled mode. An
+    # expected active history must select/authenticate the shadow or HOLD;
+    # never report revocation against preserved pre-adoption registry.
+    try:
+     if preselect(SimpleNamespace(rt=rt,endpoint=SimpleNamespace(root=rt.S/ENDPOINT))):
+      rt.activate_protected_fixture_observer()
+      if getattr(rt.SOURCE_DELIVERY,'history_runtime',None) is None:raise rt.Deferred('history revocation unavailable')
+    except (RuntimeError,ValueError,TypeError,KeyError,OSError,AttributeError,ImportError):
+     raise rt.Deferred('history revocation unavailable') from None
    records=read();r=records[a.id]
    if r['phase']!='parked':raise rt.Deferred('only an undispatched registration can be revoked')
-   save(a.id,{**r,'phase':'revoked','authorized':False})
+   revoked={**r,'phase':'revoked','authorized':False}
+   save(a.id,revoked)
+   if read().get(a.id)!=revoked:raise rt.Deferred('registration revocation unavailable')
   print('Automation authorization revoked; queue unchanged')
  elif a.action=='freeze':
   try:
@@ -1068,6 +1099,9 @@ def main():
   with rt.Gate(wait=10):
    s=rt.state();print(json.dumps([{'id':i,'phase':r['phase'],'age_seconds':round(time.time()-r['created']),'request_id':r.get('request_id'),'queue_state':list(s['tasks'].get(i,{}).get('status',{}))} for i,r in read().items()]))
 if __name__=='__main__':
- try:main()
+ # Canonical module holds the runtime-selected registry and index. Direct
+ # execution and runpy must not create a second default-path authority.
+ from resource_park import main as canonical_main
+ try:canonical_main()
  except rt.Deferred as exc:raise SystemExit(rt.refuse(exc)) from None
  except (OSError,ValueError,KeyError,subprocess.SubprocessError):raise SystemExit(rt.refuse('parked operation unavailable')) from None

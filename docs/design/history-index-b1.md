@@ -1,0 +1,30 @@
+# Phase B1: read-only keyed-history decision seam (#45/#53)
+
+Base is the reviewed Phase A index prototype. B1 is a separate synthetic module/test, not runtime wiring, migration, package inclusion, or a native/pruning operation.
+
+## Existing contract and future placement
+
+resource_delivery.NativeDelivery.submit currently checks raw legacy request receipt (resource_park.request_outcome), then builds authenticated ManagedContext under START Gate; after exact payload, ctx.request_alias and lane.request_digest(ctx) exist, it calls park.auto_intake. request_outcome matches unique registry alias, exact contract, native task and projected dispatch fingerprint; register_locked repeats lookup before registration journal/native add. Direct/parallel/deploy/readonly/cloud-run and already verified raw legacy receipt paths stay outside this seam. B2 must preserve these exact contracts, authenticate native/virtual fingerprints, and integrate before any journal/reservation/add. B1 does none of that.
+
+## Interface and authority boundary
+
+resolve_keyed_history(route, alias, contract, expected, observe_authority, index, read_hot) returns a typed read-only decision. The future trusted adapter must independently verify the existing host/START/controller lock/caller, provider identity/current encryption generation, configuration and cutover selector before supplying exact immutable Authority and on each observe_authority call; these are synthetic injected assertions in B1, not a new authentication protocol or permissible production shortcut. The expected authority must not be derived from merely observing a file is absent. Gate/provider flags must be exact true; exact selector/config/gate digest, scope, identity and generation, and root witness are checked before and after. Unexpected/unknown mode, drift, lost lock or failed read HOLD.
+
+Explicit LEGACY_DISABLED + verified all index/anchor/intent/residue strata absent + no index object/root witness yields LEGACY_PATH only; actual legacy behavior remains unchanged in future caller. EXPECTED_ACTIVE + verified current evidence and actual HistoryIndex required; missing/corrupt/partial/intent/residue/unknown never invokes legacy. For active read, verify actual index.current, authenticated root metadata (identity/scope/config/generation) against expected, use the exact same private alias-resolution scope backing public index.resolve_alias(alias,contract), pin its initial root/anchor and selected shard inode/content-derived witnesses across the whole hot receipt callback and final caller/current authority checks; scope exit rechecks every selected pin and authenticated root/anchor before any decision returns. A missing/replaced/corrupted selected shard HOLD even if root bytes remain unchanged. One/two target shard reads only, no duplicate/full scan, cold decrypt or append.
+
+read_hot is an injected **read-only** target lookup keyed by alias and contract (never bare numeric task ID), obligated to independently verify and return exact current-authority-bound HotWitness (not merely echo the supplied authority): either verified absence, exact independent registry+authenticated projected native receipt, or unbound/conflict/unavailable/unknown. Positive registry receipt corresponds to existing request_outcome (alias, contract, token, id, native birth, projected fingerprint); native proof additionally binds actual config/queue/task birth, context alias/contract and fingerprint. B1 validates equality to the immutable index binding and both sides; it does not compute a fingerprint or grant release. HOT_EXISTING is descriptive only, even if the existing registry phase is held/revoked or authorized is false (the old exact request receipt may still identify an existing task). The authenticated root manager-configuration digest and native endpoint binding configuration digest are distinct fields; B2 validates both independently, not by conflating them. B2 must produce these proofs from genuine existing protected APIs under the same Gate, not trust raw native JSON or these synthetic flags.
+
+| Index outcome | Required hot evidence | B1 outcome |
+|---|---|---|
+| ABSENT | Independently verified alias absence | VERIFIED_MISS (internal only; no permission to add) |
+| HOT | Exact bound existing registry/native receipt, same alias/token/contract/birth/config/fingerprint | HOT_EXISTING with typed binding/phase/native state, not bare numeric ID |
+| HOT unbound/missing/conflicting | any | HOLD |
+| ARCHIVED | Verified target alias absence from hot | ARCHIVED + typed historical terminal summary, no native task ID returned, no replay |
+| ABORTED | Verified target alias absence from hot | ABORTED, no success or replay |
+| Any wrong contract, stale, partial, conflicting, unknown | any | HOLD |
+
+An unrelated current native task with a reused numeric ID never becomes historical authority; archived result is selected only by the permanent authenticated alias/contract crosslink. Any contradictory target hot proof HOLD. Every result is read-only; OUT_OF_SCOPE denotes existing non-keyed/direct/raw path unchanged, never a grant. No launch/write/native client/cold decrypt functions are imported or called.
+
+## Acceptance
+
+Synthetic clean legacy parity, active missing/corrupt/stale/intent/residue, exact ARCHIVED, contract conflict, ABORTED, HOT exact/missing/unbound/fingerprint or birth/token mismatch, ABSENT verified miss/contradiction, reused numeric ID not matched, identity/selector/config/generation/root drift/lock lost, direct/raw untouched. With 1k/10k actual synthetic cold index entries, instrument all real file opens, prove 1/2 target shards only and zero writes/cold-decrypt opens. A generation is immutable; B2 key advancement only after independently verified complete bounded lineage. B2 native projection/fingerprint/migration and separately opt-in retention/pruning are not part of B1. B2 must preserve existing TickExpired/budget/interruption cancellation semantics (no automated retry or legacy fallback); B1 synthetic timings are not actual full intake or native performance.

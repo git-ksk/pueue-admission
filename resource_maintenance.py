@@ -12,6 +12,7 @@ import re
 import secrets
 import shlex
 import sys
+import time
 
 from resource_payload import PrivateRecords, _strict_json, reject
 from resource_waiting import native_attempt
@@ -21,6 +22,7 @@ LABEL = "local-disk-maintenance"
 TOKEN = re.compile(r"[0-9a-f]{32}", re.ASCII)
 TASK = re.compile(r"0|[1-9][0-9]{0,9}", re.ASCII)
 STEPS = ("reserved", "bound", "returned", "claimed", "result")
+READ_OBSERVATION_SECONDS = 4
 
 
 def canonical(value):
@@ -182,11 +184,35 @@ class FixedMaintenance:
             raise reject()
         return data["id"], data["created"]
 
-    def snapshot(self):
+    def snapshot_locked(self, gate):
+        # Exactly one freshly authenticated projected snapshot. This scope
+        # ends before any policy callback, registry/index write, or native
+        # add/enqueue. A caller already holding START does not reacquire it.
         self.verify()
-        s = self.rt.state()
+        if gate is None or getattr(gate,"fd",None) is None: raise reject()
+        s = self.rt.state_locked(gate)
+        self.verify()
         if not self.rt.valid(s): raise reject()
         return s
+
+    def shared_observation(self, read):
+        # Reuse the existing 4s read-only budget. Count the bounded SH wait
+        # in it, arm only after ownership, disarm before gate teardown.
+        # Never arm across owner policy or any writer/EX phase.
+        deadline=time.monotonic()+READ_OBSERVATION_SECONDS
+        self.rt.observation_alarm_owner()
+        try:
+            with self.rt.observation_gate() as gate:
+                with self.rt.observation_budget(deadline):
+                    result=read(gate)
+            if time.monotonic()>=deadline:raise reject()
+            return result
+        except self.rt.ObservationExpired:
+            raise reject() from None
+
+    def snapshot(self):
+        # Poll/plan callbacks use a fresh bounded pure read each time.
+        return self.shared_observation(self.snapshot_locked)
 
     def no_leases(self, own_fence=None):
         if own_fence is None:
@@ -203,29 +229,34 @@ class FixedMaintenance:
         # no arbitrary argv, cwd, env, or minimum-floor override.
         if self.submitted: raise reject()
         self.submitted = True
-        with self.rt.Gate(wait=30):
-            s = self.snapshot()
+        with self.rt.Gate(wait=30) as gate:
+            s = self.snapshot_locked(gate)
             self.no_leases()
             if any(not unscheduled(row) for row in s["tasks"].values()): raise reject()
             free = self.rt.HOST.disk_free_bytes() / 2**30
             if free >= 25: return None
+            history=getattr(self.transport,"history_runtime",None)
+            before_raw=self.transport.raw() if history is not None else None
             token = self.reserve(s["tasks"])
+            prior=history.begin_maintenance(self,gate,token,before_raw) if history is not None else None
             ident = self.endpoint.call(["add", "--stashed", "--group", "heavy",
                         "--priority="+("10" if free < 15 else "-10"), "--label", LABEL,
                         "--print-task-id", "--escape", "--", *self.argv, token]).strip().decode("ascii")
             raw = self.transport.raw()["tasks"]
-            if set(raw) != set(s["tasks"]) | {ident} or ident in s["tasks"]: raise reject()
+            previous=s["tasks"] if before_raw is None else before_raw["tasks"]
+            if set(raw) != set(previous) | {ident} or ident in previous: raise reject()
             row = self.row(raw, token, ident)
             if row["status"] != {"Stashed": {"enqueue_at": None}}: raise reject()
             self.write("bound", {"id": ident, "created": row["created_at"], "token": token})
+            if history is not None:history.finish_maintenance(self,gate,token,ident,prior)
             self.verify()
             self.endpoint.call(["enqueue", ident])
             self.write("returned", {"queued": True})
             self.submitted_id = ident
             return ident
 
-    def running(self, token, ident, created, own_fence=None):
-        s = self.snapshot()
+    def running(self, token, ident, created, *, gate, own_fence=None):
+        s = self.snapshot_locked(gate)
         owned, row = self.rt.own(s, "heavy", maintenance=True)
         if (owned != ident or self.rt.other(s, ident)
                 or any(not unscheduled(t) for i,t in s["tasks"].items() if i!=ident)): raise reject()
@@ -243,12 +274,12 @@ class FixedMaintenance:
     def clean(self, token, policy):
         # Retain existing two-slot exclusivity for the entire cleanup.
         with self.rt.lock(self.rt.HEAVY), self.rt.lock(self.rt.EXTRA):
-            with self.rt.Gate(wait=30):
+            with self.rt.Gate(wait=30) as gate:
                 self.verify()
                 if self.stages() != 3 or self.reserved() != token or self.read("returned") != {"queued": True}:
                     raise reject()
                 ident, created = self.bound(token)
-                attempt, _ = self.running(token, ident, created)
+                attempt, _ = self.running(token, ident, created, gate=gate)
                 proof = {"attempt": attempt}
                 self.no_children()
                 self.write("claimed", proof)
@@ -258,18 +289,22 @@ class FixedMaintenance:
                          {"token":token,"task":ident,"created":created,"attempt":attempt,"pin":self.pin})
                 with PrivateRecords(self.rt.S)._directory() as fd:
                     PrivateRecords(self.rt.S)._publish_record(fd, fence[0], canonical(fence[1]))
-            def view():
+            def view_locked(gate):
                 # Policy must recheck at every destructive boundary; this
                 # callback is pinned to the claimed generation/attempt.
-                current, s = self.running(token, ident, created, fence)
+                current, s = self.running(token, ident, created, gate=gate, own_fence=fence)
                 if current != attempt or self.read("claimed") != proof: raise reject()
                 return s
+            def view():
+                # No START gate is held through owner policy code; each
+                # policy view observes again under the same bounded SH gate.
+                return self.shared_observation(view_locked)
             view()
             with quiet_policy():
                 code, reconciled = policy(ident, view)
             if type(code) is not int or not 0 <= code <= 255 or reconciled is not True: raise reject()
-            with self.rt.Gate(wait=30):
-                view()
+            with self.rt.Gate(wait=30) as gate:
+                view_locked(gate)
                 self.no_children()
                 self.write("result", {**proof, "code": code})
                 with PrivateRecords(self.rt.S)._directory() as fd:

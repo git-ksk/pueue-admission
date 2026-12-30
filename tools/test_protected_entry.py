@@ -4,6 +4,7 @@ No installed filesystem, native queue, Keychain API, credentials or network.
 """
 import contextlib
 import io
+import copy
 import os
 from pathlib import Path
 import runpy
@@ -263,19 +264,89 @@ class ProtectedPayloadTests(unittest.TestCase):
             with self.assertRaises(PayloadUnavailable):endpoint.output_settings()
 
     def test_deny_only_freeze_and_revoke_do_not_need_unlocked_custody(self):
-        with patch.object(rt,"INSTALLED",True),patch.object(rt,"activate_protected_fixture_observer",
-                side_effect=rt.Deferred("locked")) as activate, \
-             patch.object(rt,"Gate",return_value=contextlib.nullcontext()) as gate, \
-             patch.object(park.markers,"ensure_frozen") as freeze, \
-             patch.object(park,"read",return_value={"7":{"phase":"parked","authorized":True}}), \
-             patch.object(park,"save") as save, \
-             contextlib.redirect_stdout(io.StringIO()):
-            for args in (["freeze"],["revoke","7"]):
-                with patch.object(sys,"argv",["resource-park",*args]):park.main()
-            activate.assert_not_called()
-            self.assertEqual(gate.call_count,2)
-            freeze.assert_called_once()
-            save.assert_called_once_with("7",{"phase":"revoked","authorized":False})
+        import resource_migration_route as route
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve();manager=root/"manager";login=root/"login";state=root/"state"
+            for p in (manager,manager/".local",login,login/".local",state):p.mkdir(mode=0o700)
+            records={"7":{"phase":"parked","authorized":True}}
+            def save_record(ident,record):records[ident]=copy.deepcopy(record)
+            with patch.object(rt,"INSTALLED",True),patch.object(rt,"H",manager),patch.object(rt,"S",state), \
+                 patch.object(route,"login_home",return_value=login),patch.object(rt,"activate_protected_fixture_observer",
+                    side_effect=rt.Deferred("locked")) as activate, \
+                 patch.object(rt,"Gate",return_value=contextlib.nullcontext()) as gate, \
+                 patch.object(park.markers,"ensure_frozen") as freeze, \
+                 patch.object(park,"read",side_effect=lambda:copy.deepcopy(records)), \
+                 patch.object(park,"save",side_effect=save_record) as save, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                for args in (["freeze"],["revoke","7"]):
+                    with patch.object(sys,"argv",["resource-park",*args]):park.main()
+                activate.assert_not_called()
+                self.assertEqual(gate.call_count,2)
+                freeze.assert_called_once()
+                save.assert_called_once_with("7",{"phase":"revoked","authorized":False})
+                self.assertEqual(records["7"],{"phase":"revoked","authorized":False})
+                # A no-op/stale save cannot produce a false revocation.
+                records["7"]={"phase":"parked","authorized":True}
+                save.side_effect=lambda *args:None
+                output=io.StringIO()
+                with patch.object(sys,"argv",["resource-park","revoke","7"]),contextlib.redirect_stdout(output):
+                    with self.assertRaisesRegex(rt.Deferred,"registration revocation unavailable"):park.main()
+                self.assertFalse(output.getvalue())
+                activate.assert_not_called()
+                self.assertEqual(records["7"],{"phase":"parked","authorized":True})
+
+    def test_active_revoke_selects_authenticated_shadow_or_holds_and_freeze_stays_keyless(self):
+        from types import SimpleNamespace
+        import resource_history_runtime as history
+        # Real file-backed registry/index and real Gate. Expected-mode and
+        # custody activation seams model the installed verified observer;
+        # the native history migration fixture also exercises real activation
+        # and revoke against the migrated old and fresh parked IDs.
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve();old=root/"original";shadow=root/"shadow"
+            old.mkdir(mode=0o700);shadow.mkdir(mode=0o700)
+            oi=root/"original-index.json";si=root/"shadow-index.json"
+            rec={"id":"7","token":"a"*32,"fingerprint":"b"*64,"request_id":"c"*64,"request_hash":"d"*64,
+                 "created":1.25,"phase":"parked","authorized":True}
+            for directory,index in ((old,oi),(shadow,si)):
+                rt.write_lease(directory/"7.json",rec)
+                rt.write_lease(index,park.registration_index({"7":rec}))
+            old_bytes=(old/"7.json").read_bytes();old_index=oi.read_bytes();shadow_index=si.read_bytes()
+            h=object.__new__(history.RuntimeHistory)
+            t=SimpleNamespace(history_runtime=h);h.transport=t
+            h.envelopes=root/"hot-envelopes";h.diagnostics=root/"hot-diagnostics";h.manager=root/"hot-manager"
+            h.registry=shadow;h.registration_index=si
+            # No mutable authority before verified read_root succeeds.
+            with patch.object(rt,"INSTALLED",True),patch.object(rt,"S",root),patch.object(rt,"START",root/"start.lock"), \
+                 patch.object(park,"ROOT",old),patch.object(park,"INDEX",oi),patch.object(park,"FREEZE",root/"freeze"), \
+                 patch.object(park,"AUTO_INTAKE",root/"auto"),patch.object(rt,"SOURCE_DELIVERY",t), \
+                 patch.object(history,"preselect",return_value=True),patch.object(h,"read_root",return_value=object()) as auth, \
+                 patch.object(rt,"activate_protected_fixture_observer",side_effect=h.activate) as activate:
+                out=io.StringIO()
+                with patch.object(sys,"argv",["resource-park","revoke","7"]),contextlib.redirect_stdout(out):park.main()
+                self.assertIn("revoked",out.getvalue());auth.assert_called_once();activate.assert_called_once()
+                self.assertEqual(park.read()["7"],{**rec,"phase":"revoked","authorized":False})
+                self.assertEqual(((old/"7.json").read_bytes(),oi.read_bytes(),si.read_bytes()),(old_bytes,old_index,shadow_index))
+                # Unavailable active custody cannot change either authority,
+                # even when old default has a valid matching record.
+                park.ROOT=old;park.INDEX=oi
+                frozen_shadow=(shadow/"7.json").read_bytes()
+                auth.side_effect=PayloadUnavailable("locked");out=io.StringIO()
+                with patch.object(sys,"argv",["resource-park","revoke","7"]),contextlib.redirect_stdout(out):
+                    with self.assertRaisesRegex(rt.Deferred,"history revocation unavailable"):park.main()
+                self.assertFalse(out.getvalue())
+                self.assertEqual(((old/"7.json").read_bytes(),oi.read_bytes(),(shadow/"7.json").read_bytes(),si.read_bytes()),
+                                 (old_bytes,old_index,frozen_shadow,shadow_index))
+                # The common deny-only freeze is independent of custody and
+                # authoritative registry access; it stops intake and tick.
+                activate.reset_mock();auth.reset_mock()
+                park.markers.ensure_frozen(park.AUTO_INTAKE,"enabled\n")
+                self.assertTrue(park.intake_enabled())
+                with patch.object(sys,"argv",["resource-park","freeze"]),contextlib.redirect_stdout(io.StringIO()):park.main()
+                reasons=[]
+                with patch.object(park,"read",side_effect=AssertionError("frozen read")):
+                    self.assertFalse(park.intake_enabled());self.assertIsNone(park.tick(reasons.append))
+                self.assertEqual(reasons,["frozen"]);activate.assert_not_called();auth.assert_not_called()
 
     def test_recovery_inspection_activates_verified_observer_before_state(self):
         import resource_recovery as recovery

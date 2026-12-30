@@ -2,6 +2,14 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
+## [0.1.6] — Candidate: bounded authenticated history
+
+- #45: Explicit compatible history migration from the exact v0.1.5 source, authenticated permanent alias/token index, retained terminal history proofs and bounded hot payload/registry reads. Preserve the original history, native identities, custody and no-replay behavior; no native removal or archive pruning.
+- #53: Skip terminal rows before pending-group token parsing; preserve existing active-group validation and scheduler semantics.
+- Scope each independent dispatch target recheck to a pure authenticated history view; preserve full native/registry/key/metadata verification and the existing release fences.
+- Planned, not implemented or accepted: ongoing authenticated terminal retention/pruning with scheduler/telemetry parity, and fresh history-mode initialization with explicit epoch boundaries and replay protection.
+- Isolated native history migration, clean-install and actual unchanged intake/dispatch budget acceptance are required before publication or any controlled update.
+
 ## [0.1.5] — Candidate: bounded protected intake reliability
 
 - #86: Reuse one authenticated read scope for each pure keyed intake observation, including the exact post-bind projected row's fingerprint and request contract. Retain fresh independent pre-bind and committed-record confirmation, the original fifteen-second intake deadline, and the existing journal, native ID, registry and encrypted custody checks. Legitimate peer completion does not invalidate an unchanged target and immutable inventory.

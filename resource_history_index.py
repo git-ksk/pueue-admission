@@ -1,0 +1,839 @@
+"""Phase A private index experiment; deliberately not a runtime dependency.
+
+Callers must own the existing manager exclusion across each operation. This
+module has no provider, native, registry, scheduler, or migration authority.
+"""
+import contextlib
+import copy
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import stat
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+ROOT_LIMIT = 64 * 1024
+ANCHOR_LIMIT = 4096
+INTENT_LIMIT = 8192
+MANIFEST_LIMIT = 64 * 1024
+SHARD_LIMIT = 2 * 1024 * 1024
+SHARD_ENTRIES = 2048
+BUCKETS = 256
+HOT_LIMIT = 256
+MAX_SEQ = 2**63 - 1
+ROOT = "root.json"
+ANCHOR = "current-anchor.json"
+INTENT = "history-index-intent.json"
+MANIFEST = "migration.json"
+_HEX32 = re.compile("[0-9a-f]{32}", re.ASCII)
+_HEX64 = re.compile("[0-9a-f]{64}", re.ASCII)
+_REV = re.compile("[0-9a-f]{40}", re.ASCII)
+_NATIVE_ID = re.compile("(?:0|[1-9][0-9]{0,19})", re.ASCII)
+_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})", re.ASCII)
+
+
+class HistoryHeld(RuntimeError):
+    """No trustworthy history answer; never infer absence or retry."""
+
+
+def _need(condition):
+    if not condition:
+        raise HistoryHeld("history index unavailable; hold")
+
+
+def _shape(value, fields):
+    return type(value) is dict and set(value) == set(fields)
+
+
+def _hex(value, pattern):
+    return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def _integer(value, low=0, high=MAX_SEQ):
+    return type(value) is int and low <= value <= high
+
+
+def _sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _parse(raw):
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            _need(key not in result)
+            result[key] = value
+        return result
+    def nonfinite(_):
+        raise HistoryHeld("history index unavailable; hold")
+    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=nonfinite)
+    _need(_canonical(value) == raw)
+    return value
+
+
+def _scope(value):
+    _need(_shape(value, ("owner", "application", "deployment"))
+          and type(value["owner"]) is int and value["owner"] == os.geteuid()
+          and type(value["application"]) is str and value["application"] == "pueue-admission" and _hex(value["deployment"], _HEX32))
+
+
+def _keyref(value):
+    _need(_shape(value, ("key_id", "version")) and _hex(value["key_id"], _HEX32)
+          and _integer(value["version"], 1, 2**31-1))
+
+
+def _generation(value):
+    _need(_shape(value, ("key_ref", "key_proof")) and _hex(value["key_proof"], _HEX64))
+    _keyref(value["key_ref"])
+
+
+def _stamp(value):
+    _need(_hex(value, _STAMP) and datetime.fromisoformat(value.replace("Z", "+00:00")).utcoffset() is not None)
+
+
+def _binding(value, token, deployment):
+    _need(_shape(value, ("queue", "token", "task_id", "created_at", "config_digest"))
+          and value["queue"] == deployment and value["token"] == token
+          and _hex(value["task_id"], _NATIVE_ID) and _hex(value["config_digest"], _HEX64))
+    _stamp(value["created_at"])
+
+
+def _tail(value, deployment):
+    if value is None:
+        return
+    _need(_shape(value, ("task_id", "created_at", "queue", "config_digest", "kind", "identity"))
+          and value["queue"] == deployment and _hex(value["task_id"], _NATIVE_ID)
+          and _hex(value["config_digest"], _HEX64) and value["kind"] in ("protected", "raw")
+          and _hex(value["identity"], _HEX32 if value["kind"] == "protected" else _HEX64))
+    _stamp(value["created_at"])
+
+
+def _terminal(value, binding):
+    _need(_shape(value, ("epoch", "task_id", "native_state", "wrapper_result", "wrapper_code",
+                         "payload_state", "payload_exit_code", "cleanup_fence"))
+          and value["epoch"] == "protected" and value["task_id"] == binding["task_id"]
+          and value["native_state"] == "Done" and value["cleanup_fence"] == "NO_FENCE_OBSERVED")
+    result, code = value["wrapper_result"], value["wrapper_code"]
+    _need(result in ("Success", "Failed", "Killed", "Errored", "DependencyFailed", "FailedToSpawn")
+          and ((_integer(code, -(2**31), 2**31-1) and code != 0) if result == "Failed" else code is None))
+    state, payload = value["payload_state"], value["payload_exit_code"]
+    if result in ("DependencyFailed", "FailedToSpawn"):
+        # Known native non-start results cannot carry an observed payload
+        # exit. Archive still requires independent no-execution evidence.
+        _need(state == "UNKNOWN" and payload is None)
+    else:
+        _need(state == "EXIT_OBSERVED" and _integer(payload, -(2**31), 2**31-1))
+    if result == "Success":
+        _need(state == "EXIT_OBSERVED" and type(payload) is int and payload == 0)
+
+
+def _archive(value, token, state):
+    _need(_shape(value, ("kind", "ref", "manifest_sha256", "bytes", "proof_sha256"))
+          and value["kind"] == ("terminal" if state == "ARCHIVED" else "abort") and value["ref"] == token
+          and _hex(value["manifest_sha256"], _HEX64) and _integer(value["bytes"], 1)
+          and _hex(value["proof_sha256"], _HEX64))
+
+
+def _token_entry(value, token, scope, identity_ref):
+    fields = ("alias", "contract", "key_ref", "key_proof", "state", "binding", "terminal", "archive")
+    _need(type(value) is dict)
+    if value.get("state") == "ARCHIVED":
+        fields += ("native_presence", "native_row_proof", "projected_fingerprint", "manager_config", "policy")
+    _need(_shape(value, fields)
+          and _hex(token, _HEX32) and _hex(value["alias"], _HEX64) and _hex(value["contract"], _HEX64)
+          and _hex(value["key_proof"], _HEX64) and value["state"] in ("HOT", "ARCHIVED", "ABORTED"))
+    _keyref(value["key_ref"])
+    _need(value["key_ref"]["key_id"] != identity_ref["key_id"])
+    binding = value["binding"]
+    if binding is not None:
+        _binding(binding, token, scope["deployment"])
+    if value["state"] == "HOT":
+        _need(value["terminal"] is None and value["archive"] is None)
+        return
+    _need(binding is not None)
+    _archive(value["archive"], token, value["state"])
+    if value["state"] == "ARCHIVED":
+        _need(type(value["native_presence"]) is str and value["native_presence"] in ("RETAINED", "REMOVED")
+              and all(_hex(value[name], _HEX64) for name in ("native_row_proof", "projected_fingerprint", "manager_config", "policy")))
+        _terminal(value["terminal"], binding)
+    else:
+        _need(value["terminal"] is None)
+
+
+def _alias_entry(value):
+    _need(_shape(value, ("token", "contract")) and _hex(value["token"], _HEX32) and _hex(value["contract"], _HEX64))
+
+
+def _typed_key(key):
+    _need(type(key) is str and ":" in key)
+    kind, value = key.split(":", 1)
+    _need(kind in ("alias", "token") and _hex(value, _HEX64 if kind == "alias" else _HEX32))
+    return kind, value, int(value[:2], 16)
+
+
+def _descriptor(value):
+    _need(_shape(value, ("digest", "count")) and _hex(value["digest"], _HEX64)
+          and _integer(value["count"], 0, SHARD_ENTRIES))
+
+
+def _inventory_entry(value):
+    _need(_shape(value, ("digest", "count")) and _hex(value["digest"], _HEX64) and _integer(value["count"]))
+
+
+def projection_digest(pairs):
+    """Canonical synthetic migration projection; not an old-state proof."""
+    return _sha(_canonical(sorted([[token, value] for token, value in pairs], key=lambda item: item[0])))
+
+
+def runtime_projection(pairs):
+    """Bound exact hot metadata; archive contents are never opened here."""
+    pairs = list(pairs)
+    _need(len(pairs) <= HOT_LIMIT and len({t for t, _ in pairs}) == len(pairs)
+          and all(r["state"] == "HOT" for _, r in pairs))
+    return {"count": len(pairs), "digest": projection_digest(pairs)}
+
+
+def _runtime_fields(value):
+    _need(_shape(value, ("pair_count", "native_count", "cold", "hot", "policy",
+                         "endpoint_config", "pending_token", "raw", "raw_pending", "cold_registry_max_created"))
+          and _integer(value["pair_count"]) and _integer(value["native_count"])
+          and _hex(value["policy"], _HEX64) and _hex(value["endpoint_config"], _HEX64)
+          and (value["pending_token"] is None or _hex(value["pending_token"], _HEX32))
+          and (value["raw_pending"] is None or _hex(value["raw_pending"], _HEX32))
+          and not (value["pending_token"] is not None and value["raw_pending"] is not None))
+    maximum=value["cold_registry_max_created"]
+    _need(maximum is None or (type(maximum) in (int,float) and 0<maximum<=1e20 and math.isfinite(maximum)))
+    for name in ("hot", "cold", "raw"):
+        _inventory_entry(value[name])
+    _need(maximum is None or value["cold"]["count"]>0)
+    _need(value["hot"]["count"] <= HOT_LIMIT
+          and value["hot"]["count"] + value["cold"]["count"] <= value["pair_count"]
+          and value["hot"]["count"] - int(value["pending_token"] is not None) + value["cold"]["count"]
+              + value["raw"]["count"] == value["native_count"])
+
+
+def _manifest(value, scope, generation, tail, pair_count, projection=None):
+    _need(_shape(value, ("schema", "source_schema", "source_version", "source_revision", "deployment",
+                         "config_digest", "pairs", "projection_sha256", "inventory", "generation", "native_tail"))
+          and type(value["schema"]) is int and value["schema"] == 1
+          and type(value["source_schema"]) is int and value["source_schema"] == 4
+          and value["source_version"] == "0.1.5" and _hex(value["source_revision"], _REV)
+          and value["deployment"] == scope["deployment"] and _hex(value["config_digest"], _HEX64)
+          and _integer(value["pairs"]) and value["pairs"] == pair_count and _hex(value["projection_sha256"], _HEX64)
+          and _shape(value["inventory"], ("native", "registry", "manager", "lineage")))
+    _generation(value["generation"]); _tail(value["native_tail"], scope["deployment"])
+    _need(value["generation"] == generation and value["native_tail"] == tail)
+    for witness in value["inventory"].values():
+        _inventory_entry(witness)
+    _need(value["inventory"]["manager"]["count"] == pair_count
+          and (value["inventory"]["native"]["count"] == 0) == (tail is None)
+          and value["inventory"]["lineage"]["count"] >= 1)
+    if projection is not None:
+        _need(value["projection_sha256"] == projection)
+
+
+@dataclass(frozen=True)
+class RootWitness:
+    epoch: str
+    seq: int
+    root_sha256: str
+
+
+@dataclass(frozen=True)
+class AliasResolution:
+    state: str
+    record: dict | None
+
+
+def _pin(st):
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _dir_pin(st):
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_mode)
+
+
+def _file_safe(st, limit):
+    return (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1
+            and stat.S_IMODE(st.st_mode) == 0o600 and 0 < st.st_size <= limit)
+
+
+def _absent(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _read(fd, name, limit):
+    before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(handle, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        _need(_file_safe(opened, limit) and _pin(before) == _pin(opened))
+        data = stream.read(limit + 1)
+        _need(len(data) == opened.st_size and _pin(os.fstat(stream.fileno())) == _pin(opened)
+              and _pin(os.stat(name, dir_fd=fd, follow_symlinks=False)) == _pin(opened))
+        return data, _pin(opened)
+
+
+def _same_file(fd, name, pin):
+    _need(_pin(os.stat(name, dir_fd=fd, follow_symlinks=False)) == pin)
+
+
+def _publish_new(fd, name, raw):
+    handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    with os.fdopen(handle, "wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        _need(stream.write(raw) == len(raw))
+        stream.flush(); os.fsync(stream.fileno())
+    os.fsync(fd)
+
+
+def _replace(fd, name, raw, previous_pin):
+    # No overwriting an unexpected file. Temp is durable before replacement.
+    temp = ".pending-" + secrets.token_hex(16)
+    _publish_new(fd, temp, raw)
+    _same_file(fd, name, previous_pin)
+    os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    os.fsync(fd)
+
+
+def _shard_name(bucket):
+    return f"shard-{bucket:02x}.json"
+
+
+class HistoryIndex:
+    """Offline experiment; storage I/O never opens a cold archive or native client."""
+    def __init__(self, index_root, anchor_root, scope, identity_ref, index_key, anchor_key):
+        try:
+            _scope(scope); _keyref(identity_ref)
+            _need(type(index_key) is bytes and len(index_key) == 32 and type(anchor_key) is bytes
+                  and len(anchor_key) == 32 and not hmac.compare_digest(index_key, anchor_key))
+            self.index_root, self.anchor_root = Path(index_root), Path(anchor_root)
+            self.scope, self.identity_ref = copy.deepcopy(scope), copy.deepcopy(identity_ref)
+            self._index_key, self._anchor_key = index_key, anchor_key
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+            raise HistoryHeld("history index unavailable; hold") from None
+
+    @contextlib.contextmanager
+    def _dirs(self):
+        try:
+            i, a = self.index_root, self.anchor_root
+            _need(i.is_absolute() and a.is_absolute() and i.resolve(strict=True) == i and a.resolve(strict=True) == a
+                  and i != a and i not in a.parents and a not in i.parents)
+            with contextlib.ExitStack() as stack:
+                fds, pins = [], []
+                for path in (i, a):
+                    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    stack.callback(os.close, fd)
+                    st = os.fstat(fd)
+                    _need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700
+                          and _dir_pin(st) == _dir_pin(path.lstat()))
+                    fds.append(fd); pins.append(_dir_pin(st))
+                _need(pins[0][:2] != pins[1][:2])
+                yield tuple(fds)
+                for path, fd, pin in zip((i, a), fds, pins):
+                    _need(_dir_pin(os.fstat(fd)) == pin == _dir_pin(path.lstat()))
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError, AttributeError):
+            raise HistoryHeld("history index unavailable; hold") from None
+
+    def _tag(self, kind, epoch, data, anchor=False):
+        key = self._anchor_key if anchor else self._index_key
+        message = _canonical(["pueue-history-index-v1", kind, self.scope, self.identity_ref, epoch, data])
+        return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+    def _encode(self, kind, epoch, data, limit, anchor=False):
+        raw = _canonical({"data": data, "tag": self._tag(kind, epoch, data, anchor)})
+        _need(0 < len(raw) <= limit)
+        return raw
+
+    def _decode(self, kind, epoch, raw, anchor=False):
+        value = _parse(raw)
+        _need(_shape(value, ("data", "tag")) and _hex(value["tag"], _HEX64)
+              and hmac.compare_digest(value["tag"], self._tag(kind, epoch, value["data"], anchor)))
+        return value["data"]
+
+    def _root_schema(self, root):
+        fields = ("schema", "scope", "identity_ref", "epoch", "seq", "manifest_sha256", "migration_pairs",
+                  "config_digest", "generation", "native_tail", "shards")
+        _need(type(root) is dict and type(root.get("schema")) is int and root["schema"] in (1, 2))
+        runtime = root.get("runtime") if root["schema"] == 2 else None
+        if root["schema"] == 2:
+            fields += ("runtime",)
+            _runtime_fields(runtime)
+        _need(_shape(root, fields)
+              and root["scope"] == self.scope and root["identity_ref"] == self.identity_ref
+              and _hex(root["epoch"], _HEX32) and _integer(root["seq"])
+              and _hex(root["manifest_sha256"], _HEX64) and _integer(root["migration_pairs"])
+              and _hex(root["config_digest"], _HEX64) and type(root["shards"]) is list and len(root["shards"]) == BUCKETS)
+        _scope(root["scope"]); _keyref(root["identity_ref"]); _generation(root["generation"])
+        _need(root["generation"]["key_ref"]["key_id"] != self.identity_ref["key_id"])
+        _tail(root["native_tail"], self.scope["deployment"])
+        for descriptor in root["shards"]:
+            _descriptor(descriptor)
+        count = root["migration_pairs"] + root["seq"] if runtime is None else runtime["pair_count"]
+        _need(sum(x["count"] for x in root["shards"]) == 2 * count)
+        if runtime is not None:
+            _need(root["migration_pairs"] <= count <= root["migration_pairs"] + root["seq"]
+                  and (runtime["native_count"] == 0) == (root["native_tail"] is None))
+
+    def _anchor_value(self, root, raw):
+        return {"schema": 1, "scope": self.scope, "epoch": root["epoch"], "seq": root["seq"], "root_sha256": _sha(raw)}
+
+    def _load(self, fd, afd, *, allow_intent=False):
+        if not allow_intent:
+            _need(_absent(afd, INTENT))
+        raw_a, pin_a = _read(afd, ANCHOR, ANCHOR_LIMIT)
+        maybe = _parse(raw_a)
+        _need(_shape(maybe, ("data", "tag")) and type(maybe["data"]) is dict and _hex(maybe["data"].get("epoch"), _HEX32))
+        epoch = maybe["data"]["epoch"]
+        anchor = self._decode(ANCHOR, epoch, raw_a, True)
+        _need(_shape(anchor, ("schema", "scope", "epoch", "seq", "root_sha256"))
+              and type(anchor["schema"]) is int and anchor["schema"] == 1 and anchor["scope"] == self.scope
+              and _integer(anchor["seq"]) and _hex(anchor["root_sha256"], _HEX64))
+        _scope(anchor["scope"])
+        raw, pin = _read(fd, ROOT, ROOT_LIMIT)
+        root = self._decode(ROOT, epoch, raw)
+        self._root_schema(root)
+        _need(anchor == self._anchor_value(root, raw))
+        _same_file(fd, ROOT, pin); _same_file(afd, ANCHOR, pin_a)
+        if not allow_intent:
+            _need(_absent(afd, INTENT))
+        return root, (raw, pin), (raw_a, pin_a)
+
+    def _witness(self, root, root_read):
+        return RootWitness(root["epoch"], root["seq"], _sha(root_read[0]))
+
+    def _recheck(self, fd, afd, snapshot, pins=(), *, allow_intent=False):
+        _need(self._load(fd, afd, allow_intent=allow_intent) == snapshot)
+        for bucket, pin in pins:
+            _same_file(fd, _shard_name(bucket), pin)
+        _same_file(fd, ROOT, snapshot[1][1]); _same_file(afd, ANCHOR, snapshot[2][1])
+        if not allow_intent:
+            _need(_absent(afd, INTENT))
+
+    def _validate_shard(self, data, bucket, generation):
+        _need(type(data) is dict and len(data) <= SHARD_ENTRIES)
+        for key, value in data.items():
+            kind, token, actual = _typed_key(key)
+            _need(actual == bucket)
+            if kind == "alias":
+                _alias_entry(value)
+            else:
+                _token_entry(value, token, self.scope, self.identity_ref)
+                self._check_generation(value, generation)
+
+    def _shard(self, fd, root, bucket):
+        name = _shard_name(bucket)
+        raw, pin = _read(fd, name, SHARD_LIMIT)
+        descriptor = root["shards"][bucket]
+        _need(_sha(raw) == descriptor["digest"])
+        values = self._decode(name, root["epoch"], raw)
+        self._validate_shard(values, bucket, root["generation"])
+        _need(len(values) == descriptor["count"])
+        return values, pin
+
+    @staticmethod
+    def _check_generation(value, generation):
+        ref, current = value["key_ref"], generation["key_ref"]
+        _need(ref["version"] <= current["version"]
+              and (ref["version"] != current["version"] or
+                   (ref == current and value["key_proof"] == generation["key_proof"]))
+              and (ref["version"] == current["version"] or ref["key_id"] != current["key_id"]))
+
+    def _all_pairs(self, shards, generation):
+        aliases, tokens, lineage, key_ids = {}, {}, {}, {}
+        for bucket, data in enumerate(shards):
+            self._validate_shard(data, bucket, generation)
+            for key, value in data.items():
+                kind, identity, _ = _typed_key(key)
+                destination = aliases if kind == "alias" else tokens
+                _need(identity not in destination); destination[identity] = value
+        _need(len(aliases) == len(tokens))
+        for token, value in tokens.items():
+            _need(aliases.get(value["alias"]) == {"token": token, "contract": value["contract"]})
+            ref = value["key_ref"]; version, key_id = ref["version"], ref["key_id"]
+            _need(lineage.setdefault(version, (key_id, value["key_proof"])) == (key_id, value["key_proof"])
+                  and key_ids.setdefault(key_id, version) == version)
+        return list(tokens.items())
+
+    def _validate_tail_projection(self, pairs, tail, native_count):
+        # A models one strictly monotonic protected history epoch. An old
+        # migration with authenticated historical ID reuse must establish an
+        # explicit epoch-aware representation in B or HOLD, not erase it.
+        # All past bound IDs are retained in the identity index, not just HOT.
+        bound, hot, retained = {}, {}, 0
+        for token, value in pairs:
+            binding = value["binding"]
+            if binding is None:
+                continue
+            ident = binding["task_id"]
+            _need(ident not in bound and tail is not None and int(ident) <= int(tail["task_id"]))
+            bound[ident] = (token, binding)
+            if value["state"] == "HOT":
+                hot[ident] = (token, binding)
+            else:
+                # Never classify the actual retained tail as archived or
+                # aborted, even if a terminal receipt otherwise qualifies.
+                _need(int(ident) < int(tail["task_id"]))
+                if value["state"] == "ARCHIVED" and value["native_presence"] == "RETAINED":
+                    retained += 1
+        raw_tail_count = 1 if tail is not None and tail["kind"] == "raw" else 0
+        _need(len(hot) + retained + raw_tail_count <= native_count)
+        if tail is not None:
+            actual = hot.get(tail["task_id"])
+            if tail["kind"] == "protected":
+                _need(actual is not None and actual[0] == tail["identity"]
+                      and actual[1]["created_at"] == tail["created_at"] and actual[1]["queue"] == tail["queue"]
+                      and actual[1]["config_digest"] == tail["config_digest"])
+            else:
+                _need(tail["task_id"] not in bound)
+
+    def initialize(self, pairs, migration_manifest, generation, native_tail, epoch, *, runtime=None):
+        """One-time empty offline namespace only; no recovery or native action."""
+        with self._dirs() as (fd, afd):
+            _need(not os.listdir(fd) and not os.listdir(afd) and _hex(epoch, _HEX32))
+            _generation(generation); _tail(native_tail, self.scope["deployment"])
+            _need(generation["key_ref"]["key_id"] != self.identity_ref["key_id"])
+            shards = [{} for _ in range(BUCKETS)]
+            for token, value in pairs:
+                _token_entry(value, token, self.scope, self.identity_ref)
+                self._check_generation(value, generation)
+                for key, entry in (("alias:" + value["alias"], {"token": token, "contract": value["contract"]}),
+                                   ("token:" + token, value)):
+                    _, _, bucket = _typed_key(key)
+                    _need(key not in shards[bucket])
+                    shards[bucket][key] = copy.deepcopy(entry)
+                    _need(len(shards[bucket]) <= SHARD_ENTRIES)
+            pairs = self._all_pairs(shards, generation)
+            _manifest(migration_manifest, self.scope, generation, native_tail, len(pairs), projection_digest(pairs))
+            self._validate_tail_projection(pairs, native_tail, migration_manifest["inventory"]["native"]["count"])
+            raw_manifest = self._encode(MANIFEST, epoch, migration_manifest, MANIFEST_LIMIT)
+            raw_shards = [self._encode(_shard_name(i), epoch, data, SHARD_LIMIT) for i, data in enumerate(shards)]
+            root = {"schema": 1, "scope": self.scope, "identity_ref": self.identity_ref, "epoch": epoch, "seq": 0,
+                    "manifest_sha256": _sha(raw_manifest), "migration_pairs": len(pairs),
+                    "config_digest": migration_manifest["config_digest"], "generation": generation, "native_tail": native_tail,
+                    "shards": [{"digest": _sha(raw), "count": len(data)} for raw, data in zip(raw_shards, shards)]}
+            if runtime is not None:
+                runtime = copy.deepcopy(runtime)
+                _runtime_fields(runtime)
+                _need(runtime["pair_count"] == len(pairs)
+                      and runtime["native_count"] == migration_manifest["inventory"]["native"]["count"]
+                      and runtime["pending_token"] is None and runtime["raw_pending"] is None
+                      and runtime["hot"] == runtime_projection((t, r) for t, r in pairs if r["state"] == "HOT")
+                      and runtime["cold"]["count"] == sum(r["state"] == "ARCHIVED" and r["native_presence"] == "RETAINED" for _, r in pairs)
+                      and all(r["binding"] is not None for _, r in pairs if r["state"] == "HOT"))
+                root.update(schema=2, runtime=runtime)
+            self._root_schema(root)
+            raw_root = self._encode(ROOT, epoch, root, ROOT_LIMIT)
+            raw_anchor = self._encode(ANCHOR, epoch, self._anchor_value(root, raw_root), ANCHOR_LIMIT, True)
+            intent = self._encode(INTENT, epoch, {"operation": "initialize", "prior": None, "seq": 0,
+                                                  "new_root_sha256": _sha(raw_root)}, INTENT_LIMIT, True)
+            _publish_new(afd, INTENT, intent)
+            marker, marker_pin = _read(afd, INTENT, INTENT_LIMIT); _need(marker == intent)
+            _publish_new(fd, MANIFEST, raw_manifest)
+            for i, raw in enumerate(raw_shards):
+                _publish_new(fd, _shard_name(i), raw)
+            _publish_new(fd, ROOT, raw_root)
+            _publish_new(afd, ANCHOR, raw_anchor)
+            snap = self._load(fd, afd, allow_intent=True)
+            _need(snap[0] == root and snap[1][0] == raw_root and snap[2][0] == raw_anchor)
+            # One-time complete audit before making initialization readable.
+            self._audit(fd, afd, snap, allow_intent=True)
+            self._retire_intent(afd, intent, marker_pin)
+            return self._witness(root, snap[1])
+
+    def _retire_intent(self, afd, raw, pin):
+        _need(_read(afd, INTENT, INTENT_LIMIT) == (raw, pin))
+        os.unlink(INTENT, dir_fd=afd)
+        os.fsync(afd)
+
+    def current(self):
+        with self._dirs() as (fd, afd):
+            snap = self._load(fd, afd)
+            self._recheck(fd, afd, snap)
+            return self._witness(snap[0], snap[1])
+
+    def _lookup(self, fd, root, key, loaded):
+        _, _, bucket = _typed_key(key)
+        if bucket not in loaded:
+            loaded[bucket] = self._shard(fd, root, bucket)
+        return loaded[bucket][0].get(key)
+
+    def _lookup_one(self, key):
+        with self._dirs() as (fd, afd):
+            snap = self._load(fd, afd); loaded = {}
+            result = self._lookup(fd, snap[0], key, loaded)
+            self._recheck(fd, afd, snap, [(b, v[1]) for b, v in loaded.items()])
+            return copy.deepcopy(result)
+
+    def lookup_alias(self, alias):
+        _need(_hex(alias, _HEX64))
+        return self._lookup_one("alias:" + alias)
+
+    def lookup_token(self, token):
+        _need(_hex(token, _HEX32))
+        return self._lookup_one("token:" + token)
+
+    @contextlib.contextmanager
+    def _resolve_alias_scope(self, alias, contract, *, contract_for_record=None):
+        """Hold exact selected shard pins until a combined read completes."""
+        _need(_hex(alias, _HEX64) and _hex(contract, _HEX64))
+        with self._dirs() as (fd, afd):
+            snap = self._load(fd, afd); root = snap[0]; loaded = {}
+            entry = self._lookup(fd, root, "alias:" + alias, loaded)
+            if entry is None:
+                result = AliasResolution("ABSENT", None)
+            else:
+                record = self._lookup(fd, root, "token:" + entry["token"], loaded)
+                _need(record is not None and record["alias"] == alias and record["contract"] == entry["contract"])
+                # B3 may derive the old contract using only the authenticated
+                # historic key identity/commitment. Caller still must prove
+                # exact complete context; no old key or payload is decrypted.
+                actual = contract if contract_for_record is None else contract_for_record(copy.deepcopy(record))
+                _need(_hex(actual,_HEX64) and actual == entry["contract"])
+                result = AliasResolution(record["state"], copy.deepcopy(record))
+            # Expose only the typed result and authenticated root witness;
+            # never export mutable shard data or file descriptors. On normal
+            # exit recheck initial root/anchor and every selected shard pin.
+            yield result, self._witness(root, snap[1])
+            self._recheck(fd, afd, snap, [(b, v[1]) for b, v in loaded.items()])
+
+    def resolve_alias(self, alias, contract):
+        with self._resolve_alias_scope(alias, contract) as (result, _):
+            return result
+
+    @contextlib.contextmanager
+    def _resolve_token_scope(self, token):
+        """Crosslinked protected token observation; no bare token authority."""
+        _need(_hex(token, _HEX32))
+        with self._dirs() as (fd, afd):
+            snap = self._load(fd, afd); root = snap[0]; loaded = {}
+            record = self._lookup(fd, root, "token:" + token, loaded)
+            if record is None:
+                result = AliasResolution("ABSENT", None)
+            else:
+                entry = self._lookup(fd, root, "alias:" + record["alias"], loaded)
+                _need(entry == {"token": token, "contract": record["contract"]})
+                result = AliasResolution(record["state"], copy.deepcopy(record))
+            yield result, self._witness(root, snap[1])
+            self._recheck(fd, afd, snap, [(b, v[1]) for b, v in loaded.items()])
+
+    def _audit(self, fd, afd, snap, *, allow_intent=False, return_pairs=False):
+        root = snap[0]; shards, pins = [], []
+        expected = {ROOT, MANIFEST, *(_shard_name(bucket) for bucket in range(BUCKETS))}
+        _need(set(os.listdir(fd)) == expected and set(os.listdir(afd)) == ({ANCHOR, INTENT} if allow_intent else {ANCHOR}))
+        for bucket in range(BUCKETS):
+            data, pin = self._shard(fd, root, bucket)
+            shards.append(data); pins.append((bucket, pin))
+        pairs = self._all_pairs(shards, root["generation"])
+        raw, pin = _read(fd, MANIFEST, MANIFEST_LIMIT)
+        _need(_sha(raw) == root["manifest_sha256"])
+        manifest = self._decode(MANIFEST, root["epoch"], raw)
+        # The initial projection is immutable. Later append-only sequence is
+        # independently anchored; it cannot equal the original projection.
+        _manifest(manifest, self.scope, manifest["generation"], manifest["native_tail"],
+                  root["migration_pairs"], projection_digest(pairs) if root["seq"] == 0 else None)
+        _need(manifest["config_digest"] == root["config_digest"])
+        runtime = root.get("runtime")
+        if runtime is None:
+            _need(manifest["native_tail"] == root["native_tail"] and len(pairs) == root["migration_pairs"] + root["seq"])
+            native_count = manifest["inventory"]["native"]["count"]
+        else:
+            hot = [(t, r) for t, r in pairs if r["state"] == "HOT"]
+            pending = [t for t, r in hot if r["binding"] is None]
+            _need(len(pairs) == runtime["pair_count"] and runtime["hot"] == runtime_projection(hot)
+                  and pending == ([] if runtime["pending_token"] is None else [runtime["pending_token"]])
+                  and runtime["cold"]["count"] == sum(r["state"] == "ARCHIVED" and r["native_presence"] == "RETAINED" for _, r in pairs))
+            initial_tail = manifest["native_tail"]
+            _need(initial_tail is None or (root["native_tail"] is not None
+                  and int(root["native_tail"]["task_id"]) >= int(initial_tail["task_id"])))
+            native_count = runtime["native_count"]
+        initial, current = manifest["generation"], root["generation"]
+        # Phase A imports old lineage exactly once. It has no complete
+        # bounded authorization for a new generation and never advances it.
+        _need(initial == current)
+        self._validate_tail_projection(pairs, root["native_tail"], native_count)
+        _same_file(fd, MANIFEST, pin)
+        self._recheck(fd, afd, snap, pins, allow_intent=allow_intent)
+        _need(set(os.listdir(fd)) == expected and set(os.listdir(afd)) == ({ANCHOR, INTENT} if allow_intent else {ANCHOR}))
+        return copy.deepcopy(pairs) if return_pairs else len(pairs)
+
+    def audit_pairs(self):
+        """Explicit offline migration parity pass; never used by intake."""
+        with self._dirs() as (fd, afd):
+            snap=self._load(fd,afd)
+            return self._witness(snap[0],snap[1]),self._audit(fd,afd,snap,return_pairs=True)
+
+    def audit(self):
+        with self._dirs() as (fd, afd):
+            return self._audit(fd, afd, self._load(fd, afd))
+
+    def check_insert_pair(self, expected_root, token, record, generation, *, hot_pairs=None):
+        """Pure prospective capacity/identity check; not admission permission."""
+        return self._insert_pair(expected_root,token,record,generation,hot_pairs=hot_pairs,check_only=True)
+
+    def insert_pair(self, expected_root, token, record, generation, *, hot_pairs=None):
+        """Append only, with exact prior root and no replay."""
+        return self._insert_pair(expected_root,token,record,generation,hot_pairs=hot_pairs)
+
+    def _insert_pair(self, expected_root, token, record, generation, *, hot_pairs=None, check_only=False):
+        with self._dirs() as (fd, afd):
+            snap = self._load(fd, afd); root = snap[0]
+            _need(type(expected_root) is RootWitness and self._witness(root, snap[1]) == expected_root
+                  and _hex(expected_root.epoch, _HEX32) and _integer(expected_root.seq)
+                  and _hex(expected_root.root_sha256, _HEX64) and root["seq"] < MAX_SEQ)
+            record, generation = copy.deepcopy(record), copy.deepcopy(generation)
+            _token_entry(record, token, self.scope, self.identity_ref); _generation(generation)
+            _need(record["state"] == "HOT" and record["binding"] is None and record["key_ref"] == generation["key_ref"]
+                  and record["key_proof"] == generation["key_proof"])
+            # A target shard cannot prove that a purported new key ID has
+            # never appeared in unrelated historical lineage. Phase A is
+            # append-only within the exact initialized generation.
+            _need(root["generation"] == generation)
+            loaded = {}
+            for key in ("alias:" + record["alias"], "token:" + token):
+                _need(self._lookup(fd, root, key, loaded) is None)
+            records = {"alias:" + record["alias"]: {"token": token, "contract": record["contract"]}, "token:" + token: record}
+            new_root = copy.deepcopy(root); new_root["seq"] += 1
+            runtime = root.get("runtime")
+            if runtime is not None:
+                _need(hot_pairs is not None and root["seq"] < MAX_SEQ-1)
+                hot_pairs = list(hot_pairs)
+                _need(runtime["pending_token"] is None and runtime["raw_pending"] is None
+                      and runtime_projection(hot_pairs) == runtime["hot"]
+                      and all(r["binding"] is not None for _, r in hot_pairs))
+                new_root["runtime"].update(pair_count=runtime["pair_count"]+1,
+                    hot=runtime_projection(hot_pairs + [(token, record)]), pending_token=token)
+            else:
+                _need(hot_pairs is None)
+            # Reserve enough byte capacity for the later one-way binding,
+            # before committing a pending reservation or calling native add.
+            for key, entry in records.items():
+                _, _, bucket = _typed_key(key)
+                data, _ = loaded[bucket]
+                data[key] = copy.deepcopy(entry)
+                _need(len(data) <= SHARD_ENTRIES)
+            if runtime is not None:
+                bucket = int(token[:2], 16)
+                hypothetical = copy.deepcopy(loaded[bucket][0])
+                hypothetical["token:" + token]["binding"] = {
+                    "queue": self.scope["deployment"], "token": token,
+                    "task_id": "9"*20, "created_at": "9999-12-31T23:59:59.999999999+23:59",
+                    "config_digest": runtime["endpoint_config"]}
+                self._encode(_shard_name(bucket), root["epoch"], hypothetical, SHARD_LIMIT)
+            return self._commit_changes(fd, afd, snap, new_root, loaded, "insert_pair",check_only=check_only)
+
+    def bind_pair(self, expected_root, token, record, binding, hot_pairs):
+        """Exactly one HOT reservation becomes bound; never replace/replay."""
+        with self._dirs() as (fd, afd):
+            snap = self._load(fd, afd); root = snap[0]; runtime = root.get("runtime")
+            _need(runtime is not None and type(expected_root) is RootWitness
+                  and self._witness(root, snap[1]) == expected_root and root["seq"] < MAX_SEQ
+                  and _hex(expected_root.epoch, _HEX32) and _integer(expected_root.seq)
+                  and _hex(expected_root.root_sha256, _HEX64) and hot_pairs is not None
+                  and runtime["pending_token"] == token)
+            record, binding, hot_pairs = copy.deepcopy(record), copy.deepcopy(binding), copy.deepcopy(list(hot_pairs))
+            _token_entry(record, token, self.scope, self.identity_ref); _binding(binding, token, self.scope["deployment"])
+            _need(record["state"] == "HOT" and record["binding"] is None
+                  and binding["config_digest"] == runtime["endpoint_config"]
+                  and runtime_projection(hot_pairs) == runtime["hot"]
+                  and [(t, r) for t, r in hot_pairs if r["binding"] is None] == [(token, record)]
+                  and (root["native_tail"] is None or int(binding["task_id"]) > int(root["native_tail"]["task_id"])))
+            loaded = {}
+            _need(self._lookup(fd, root, "alias:" + record["alias"], loaded)
+                  == {"token": token, "contract": record["contract"]}
+                  and self._lookup(fd, root, "token:" + token, loaded) == record)
+            bound = {**record, "binding": binding}
+            _token_entry(bound, token, self.scope, self.identity_ref)
+            bucket = int(token[:2], 16); loaded[bucket][0]["token:" + token] = bound
+            new_root = copy.deepcopy(root); new_root["seq"] += 1
+            new_root["native_tail"] = {**{k: binding[k] for k in ("task_id", "created_at", "queue", "config_digest")},
+                                       "kind": "protected", "identity": token}
+            new_root["runtime"].update(native_count=runtime["native_count"]+1, pending_token=None,
+                hot=runtime_projection((t, bound if t == token else r) for t, r in hot_pairs))
+            # Alias stays immutable; its selected shard is still pinned and
+            # rechecked, even when no replacement is necessary.
+            return self._commit_changes(fd, afd, snap, new_root, loaded, "bind_pair", change_buckets={bucket})
+
+    def begin_raw(self, expected_root, token):
+        """Existing fixed maintenance reservation only; no alias invented."""
+        with self._dirs() as (fd,afd):
+            snap=self._load(fd,afd);root=snap[0];runtime=root.get("runtime")
+            _need(runtime is not None and type(expected_root) is RootWitness and _integer(expected_root.seq)
+                  and self._witness(root,snap[1])==expected_root and root["seq"]<MAX_SEQ-1
+                  and _hex(token,_HEX32) and runtime["pending_token"] is None and runtime["raw_pending"] is None)
+            loaded={}
+            _need(self._lookup(fd,root,"token:"+token,loaded) is None)
+            new=copy.deepcopy(root);new["seq"]+=1;new["runtime"]["raw_pending"]=token
+            return self._commit_changes(fd,afd,snap,new,loaded,"begin_raw",change_buckets=set())
+
+    def finish_raw(self, expected_root, token, tail, raw_descriptor):
+        with self._dirs() as (fd,afd):
+            snap=self._load(fd,afd);root=snap[0];runtime=root.get("runtime")
+            _need(runtime is not None and type(expected_root) is RootWitness and _integer(expected_root.seq)
+                  and self._witness(root,snap[1])==expected_root and root["seq"]<MAX_SEQ
+                  and _hex(token,_HEX32) and runtime["raw_pending"]==token)
+            _tail(tail,self.scope["deployment"]);_inventory_entry(raw_descriptor)
+            _need(tail is not None and tail["kind"]=="raw" and tail["config_digest"]==runtime["endpoint_config"]
+                  and (root["native_tail"] is None or int(tail["task_id"])>int(root["native_tail"]["task_id"]))
+                  and raw_descriptor["count"]==runtime["raw"]["count"]+1)
+            new=copy.deepcopy(root);new["seq"]+=1;new["native_tail"]=copy.deepcopy(tail)
+            new["runtime"].update(raw_pending=None,raw=copy.deepcopy(raw_descriptor),native_count=runtime["native_count"]+1)
+            return self._commit_changes(fd,afd,snap,new,{},"finish_raw")
+
+    def runtime_root(self):
+        """Authenticated bounded descriptor, no shard access."""
+        with self._dirs() as (fd, afd):
+            snap = self._load(fd, afd)
+            _need(snap[0]["schema"] == 2)
+            self._recheck(fd, afd, snap)
+            return self._witness(snap[0], snap[1]), copy.deepcopy(snap[0])
+
+    def _commit_changes(self, fd, afd, snap, new_root, loaded, operation, *, change_buckets=None,check_only=False):
+        root = snap[0]; generation = root["generation"]; changed = {}
+        for bucket, (data, pin) in sorted(loaded.items()):
+            if change_buckets is not None and bucket not in change_buckets:
+                continue
+            self._validate_shard(data, bucket, generation)
+            raw = self._encode(_shard_name(bucket), root["epoch"], data, SHARD_LIMIT)
+            descriptor = {"digest": _sha(raw), "count": len(data)}
+            new_root["shards"][bucket] = descriptor
+            changed[bucket] = (raw, pin, descriptor)
+        self._root_schema(new_root)
+        raw_root = self._encode(ROOT, root["epoch"], new_root, ROOT_LIMIT)
+        raw_anchor = self._encode(ANCHOR, root["epoch"], self._anchor_value(new_root, raw_root), ANCHOR_LIMIT, True)
+        intent_data = {"operation": operation, "prior": {"seq": root["seq"], "root_sha256": _sha(snap[1][0])},
+                       "seq": new_root["seq"], "new_root_sha256": _sha(raw_root),
+                       "shards": [{"bucket": bucket, "prior": root["shards"][bucket], "new": value[2]}
+                                  for bucket, value in sorted(changed.items())]}
+        intent = self._encode(INTENT, root["epoch"], intent_data, INTENT_LIMIT, True)
+        self._recheck(fd, afd, snap, [(b, v[1]) for b, v in loaded.items()])
+        if check_only:return self._witness(root,snap[1])
+        _publish_new(afd, INTENT, intent)
+        marker, marker_pin = _read(afd, INTENT, INTENT_LIMIT); _need(marker == intent)
+        for bucket, (raw, pin, _) in sorted(changed.items()):
+            _replace(fd, _shard_name(bucket), raw, pin)
+        _replace(fd, ROOT, raw_root, snap[1][1])
+        _replace(afd, ANCHOR, raw_anchor, snap[2][1])
+        result = self._load(fd, afd, allow_intent=True)
+        _need(result[0] == new_root and result[1][0] == raw_root and result[2][0] == raw_anchor)
+        verified = [(b, v[1]) for b, v in loaded.items() if b not in changed]
+        for bucket in sorted(changed):
+            data, pin = self._shard(fd, new_root, bucket)
+            _need(data == loaded[bucket][0])
+            verified.append((bucket, pin))
+        self._recheck(fd, afd, result, verified, allow_intent=True)
+        self._retire_intent(afd, intent, marker_pin)
+        return self._witness(new_root, result[1])

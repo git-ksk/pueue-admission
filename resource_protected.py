@@ -168,8 +168,21 @@ class InstalledTransport(NativeDelivery):
         endpoint=InstalledEndpoint(rt,ad)
         scope=CustodyScope(os.geteuid(),"pueue-admission",endpoint.queue)
         provider=FileCustody(scope,endpoint.custody_root,endpoint.activation["key_file_sha256"])
-        super().__init__(rt,ad,endpoint,provider,scope,endpoint.root/"envelopes",endpoint.root/"diagnostics",
-                         worker_spec=worker_spec)
+        from types import SimpleNamespace
+        from resource_history_runtime import RuntimeHistory,preselect,SHADOW
+        # Select the exact physical mode before the denial-only worker
+        # invocation record. No identity/key access is needed for selection.
+        shadow=preselect(SimpleNamespace(rt=rt,endpoint=endpoint))
+        root=endpoint.root/SHADOW
+        super().__init__(rt,ad,endpoint,provider,scope,
+                         root/"hot-envelopes" if shadow else endpoint.root/"envelopes",
+                         root/"hot-diagnostics" if shadow else endpoint.root/"diagnostics",
+                         worker_spec=worker_spec,manager_root=root/"hot-manager" if shadow else rt.S,
+                         history_invocation=shadow)
+        if shadow:
+            from resource_payload import ManagedLane
+            history=RuntimeHistory(self,ManagedLane(self.history,self.scope,self.provider,self.authority))
+            history.activate();self.history_runtime=history
         rt.activate_installed_delivery(self)
 
     def payload_environment(self,cloud_refs=False,*,payload_home=None):

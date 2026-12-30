@@ -16,8 +16,8 @@ import secrets
 import stat
 import time
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from resource_payload import PrivateRecords,_json,_strict_json,reject
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 VERSION=5
 MAX_TTL=7*24*3600

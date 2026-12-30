@@ -985,6 +985,7 @@ def diag_residue(q):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
+    p.add_argument("--only-special",action="store_true",help="Run existing exact local mock Codex/SDK/legacy-primary route fixtures only.")
     a=p.parse_args()
     scenarios=(("direct",direct),("parked rotation",parked),("legacy collision",legacy_collision),("lost add",lambda q:lost(q,"add")),
                ("lost enqueue",lambda q:lost(q,"enqueue")),("pre-release intent recovery",recover_pre_release),("historical capacity overflow",recover_capacity_overflow),("lost direct enqueue",lambda q:lost(q,"direct")),
@@ -997,6 +998,10 @@ def main():
                ("partial invocation",lambda q:interrupted(q,"invoke")),("claim crash",lambda q:interrupted(q,"claim")),("unavailable native lookup",lambda q:interrupted(q,"lookup")),("nonref deploy",nonref_deploy),
                ("historical raw token reuse",historical_token_reuse),("marker and observer custody loss",marker_and_observer),
                ("standalone fixture boundaries",standalone_boundaries),("diagnostic residue only",diag_residue))
+    if a.only_special:
+        wanted={"readonly","deploy success","deploy failure","deploy drift","parallel success","parallel primary ending","parallel ancestor overlap"}
+        scenarios=tuple((name,scenario) for name,scenario in scenarios if name in wanted)
+        require({name for name,_ in scenarios}==wanted,"special fixture coverage mismatch")
     for name,scenario in scenarios:
         with POC["queue"](POC["executable"](a.pueue),POC["executable"](a.pueued)) as q:scenario(q)
         print("Genuine protected native PASS: "+name,flush=True)

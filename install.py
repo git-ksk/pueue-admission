@@ -248,11 +248,11 @@ def custody_status(home):
 def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None,
            compatible_plan=None,compatible_plan_sha=None,compatible_phase=None,confirm_recover=False):
     if action=="upgrade-protected-compatible":
-        from resource_compatible_upgrade import manage as update, FinalizationHeld, FinalizationUncertain
+        from resource_compatible_upgrade import manage as update, FinalizationHeld, FinalizationUncertain, MigrationDescriptorHeld
         if generation is not None or compatible_plan is None or compatible_plan_sha is None or compatible_phase is None:
             raise ValueError("explicit compatible update plan, external checksum and phase required")
         try:return update(home,artifact,artifact_sha256,revision,compatible_plan,compatible_plan_sha,compatible_phase,confirm_recover)
-        except (FinalizationHeld,FinalizationUncertain):raise
+        except (FinalizationHeld,FinalizationUncertain,MigrationDescriptorHeld):raise
         except (Exception,KeyboardInterrupt):raise ValueError("compatible protected update held; inspect selector and progress") from None
     if any(x is not None for x in (compatible_plan,compatible_plan_sha,compatible_phase)) or confirm_recover:
         raise ValueError("compatible update options require explicit compatible update")

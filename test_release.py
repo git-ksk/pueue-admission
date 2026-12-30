@@ -261,7 +261,8 @@ class Release(unittest.TestCase):
             additions=set(pkg.SOURCE_FILES)-set(pkg.RELEASED_SOURCE_FILES)
             self.assertEqual(additions,{"disk-maintenance","resource_maintenance.py","resource-migration-route",
                                         "resource_migration_route.py","resource_legacy_routing.py",
-                                        "resource_compatible_upgrade.py","resource_registration_recovery.py"})
+                                        "resource_compatible_upgrade.py","resource_registration_recovery.py","resource_history_index.py",
+                                        "resource_history_lookup.py","resource_history_cold.py","resource_history_runtime.py"})
             self.assertFalse(additions.intersection(old_result))
             migrated={n:sources[n] for n in pkg.PREVIOUS_ROUTE_SOURCE_FILES}
             migrated_meta={**metadata,"version":pkg.LEGACY_VERSION,"source":pkg.source_record(migrated)}
@@ -274,26 +275,23 @@ class Release(unittest.TestCase):
             # The complete v0.1.2 through v0.1.5 inventories have the same
             # filenames, but each package retains its externally pinned
             # artifact digest, source revision and declared exact version.
-            full_previous={**metadata,"version":pkg.PREVIOUS_VERSION}
-            prev_full=archive({**entries,"package.json":pkg.canonical(full_previous)})
-            prev_meta,prev_files=pkg.parse_artifact(prev_full,pkg.digest(prev_full),revision)
-            self.assertEqual(prev_meta["version"],"0.1.4")
-            self.assertEqual(prev_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES}, "release.zip":prev_full})
-            historical=archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.HISTORICAL_FULL_VERSION})})
-            historic_meta,historic_files=pkg.parse_artifact(historical,pkg.digest(historical),revision)
-            self.assertEqual(historic_meta["version"],"0.1.2")
-            self.assertEqual(historic_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES},"release.zip":historical})
-            historical_previous=archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.HISTORICAL_PREVIOUS_VERSION})})
-            old_meta,old_files=pkg.parse_artifact(historical_previous,pkg.digest(historical_previous),revision)
-            self.assertEqual(old_meta["version"],"0.1.3")
-            self.assertEqual(old_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES},"release.zip":historical_previous})
+            previous_sources={n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES}
+            previous_full_entries={**{"source/"+n:v for n,v in previous_sources.items()},
+                                   **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}}
+            for version in (pkg.PREVIOUS_VERSION,pkg.HISTORICAL_UPGRADE_VERSION,
+                            pkg.HISTORICAL_PREVIOUS_VERSION,pkg.HISTORICAL_FULL_VERSION):
+                previous_meta={**metadata,"version":version,"source":pkg.source_record(previous_sources)}
+                previous_archive=archive({**previous_full_entries,"package.json":pkg.canonical(previous_meta)})
+                result_meta,result_files=pkg.parse_artifact(previous_archive,pkg.digest(previous_archive),revision)
+                self.assertEqual(result_meta["version"],version)
+                self.assertEqual(result_files,{**previous_sources,"release.zip":previous_archive})
             # Legacy-only inventories cannot claim a modern version;
             # full modern inventory cannot claim the legacy version, nor
             # can any inventory authorize an unknown version.
             for wrong in (archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.VERSION})}),
                           archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.PREVIOUS_VERSION})}),
                           archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.LEGACY_VERSION})}),
-                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"0.1.6"})})):
+                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"0.1.7"})})):
                 with self.assertRaises(ValueError):pkg.parse_artifact(wrong,pkg.digest(wrong),revision)
             # Even a self-consistent manifest may not authorize a partially
             # shipped migration capability, including a maintenance-only or

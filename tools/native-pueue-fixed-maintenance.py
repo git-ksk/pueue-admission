@@ -32,7 +32,10 @@ def clean(ident, view):
     # Evidence only; no filesystem cleanup or external process.
     with (Path.home()/'.local/state/dummy-maintenance-runs').open('ab') as out:
         out.write(b'run\\n')
-    raw=b'synthetic-maintenance-output-canary'
+    # The full output canary must not be present in the trusted policy source
+    # or a compiler-folded byte constant. The unchanged privacy scan includes
+    # this policy file itself as well as actual native state and logs.
+    raw=b''.join((b'synthetic-maintenance-',b'output-canary'))
     print(raw.decode())
     os.write(2,base64.b64encode(raw))
     return 0

@@ -85,12 +85,18 @@ def select_lock(login):
         os.close(fd)
 
 
+def _present(path):
+    try:path.lstat()
+    except FileNotFoundError:return False
+    return True
+
+
 def read_active(root, lock, login):
-    need(not os.path.lexists(root/"compatible-upgrade-pending.json"))
+    need(not _present(root/"compatible-upgrade-pending.json"))
     raw=package.private_file(root/"selector.json",16384,0o600)
     data=package.strict_json(raw)
-    need(type(data) is dict and type(data.get("schema")) is int and data["schema"] == 1
-         and data.get("state") == "PROTECTED_ACTIVE" and set(data)==FIXED
+    need(type(data) is dict and type(data.get("schema")) is int and data["schema"] in (1,2)
+         and data.get("state") == "PROTECTED_ACTIVE" and set(data)==(FIXED|({"history"} if data["schema"]==2 else set()))
          and data["lock"]==[lock.st_dev,lock.st_ino] and all(type(v) is int for v in data["lock"])
          and data["legacy_fenced"] is True
          and all(legacy.matches(regex,data[key]) for key,regex in
@@ -108,6 +114,18 @@ def read_active(root, lock, login):
     manifest=package.verify_generation(generation)
     need(manifest["artifact_sha256"]==data["artifact_sha256"] and manifest["revision"]==data["revision"])
     verify_manager(manager,generation,data)
+    if data["schema"]==2:
+        history=data["history"]
+        need(type(history) is dict and set(history)=={"epoch","manifest","marker_sha256"}
+             and legacy.matches(GEN,history["epoch"]) and all(legacy.matches(legacy.HEX,history[k]) for k in ("manifest","marker_sha256")))
+        marker=package.private_file(config.load_config(manager).paths.state_dir/"resource-history-active-v1.json",4096,0o600)
+        adoption=package.strict_json(package.private_file(manager/".local/resource-history-required-v1.json",4096,0o600))
+        need(digest(marker)==history["marker_sha256"] and type(adoption) is dict and set(adoption)=={"data","tag"}
+             and adoption["data"]=={**history,"host_root":str(root)} and legacy.matches(legacy.HEX,adoption["tag"]))
+    else:
+        # A history-adopted manager cannot be silently routed using the
+        # pre-adoption schema even if an old selector is reintroduced.
+        need(not _present(manager/".local/resource-history-required-v1.json"))
     return raw,data,manager,generation
 
 

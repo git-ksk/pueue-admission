@@ -27,6 +27,9 @@ from resource_diagnostics import ProtectedCapture
 
 NATIVE_LABEL="protected-resource-task-v4"
 _ROUTES=frozenset(("direct","park","readonly","deploy","cloud-run","parallel"))
+# Equivalent protected producer reads only. Parallel and special profile/SDK
+# routes keep their existing path. No request-ID support added.
+_SCOPED_INTAKE_ROUTES=frozenset(("park","direct","deploy"))
 _TOKEN=re.compile(r"[0-9a-f]{32}",re.ASCII)
 _REQUEST=re.compile(r"[A-Za-z0-9._-]{1,128}",re.ASCII)
 _NATIVE_PHASES=("Stashed","Queued","Running","Paused","Done")
@@ -208,10 +211,12 @@ class NativeDelivery:
     read/status, add, or enqueue against the selected queue. All real
     admission, lease, profile and primary checks remain in existing routes.
     """
-    def __init__(self,rt,ad,endpoint,provider,scope,history,diagnostics,*,worker_spec=None):
+    def __init__(self,rt,ad,endpoint,provider,scope,history,diagnostics,*,worker_spec=None,manager_root=None,history_invocation=False):
         self.rt,self.ad,self.endpoint=rt,ad,endpoint
         self.scope=scope;scope.record()
         self.history=Path(history);self.diagnostic_root=Path(diagnostics)
+        self.manager_root=self.rt.S if manager_root is None else Path(manager_root)
+        self.history_runtime=None;self._history_invocation=history_invocation
         self.provider=provider
         self._dispatch_custody=None
         self.permit=None;self.bound=None;self.attempt=None
@@ -298,9 +303,9 @@ class NativeDelivery:
         if (fresh.key_id,fresh.version)!=(self._identity_pin.key_id,self._identity_pin.version) or not hmac.compare_digest(fresh.key,self._identity_pin.key):
             raise reject()
         lane=ManagedLane(self.history,self.scope,provider,self.authority)
-        manager=PrivateRecords(self.rt.S)
+        manager=PrivateRecords(self.manager_root)
         local=os.path.lexists(self.history/".identity-v4")
-        remote=os.path.lexists(self.rt.S/_MANAGER_IDENTITY)
+        remote=os.path.lexists(self.manager_root/_MANAGER_IDENTITY)
         expected={"schema":4,"scope":self.scope.record(),"identity":lane._identity_ref.record()}
         if initialize and not local and not remote:
             if list(self.history.iterdir()) or list(self.diagnostic_root.iterdir()):raise reject()
@@ -328,13 +333,13 @@ class NativeDelivery:
 
     def manager_read(self,lane,name):
         if name!=_MANAGER_IDENTITY and not _MANAGER_TOKEN.fullmatch(name):raise reject()
-        return lane._decode_record(name,self.endpoint.private(self.rt.S/name,4096))
+        return lane._decode_record(name,self.endpoint.private(self.manager_root/name,4096))
 
     def manager_proof(self,lane,ctx,token):
         return {"schema":4,"token":token,"alias":ctx.request_alias,"contract":lane.request_digest(ctx)}
 
     def manager_proofs(self,lane):
-        manager=PrivateRecords(self.rt.S)
+        manager=PrivateRecords(self.manager_root)
         with manager._directory() as fd:names=os.listdir(fd)
         with lane.store._directory() as fd:history=os.listdir(fd)
         observed={}
@@ -381,7 +386,7 @@ class NativeDelivery:
         # An authenticated witness is checked separately under lane().
         # A historical protected reservation never becomes a raw token.
         result=set()
-        with PrivateRecords(self.rt.S)._directory() as fd:
+        with PrivateRecords(self.manager_root)._directory() as fd:
             for name in os.listdir(fd):
                 if name.startswith("resource-payload-token-"):
                     match=_MANAGER_TOKEN.fullmatch(name)
@@ -393,7 +398,12 @@ class NativeDelivery:
                 if match:result.add(match[1])
         return result
 
-    def token_inventory(self,raw):
+    def token_inventory(self,raw,*,lane=None):
+        if self.history_runtime is not None:
+            raw,_,_,_=self.history_runtime.partition(raw,lane or self.lane())
+        return self._hot_token_inventory(raw)
+
+    def _hot_token_inventory(self,raw):
         result={}
         durable=self.durable_tokens()
         for ident,row in raw["tasks"].items():
@@ -410,7 +420,7 @@ class NativeDelivery:
     def initial_history_is_raw(self):
         import resource_park as park
         import resource_waiting as waiting
-        if any(name.startswith("resource-payload-token-") for name in os.listdir(self.rt.S)):
+        if any(name.startswith("resource-payload-token-") for name in os.listdir(self.manager_root)):
             raise reject()
         if os.path.lexists(park.REGISTRATION) or os.path.lexists(park.JOURNAL):raise reject()
         raw=self.raw();inventory=self.token_inventory(raw)
@@ -438,14 +448,15 @@ class NativeDelivery:
     def new_token(self):
         return secrets.token_hex(16)
 
-    def preflight_token(self,token,*,own_registration=False,after_raw_journal=False):
+    def preflight_token(self,token,*,own_registration=False,after_raw_journal=False,lane=None,raw=None):
         import resource_park as park
         if type(token) is not str or not _TOKEN.fullmatch(token):raise reject()
         if self.rt.exists_strict(park.JOURNAL):raise reject()
-        if (token in self.durable_tokens() or token in self.token_inventory(self.raw())
+        if self.history_runtime is not None and self.history_runtime.index.lookup_token(token) is not None:raise reject()
+        if (token in self.durable_tokens() or token in self.token_inventory(self.raw() if raw is None else raw,lane=lane)
                 or any(rec.get("token")==token for rec in park.read().values())):
             raise reject()
-        if os.path.lexists(self.rt.S/("resource-payload-token-"+token+".json")):raise reject()
+        if os.path.lexists(self.manager_root/("resource-payload-token-"+token+".json")):raise reject()
         for root,names in (
             (self.rt.S/"resource-waiting",(token+".json",)),
             (self.rt.S/"resource-outcomes",tuple(token+x for x in ("-launch.json","-pending.json","-exit.json", "-helper-intent.json", "-helper-start.json", "-helper-done.json", "-helper-armed.json")))):
@@ -465,7 +476,7 @@ class NativeDelivery:
             from resource_payload import _strict_json
             record=_strict_json(self.endpoint.private(park.REGISTRATION,4096))
             expected={"phase":"registering","token":token,"class":self.ctx.kind,"group":self.ctx.native_group,
-                      "payload_hash":self.lane().request_digest(self.ctx),"request_id":self.ctx.request_alias}
+                      "payload_hash":(lane or self.lane()).request_digest(self.ctx),"request_id":self.ctx.request_alias}
             if type(record) is not dict or any(type(record.get(k)) is not type(v) or record[k]!=v for k,v in expected.items()):
                 raise reject()
 
@@ -528,7 +539,9 @@ class NativeDelivery:
     def raw(self,*,timeout=None):
         self.endpoint.verify()
         options={} if timeout is None else {"timeout":timeout}
-        raw=json.loads(self.endpoint.call(["status","--json"],**options))
+        from resource_payload import _strict_json
+        parser=_strict_json if self.history_runtime is not None or self._history_invocation else json.loads
+        raw=parser(self.endpoint.call(["status","--json"],**options))
         if type(raw) is not dict or type(raw.get("tasks")) is not dict:raise reject()
         return raw
 
@@ -629,12 +642,16 @@ class NativeDelivery:
             self.validate_payload(payload,bound.context)
         return bound,payload
 
-    def _snapshot(self,raw,lane=None,*,evidence=None,metrics=None,intake_target=None):
+    def _snapshot(self,raw,lane=None,*,evidence=None,metrics=None,intake_target=None,cold_observation=None):
         rows={}
-        self.token_inventory(raw)
+        if self.history_runtime is not None:
+            if lane is None:raise reject()
+            raw,cold,history_witness,history_root=self.history_runtime.partition(raw,lane)
+            if cold_observation is not None:cold_observation.extend((cold,history_witness,history_root))
+        self._hot_token_inventory(raw)
         known={}
-        if (os.path.lexists(self.rt.S/_MANAGER_IDENTITY) or list(self.history.iterdir()) or list(self.diagnostic_root.iterdir())
-                or any(name.startswith("resource-payload-token-") for name in os.listdir(self.rt.S))):
+        if (os.path.lexists(self.manager_root/_MANAGER_IDENTITY) or list(self.history.iterdir()) or list(self.diagnostic_root.iterdir())
+                or any(name.startswith("resource-payload-token-") for name in os.listdir(self.manager_root))):
             observation=lane or self.lane()
             with observation.store._directory() as fd:entries=os.listdir(fd)
             for name in entries:
@@ -679,7 +696,7 @@ class NativeDelivery:
             common=(st.st_dev,st.st_ino,st.st_uid,st.st_mode,st.st_nlink)
             return common+(st.st_size,st.st_mtime_ns,st.st_ctime_ns) if content else common
         captured=[]
-        for path,scope in ((self.history,"history"),(self.rt.S,"manager"),(self.diagnostic_root,"diagnostic")):
+        for path,scope in ((self.history,"history"),(self.manager_root,"manager"),(self.diagnostic_root,"diagnostic")):
             with PrivateRecords(path)._directory() as fd:
                 before=os.fstat(fd)
                 names=os.listdir(fd)
@@ -706,6 +723,8 @@ class NativeDelivery:
         options={} if evidence is None or "metrics" not in evidence else {"metrics":evidence["metrics"]}
         if evidence is not None and "intake_target" in evidence:
             options["intake_target"]=evidence["intake_target"]
+        if evidence is not None and "cold_observation" in evidence:
+            options["cold_observation"]=evidence["cold_observation"]
         if not has_history:
             result=self._snapshot(raw,evidence=None if evidence is None else evidence["rows"],**options)
         else:
@@ -732,14 +751,16 @@ class NativeDelivery:
         result.check()
         return result
 
-    def capture_status(self,gate,deadline,*,pending_diagnostic=False):
+    def capture_status(self,gate,deadline,*,pending_diagnostic=False,requested=None):
         # Read-only projection. Do not issue a dispatch observation/permit
         # or retain a BoundAttempt, key view or authority after this call.
         with self.dispatch_read_scope(gate):
             remaining=deadline-time.monotonic()
             if remaining<=0:raise reject()
             evidence={"rows":{}}
-            state=self._scoped_snapshot(self.raw(timeout=remaining),evidence=evidence)
+            if self.history_runtime is not None and requested is not None:evidence["cold_observation"]=[]
+            raw=self.raw(timeout=remaining)
+            state=self._scoped_snapshot(raw,evidence=evidence)
             fingerprints={ident:(bound.native.created_at,bound.token,witness,digest)
                           for ident,(bound,digest,_,witness) in evidence["rows"].items()}
             if fingerprints.keys()!={i for i,row in state["tasks"].items() if row.get("_protected_delivery")}:
@@ -764,9 +785,15 @@ class NativeDelivery:
                 state.pop("_pending_registration_diagnostic",None)
                 summary=pending_registration_summary(self,state,evidence,fingerprint,deadline)
                 if summary is not None:state["_pending_registration_diagnostic"]=summary
+            if requested is not None:
+                cold={} if self.history_runtime is None else self.history_runtime.cold_receipts(
+                    gate,raw,requested,evidence["cold_observation"])
+                if self._snapshot_metadata_pin()!=evidence["metadata"]:raise reject()
+                self._reconfirm_dispatch()
+                return state,fingerprint,cold
         return state,fingerprint
 
-    def capture_telemetry(self,gate,deadline,classify):
+    def capture_telemetry(self,gate,deadline,classify,*,now=None):
         # Same verified lane as the projection, not per-row reauthentication.
         def raw_with_budget():
             remaining=deadline-time.monotonic()
@@ -774,7 +801,10 @@ class NativeDelivery:
             return self.raw(timeout=remaining)
         with self.dispatch_read_scope(gate):
             evidence={"rows":None,"metrics":{}}
+            if self.history_runtime is not None:evidence["cold_observation"]=[]
             state=self._scoped_snapshot(raw_with_budget(),evidence=evidence)
+            if self.history_runtime is not None:
+                self.history_runtime.check_telemetry_cutoff(evidence["cold_observation"][0],now)
             metrics=evidence["metrics"]
             if metrics.keys()!={i for i,row in state["tasks"].items() if row.get("_protected_delivery")}:
                 raise reject()
@@ -817,11 +847,15 @@ class NativeDelivery:
             view._check(self.scope)
         target.check();self.rt.ensure_current_config();self.endpoint.verify()
         lock,raw_pin,metadata,custody=target.pin
-        raw=self.raw();native=target.bound.native
-        if _dispatch_digest(raw)!=raw_pin or self.token_inventory(raw).get(native.token)!=[
-                (native.task_id,native.created_at,True)]:raise reject()
-        row=raw["tasks"][native.task_id]
-        if row["status"]!={"Stashed":{"enqueue_at":None}} or self.binding(native.task_id,row)[0]!=native:raise reject()
+        native=target.bound.native
+        def read_native(lane=None):
+            raw=self.raw()
+            if _dispatch_digest(raw)!=raw_pin:raise reject()
+            inventory=self.token_inventory(raw) if lane is None else self.token_inventory(raw,lane=lane)
+            if inventory.get(native.token)!=[(native.task_id,native.created_at,True)]:raise reject()
+            row=raw["tasks"][native.task_id]
+            if row["status"]!={"Stashed":{"enqueue_at":None}} or self.binding(native.task_id,row)[0]!=native:raise reject()
+            return raw
         def metadata_check():
             fresh=self._snapshot_metadata_pin()
             if released:
@@ -838,6 +872,24 @@ class NativeDelivery:
             else:without=fresh
             if without!=metadata:raise reject()
             return fresh
+        if self.history_runtime is None:
+            raw=read_native()
+        else:
+            # Every independent recheck still authenticates the entire HOT
+            # inventory, its retained complement, and the exact native target.
+            # Only this pure read shares a verified key/lineage view. In the
+            # pre-release fence the original transaction already owns the
+            # same Gate's custody view; never nest or retain a lane across a
+            # writer, and the released boundary always acquires a new view.
+            scope=self.dispatch_read_scope(target.gate) if view is None else contextlib.nullcontext()
+            with scope:
+                read_pin=metadata_check()
+                lane=self.lane()
+                with lane.snapshot_generation():
+                    raw=read_native(lane)
+                self._reconfirm_dispatch()
+                if metadata_check()!=read_pin or _dispatch_digest(self.raw())!=raw_pin:raise reject()
+                target.check()
         before=metadata_check()
         self._recheck_dispatch_keys(custody)
         if not released:self.assert_unreleased_registration(native.token)
@@ -899,13 +951,24 @@ class NativeDelivery:
             with self.dispatch_read_scope(gate):
                 return self._scoped_snapshot(raw)
         # Worker/status without a proven Gate do not acquire any new cache.
+        if self.history_runtime is not None:
+            return self._snapshot(raw,self.lane())
         return self._snapshot(raw)
 
     def native(self,raw,token,ctx,phase,*,lane=None):
         # token_inventory already validates every candidate's binding and
         # rejects a duplicate protected token. Select that exact singleton;
         # keep a fresh binding/context/endpoint check for the selected row.
-        matches=self.token_inventory(raw).get(token,[])
+        if self.history_runtime is not None and phase=="Stashed":
+            lane=lane or self.lane()
+            pending=self.history_runtime.pending_binding(raw,lane,token,ctx)
+            if pending is not None:
+                matches=[(pending.task_id,pending.created_at,True)]
+            else:
+                filtered,_,_,_=self.history_runtime.partition(raw,lane)
+                matches=self._hot_token_inventory(filtered).get(token,[])
+        else:
+            matches=self.token_inventory(raw).get(token,[])
         if len(matches)!=1 or matches[0][2] is not True:raise reject()
         ident,birth,_=matches[0]
         lane=lane or self.lane()
@@ -1010,7 +1073,7 @@ class NativeDelivery:
         # material only while identifying the newly added native stash.
         # The subsequent fresh bind/seal writer has no such view.
         intake=getattr(self,"_intake_observation",None)
-        if intake is None or ctx.route!="park":return self.native(self.raw(),token,ctx,"Stashed")
+        if intake is None or ctx.route not in _SCOPED_INTAKE_ROUTES:return self.native(self.raw(),token,ctx,"Stashed")
         gate,pid,thread=intake
         if (gate.fd is None or pid!=os.getpid() or thread!=threading.get_ident()
                 or self._dispatch_custody is not None):raise reject()
@@ -1070,11 +1133,25 @@ class NativeDelivery:
         with self._intake_read_lane() as lane:
             return lane.request_digest(self.ctx)
 
+    def history_preflight_capacity(self,token):
+        if self.history_runtime is not None:
+            with self._intake_read_lane() as lane:
+                self.history_runtime.check_capacity(lane,token,self.ctx)
+
     def before_register(self,token,ctx):
-        self.preflight_token(token,own_registration=ctx.route=="park")
+        if ctx.route in _SCOPED_INTAKE_ROUTES and getattr(self,"_intake_observation",None) is not None:
+            # Token collision/lineage inspection is read-only; reservation and
+            # manager/envelope publication use a fresh, unscoped writer.
+            with self._intake_read_lane() as lane:
+                raw=self.raw()
+                self.preflight_token(token,own_registration=ctx.route=="park",lane=lane,raw=raw)
+                self._verify_intake_queue(raw,self.raw(),None)
+        else:self.preflight_token(token,own_registration=ctx.route=="park")
         lane=self.lane()
         name="resource-payload-token-"+token+".json"
-        store=PrivateRecords(self.rt.S)
+        store=PrivateRecords(self.manager_root)
+        if self.history_runtime is not None:
+            self.history_runtime.reserve(lane,token,ctx)
         # Independent state witness precedes envelope reservation/native add.
         # Lost/partial publication on either side is a permanent HOLD.
         with store._directory() as fd:
@@ -1085,7 +1162,7 @@ class NativeDelivery:
         self.rt.ensure_current_config()
         # All payload/route/size/approval claims are checked before native add.
         self.validate_payload(payload,ctx)
-        if ctx.route=="park":
+        if ctx.route in _SCOPED_INTAKE_ROUTES:
             with self._intake_read_lane() as lane:
                 self.validate_context(ctx,{"group":ctx.native_group},lane)
                 if not hmac.compare_digest(ctx.payload_proof,lane._proof(payload)):raise reject()
@@ -1111,7 +1188,12 @@ class NativeDelivery:
         self.intake_stage("native-bind")
         native,row=self._native_after_add(token,ctx)
         if native.task_id!=ident or not before<=datetime.fromisoformat(native.created_at)<=datetime.now().astimezone():raise reject()
-        self.lane().bind_stashed(ManagedAttempt(native,ctx),payload)
+        lane=self.lane()
+        if self.history_runtime is not None:
+            prior=self.history_runtime.verify_hot(lane,allow_pending=True)
+        lane.bind_stashed(ManagedAttempt(native,ctx),payload)
+        if self.history_runtime is not None:
+            self.history_runtime.finish_bind(prior,native,ctx,payload)
         self.after_add()
         return native
 
@@ -1165,22 +1247,45 @@ class NativeDelivery:
     def release(self,native,ctx,*,dispatch_fence=None,dispatch_gate=None):
         if (dispatch_fence is None)!=(dispatch_gate is None):raise reject()
         if dispatch_gate is not None and ctx.route!="park":raise reject()
-        # Existing direct routes preserve their prior behavior. A protected
-        # parked release has an operation-local key view, not a mutation-
-        # spanning authenticated history snapshot.
-        scope=self.dispatch_read_scope(dispatch_gate) if dispatch_gate is not None else contextlib.nullcontext()
-        with scope:
-            self.rt.ensure_current_config()
-            fresh,_=self.native(self.raw(),native.token,ctx,"Stashed")
-            if fresh!=native:raise reject()
-            bound=ManagedAttempt(native,ctx)
-            self.pre_release(bound)
-            self._reconfirm_dispatch()
-            if dispatch_fence is not None:dispatch_fence(False)
+        scoped_direct=(dispatch_gate is None and ctx.route in _SCOPED_INTAKE_ROUTES-{"park"}
+                       and getattr(self,"_intake_observation",None) is not None)
+        if scoped_direct:
+            # The direct producer's gate permits one pure, fresh native and
+            # exact-bound read. Close its key/lineage view before authorization
+            # or any release, enqueue or acknowledgement mutation.
+            with self._intake_read_lane() as lane:
+                self.rt.ensure_current_config()
+                raw=self.raw()
+                fresh,_=self.native(raw,native.token,ctx,"Stashed",lane=lane)
+                if fresh!=native:raise reject()
+                bound=ManagedAttempt(native,ctx)
+                if lane.bound_attempt(native)!=bound:raise reject()
+                self.pre_release(bound)
+                self._verify_intake_queue(raw,self.raw(),native.task_id)
             with self.authorize("release",bound):self.lane().authorize_release(bound)
-            # Fresh provider checks detect a lock/rotation after the durable
-            # release. Never replay an uncertain or already released attempt.
-            self._reconfirm_dispatch()
+            # Fresh independent observation after publishing release, before
+            # native enqueue. A lost/ambiguous release is never retried.
+            with self._intake_read_lane() as lane:
+                raw=self.raw()
+                fresh,_=self.native(raw,native.token,ctx,"Stashed",lane=lane)
+                if fresh!=native:raise reject()
+                lane.verify_release(bound)
+                self._verify_intake_queue(raw,self.raw(),native.task_id)
+        else:
+            # Dispatcher and parallel retain their existing authority path.
+            scope=self.dispatch_read_scope(dispatch_gate) if dispatch_gate is not None else contextlib.nullcontext()
+            with scope:
+                self.rt.ensure_current_config()
+                fresh,_=self.native(self.raw(),native.token,ctx,"Stashed")
+                if fresh!=native:raise reject()
+                bound=ManagedAttempt(native,ctx)
+                self.pre_release(bound)
+                self._reconfirm_dispatch()
+                if dispatch_fence is not None:dispatch_fence(False)
+                with self.authorize("release",bound):self.lane().authorize_release(bound)
+                # Fresh provider checks detect a lock/rotation after the durable
+                # release. Never replay an uncertain or already released attempt.
+                self._reconfirm_dispatch()
         if dispatch_fence is not None:dispatch_fence(True)
         self.endpoint.call(["enqueue",native.task_id])
         self.after_enqueue()
@@ -1237,9 +1342,20 @@ class NativeDelivery:
                 store._write_private(handle,_json(identity));os.fsync(fd)
             self.after_invocation()
             found=[]
-            raw=self.raw();self.token_inventory(raw)
+            raw=self.raw()
+            if not self._history_invocation:self.token_inventory(raw)
             for i,row in raw["tasks"].items():
-                if not self.candidate(row):continue
+                if not self.candidate(row):
+                    if self._history_invocation and self.raw_token(row)==token:raise reject()
+                    continue
+                if self._history_invocation:
+                    # Denial-only marker, before key access. Parse every
+                    # opaque token for ambiguity, authenticate only the
+                    # target native wire now; full aggregate and provider
+                    # verification are mandatory under Gate before launch.
+                    opts=shlex.split(row["command"])
+                    if opts.count("--token")!=1 or opts.index("--token")+1>=len(opts):raise reject()
+                    if opts[opts.index("--token")+1]!=token:continue
                 native,words=self.binding(i,row)
                 if native.token!=token:continue
                 if (words!=self.wire_spec(*spec) or row["group"]!=os.environ.get("PUEUE_GROUP")
@@ -1319,14 +1435,14 @@ class NativeDelivery:
         with self.intake_diagnostics(),self.rt.Gate(wait=30) as gate,park.tick_budget(seconds=15),self.intake_observation_scope(gate):
             self.intake_stage("initial-snapshot")
             self.rt.ensure_current_config()
-            if (route=="park" and (os.path.lexists(self.history/".identity-v4")
-                    or os.path.lexists(self.rt.S/_MANAGER_IDENTITY))):
+            if (route in _SCOPED_INTAKE_ROUTES and (os.path.lexists(self.history/".identity-v4")
+                    or os.path.lexists(self.manager_root/_MANAGER_IDENTITY))):
                 # Never scope the first-time identity publication. Existing
                 # identity validation is a pure read, closed before snapshot.
                 with self._intake_read_lane():pass
             else:
                 lane=self.lane(initialize=True)
-            snap=self.snapshot();self.unfinished_direct(scoped=route=="park")
+            snap=self.snapshot();self.unfinished_direct(scoped=route in _SCOPED_INTAKE_ROUTES)
             self.intake_stage("context")
             if route=="parallel":
                 if not self.rt.valid(snap):raise reject()
@@ -1340,6 +1456,7 @@ class NativeDelivery:
             approval=self.approval_context(route,kind,disk,float(floor),group,review_profile,ref,primary,child)
             old=None
             if request_id is not None:
+                if self.history_runtime is not None and self.rt.exists_strict(park.REGISTRATION):raise reject()
                 # A legacy raw ID must not be registered again as an opaque
                 # alias during coexistence; exact old receipt may be returned.
                 records=park.read()
@@ -1353,7 +1470,7 @@ class NativeDelivery:
             else:
                 # Context construction reads custody/lineage. No scoped
                 # lane survives the subsequent journal or reservation write.
-                context_scope=self._intake_read_lane() if route=="park" else contextlib.nullcontext(lane)
+                context_scope=self._intake_read_lane() if route in _SCOPED_INTAKE_ROUTES else contextlib.nullcontext(lane)
                 with context_scope as context_lane:
                     self.ctx=context_lane.context(os.fsencode(request_id) if request_id is not None else token.encode(),
                                 payload,self.rt.CONFIG.identity_digest,self.policy_digest(),approval_context=approval,route=route,
@@ -1362,7 +1479,25 @@ class NativeDelivery:
                 self.payload=payload
                 self.validate_payload(payload,self.ctx)
                 if route=="park":
-                    ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)
+                    if self.history_runtime is not None:
+                        if self.rt.exists_strict(park.REGISTRATION):raise reject()
+                        from resource_history_lookup import DecisionKind
+                        with self._intake_read_lane() as lane:
+                            decision,self.ctx=self.history_runtime.decide_request(gate,lane,self.ctx)
+                        if decision.kind is DecisionKind.HOT_EXISTING:
+                            ident=decision.existing.binding.task_id
+                        elif decision.kind is DecisionKind.ARCHIVED:
+                            # No recycled numeric ID, no success-as-new-
+                            # registration. A typed historical receipt is
+                            # diagnostic only; never a replay permission.
+                            from dataclasses import asdict
+                            print(json.dumps({"state":"ARCHIVED","historical":asdict(decision.historical)},
+                                         separators=(",",":")),file=sys.stderr,flush=True)
+                            return 75
+                        elif decision.kind is DecisionKind.VERIFIED_MISS:
+                            ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)
+                        else:raise reject()
+                    else:ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)
                     if ident is None:raise reject()
                 else:
                     bind=self.add(token,self.ctx,payload);self.release(bind,self.ctx);ident=bind.task_id
@@ -1392,7 +1527,10 @@ class NativeDelivery:
         # release acknowledgement transaction finishes.
         with self.rt.Gate(wait=30):
             matches=[]
-            for ident,row in self.raw()["tasks"].items():
+            raw=self.raw()
+            if self.history_runtime is not None:
+                raw,_,_,_=self.history_runtime.partition(raw,self.lane())
+            for ident,row in raw["tasks"].items():
                 if self.candidate(row):
                     native,words=self.binding(ident,row)
                     if native.token==token:matches.append((*self.inspect_row(ident,row),row))

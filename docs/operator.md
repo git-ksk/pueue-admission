@@ -175,6 +175,10 @@ enqueue intent. Lost enqueue response requires reconciliation. Dispatched
 means inspect the native queue for queued, running or terminal state.
 Held or unresolved evidence blocks unsafe automation. Revoke an undispatched
 ID with resource_park.py revoke ID. This leaves the native stash intact.
+In history-adopted mode, per-ID revocation requires verified active history
+custody and exact shadow registry readback; unavailable custody is HOLD,
+not a successful revocation against the preserved legacy registry. The common
+freeze remains a deny-only control even when custody is locked.
 Use resource_park.py freeze to stop new keyed intake and ticks. Pause
 direct producers and explicit park separately.
 

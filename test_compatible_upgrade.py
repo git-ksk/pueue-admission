@@ -105,6 +105,31 @@ class BorrowedLockTests(unittest.TestCase):
         self.paths[1].touch(mode=0o600)
         self.assertNotEqual(self.child(proof).returncode,0)
 
+    def test_history_child_rejects_distinct_valid_looking_root_before_observation(self):
+        self.lock_all()
+        # Genuine distinct private route root, owner-only lock and complete
+        # selector shape; the argv root is not the actual borrowed root.
+        alternate=self.root.parent.parent/"other-login/.local/pueue-admission-route"
+        alternate.mkdir(parents=True,mode=0o700)
+        lock=alternate/"handoff.lock";lock.touch(mode=0o600)
+        st=lock.stat()
+        selector={"schema":1,"state":"CLOSED","manager_home":str(self.home),"generation":"a"*32,
+                  "revision":"b"*40,"artifact_sha256":"c"*64,"manager_config":"d"*64,"activation_digest":"e"*64,
+                  "legacy_digest":"f"*64,"quarantine_digest":None,"legacy_fenced":True,"lock":[st.st_dev,st.st_ino]}
+        raw=update.canonical(selector);p=alternate/"selector.json";p.write_bytes(raw);p.chmod(0o600)
+        proof=self.witness()
+        generation=Path(update.__file__).resolve().parent
+        # In-process entry test represents the trusted parent's own witness;
+        # inherited descriptors are genuinely held, and parent PID shape is
+        # adapted only here to call the child function directly.
+        proof["parent"]=os.getppid()
+        with patch.object(update,"borrowed_locks",side_effect=AssertionError("must not borrow wrong root")) as borrow, \
+             self.assertRaisesRegex(ValueError,"compatible protected update held"):
+            update.history_child([str(generation),str(generation),str(alternate),"build","{}",json.dumps(proof),"{}"])
+        borrow.assert_not_called();self.assertEqual(p.read_bytes(),raw)
+        self.assert_exclusive()
+        self.assertFalse((alternate/update.PROGRESS).exists())
+
     def test_mode_change_and_nonregular_or_wrong_fd_held(self):
         self.lock_all();proof=self.witness()
         self.paths[0].chmod(0o644)
