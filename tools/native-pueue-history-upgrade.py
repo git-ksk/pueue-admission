@@ -627,8 +627,12 @@ try:
   with rt.observation_budget(deadline):
    if getattr(t,'history_runtime',None) is not None:captured=t.capture_telemetry(gate,deadline,m['inventory'],now=now)
    else:captured=t.capture_telemetry(gate,deadline,m['inventory'])
- _,_,jobs,samples=m['prepare'](captured,{},(0,0,0,0,0,0),now,rt.S)
- print(json.dumps({'count':len(jobs),'samples':len(samples),'digest':hashlib.sha256(json.dumps([jobs,samples],sort_keys=True,separators=(',',':')).encode()).hexdigest()}))
+ _,host,jobs,samples=m['prepare'](captured,{},(0,0,0,0,0,0),now,rt.S)
+ # Check each collection time before normalizing it. Keep native birth,
+ # enqueue, start, end, results, metrics and queue counts in the comparison.
+ assert host[0]==now and all(j[-1]==now for j in jobs) and all(s[0]==now for s in samples)
+ comparable=[host[1:],[j[:-1] for j in jobs],[s[1:] for s in samples]]
+ print(json.dumps({'count':len(jobs),'samples':len(samples),'digest':hashlib.sha256(json.dumps(comparable,sort_keys=True,separators=(',',':')).encode()).hexdigest()}))
 except Exception:
  print('HOLD',file=sys.stderr);raise SystemExit(75) from None
 """
@@ -805,10 +809,11 @@ except Exception:
                            compatible_phase="finalize")
         need(json.loads(selector.read_bytes())["schema"]==2 and json.loads(selector.read_bytes())["state"]=="PROTECTED_ACTIVE"
              and self.rows()==old_rows and self.child.pid==old_daemon and all(update.sha(p.read_bytes())==v for p,v in stable.items()))
-        # Same logical observation time for exact original and new
-        # telemetry preparation; no native timestamp or receipt changed.
+        # The current run must observe after the projection watermark.
+        # Only the aged fixture shares a fixed logical migration clock.
         self.stage="history-telemetry-parity"
-        need(self.telemetry(fixture_now)==before_telemetry)
+        observed_at=fixture_now if logical else time.time()
+        need(observed_at>=preflight["cutoff"] and self.telemetry(observed_at)==before_telemetry)
         if logical:need(self.telemetry(time.time(),expected_hold=True) is None)
         self.stage="history-cold-receipt-and-no-replay"
         cold=self.receipt(terminal)
