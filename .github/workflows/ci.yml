@@ -209,4 +209,15 @@ jobs:
             --pueue "$lab/pueue" --pueued "$lab/pueued" --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
           HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-payload-home.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
             --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
+          # These disposable hosted-runner checks never import live history.
+          # The three-row restart check does not satisfy the 128-row R6 gate.
+          driver=("$py" -B tools/native-pueue-history-performance.py
+            --pueue "$lab/pueue" --pueued "$lab/pueued"
+            --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new")
+          HOME="$lab/cooperative-home" "${driver[@]}" --create 3 > "$lab/receipt"
+          dataset="$(tail -1 "$lab/receipt" | jq -er 'select(.rows == 3) | .dataset')"
+          proof="$(tail -1 "$lab/receipt" | jq -er '.dataset_sha256')"
+          HOME="$lab/cooperative-home" "${driver[@]}" --reuse "$dataset" --dataset-sha256 "$proof" > "$lab/next"
+          tail -1 "$lab/next" | jq -e '.rows == 4'
+          HOME="$lab/cooperative-home" "${driver[@]}" --exercise-retirement
           verify_tag
