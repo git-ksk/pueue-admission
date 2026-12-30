@@ -793,6 +793,8 @@ class RuntimeHistory:
 
     def check_capacity(self,lane,token,ctx):
         witness,root,pairs=self.verify_hot(lane)
+        from resource_history_maintenance import check_new_admission
+        check_new_admission(self,root)
         return self.index.check_insert_pair(witness,token,_record(lane,ctx),root["generation"],hot_pairs=pairs)
 
     def check_telemetry_cutoff(self,cold,now):
@@ -803,6 +805,8 @@ class RuntimeHistory:
 
     def reserve(self,lane,token,ctx):
         witness,root,pairs=self.verify_hot(lane)
+        from resource_history_maintenance import check_new_admission
+        check_new_admission(self,root)
         record=_record(lane,ctx)
         _need(self.index.lookup_token(token) is None)
         return self.index.insert_pair(witness,token,record,root["generation"],hot_pairs=pairs)

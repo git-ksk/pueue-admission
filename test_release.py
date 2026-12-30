@@ -237,7 +237,8 @@ class Release(unittest.TestCase):
                   "disk-maintenance","resource_maintenance.py","resource-migration-route","resource_migration_route.py","resource_legacy_routing.py",
                   "resource_compatible_upgrade.py","resource_registration_recovery.py",
                   "resource_history_index.py","resource_history_lookup.py","resource_history_cold.py",
-                  "resource_history_runtime.py","resource_history_projection.py","resource_history_retirement.py"}
+                  "resource_history_runtime.py","resource_history_projection.py","resource_history_retirement.py",
+                  "resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py"}
         self.assertTrue(required<=set(pkg.SOURCE_FILES))
         self.assertFalse(any(n.startswith("native/") or n=="resource_keychain.py" for n in pkg.SOURCE_FILES))
         sources={n:("synthetic "+n).encode() for n in pkg.SOURCE_FILES}
@@ -281,7 +282,8 @@ class Release(unittest.TestCase):
                                         "resource_migration_route.py","resource_legacy_routing.py",
                                         "resource_compatible_upgrade.py","resource_registration_recovery.py","resource_history_index.py",
                                         "resource_history_lookup.py","resource_history_cold.py","resource_history_runtime.py",
-                                        "resource_history_projection.py","resource_history_retirement.py"})
+                                        "resource_history_projection.py","resource_history_retirement.py",
+                  "resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py"})
             self.assertFalse(additions.intersection(old_result))
             migrated={n:sources[n] for n in pkg.PREVIOUS_ROUTE_SOURCE_FILES}
             migrated_meta={**metadata,"version":pkg.LEGACY_VERSION,"source":pkg.source_record(migrated)}

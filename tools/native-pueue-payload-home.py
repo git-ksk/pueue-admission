@@ -65,7 +65,20 @@ def entry(root,*args):
     def fixture_prefix(self,rt,ad,queue,prefix,worker_flags=()):
         need(isinstance(self,protected.InstalledEndpoint))
         return original(self,rt,ad,queue,(PY,"-I","-B",str(HERE),"--fixture-entry",str(root)),worker_flags)
-    if args[:1]==("revoke",):
+    if args[:1]==("history",):
+        import resource_history_maintenance as maintenance
+        original_tick=maintenance.tick
+        def traced_tick(t):
+            try:return original_tick(t)
+            except Exception as exc:
+                import traceback
+                # Only source locations, never native output or exception data.
+                frames=[(Path(x.filename).name,x.lineno) for x in traceback.extract_tb(exc.__traceback__)]
+                print("fixture-frames "+json.dumps(frames),file=sys.stderr)
+                raise
+        maintenance.tick=traced_tick
+        sys.argv=[str(generation/"resource-history-maintenance"),*args[1:]]
+    elif args[:1]==("revoke",):
         sys.argv=[str(generation/"resource_park.py"),*args]
     else:sys.argv=[str(manager/".local/bin/resource-submit"),*args]
     with patch.object(protected.pwd,"getpwuid",return_value=SimpleNamespace(pw_dir=str(normal))), \
@@ -107,6 +120,12 @@ class Fixture:
     def run(self,argv,*,cwd=None,env=None,expected=0,check_canaries=True):
         r=subprocess.run(argv,cwd=self.root if cwd is None else cwd,env=self.runtime if env is None else env,
                          stdin=subprocess.DEVNULL,capture_output=True,timeout=35)
+        if r.returncode!=expected and r.stderr.startswith(b"fixture-frames "):
+            import re
+            frames=json.loads(r.stderr.splitlines()[0].split(b" ",1)[1])
+            need(all(re.fullmatch(r"resource_[a-z_]+\.py|native-pueue-payload-home\.py",name)
+                     and type(n) is int for name,n in frames))
+            print(json.dumps({"fixture_frames":frames}),flush=True)
         need(r.returncode==expected)
         if check_canaries:self.absent(r.stdout+r.stderr)
         return r.stdout
@@ -267,6 +286,19 @@ else:print("LEGACY_FIXTURE")
             saved=json.loads((self.q/"history-v6/hot-registry"/(parked+".json")).read_bytes())
             need(saved["phase"]=="revoked" and saved["authorized"] is False and self.rows()==before)
             need(not (self.state/"resource-parked"/(parked+".json")).exists())
+            self.stage="fresh-archive"
+            self.installed("history","enable","--confirm-retirement")
+            need(self.installed("history","tick").strip()==b"HISTORY ARCHIVED")
+            need(self.rows()==before)
+            self.stage="fresh-remove"
+            need(self.installed("history","tick").strip()==b"HISTORY REMOVED")
+            need(self.rows()=={parked:before[parked]})
+            status=json.loads(self.installed("history","status"))
+            need(status["removed"]==1 and status["hot"]==1 and status["native"]==1)
+            self.submit("normal",expected=75)
+            need(self.rows()=={parked:before[parked]} and (self.root/"work-normal/executions").read_bytes()==b"run\n")
+            self.installed("history","disable","--confirm-retirement")
+            need(self.installed("history","tick").strip()==b"HISTORY DISABLED")
         self.stage="private-default"
         direct=self.submit("private",explicit=False,keyed=False);self.terminal(direct,"private")
         self.stage="deploy-submission-denials"

@@ -310,7 +310,7 @@ def _lock_target_worker(t,token,kind,stack,*,allow_absent=False):
         return True
     return check
 
-def _archive_locked(t,token,gate,controller,check_host,check_worker,output_check,now):
+def _archive_locked(t,token,gate,controller,check_host,check_worker,output_check,now,*,before_mutation=None):
     """One real Gate/controller-held, already-terminal archive transition.
 
     Does not remove a native row, start a job, resolve ambiguity or retry a
@@ -471,6 +471,7 @@ def _archive_locked(t,token,gate,controller,check_host,check_worker,output_check
              and delivery._dispatch_digest(hr._migration_raw(t))==obs.evidence["raw"]
              and verify_output_quiescent(t,output_check)==output_digest and _check_sources(source)
              and _native_log(t,ident)==log)
+    if before_mutation is not None:hi._need(before_mutation() is True)
     root_witness=history.index.begin_retirement(witness,plan,pairs)
     phase=["prepared"]
     def check_plan():
@@ -560,7 +561,7 @@ def _retirement_host_scope(t):
         check_host();yield check_host;check_host()
 
 
-def archive_one(transport,token):
+def archive_one(transport,token,*,before_mutation=None):
     """One explicit owner-authorized C operation; no default/periodic call yet."""
     import time
     from resource_compatible_upgrade import migration_output_fence
@@ -589,4 +590,4 @@ def archive_one(transport,token):
                     t._reconfirm_dispatch()
                 check_worker=_lock_target_worker(t,token,kind,stack,allow_absent=no_start)
                 output_check,_=stack.enter_context(migration_output_fence(t.endpoint.root))
-                return _archive_locked(t,token,gate,controller,check_host,check_worker,output_check,time.time())
+                return _archive_locked(t,token,gate,controller,check_host,check_worker,output_check,time.time(),before_mutation=before_mutation)

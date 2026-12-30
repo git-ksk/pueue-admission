@@ -1,0 +1,44 @@
+#!/opt/homebrew/bin/python3
+"""Independent owner-enabled bounded history retirement; no producer replay."""
+import argparse
+import json
+import sys
+
+def main():
+    import resource_runtime as rt
+    import resource_history_maintenance as maintenance
+    parser=argparse.ArgumentParser(description=__doc__)
+    commands=parser.add_subparsers(dest="action",required=True)
+    commands.add_parser("status")
+    commands.add_parser("tick")
+    enable=commands.add_parser("enable");enable.add_argument("--confirm-retirement",required=True,action="store_true")
+    for name,value in maintenance.DEFAULT.items():enable.add_argument("--"+name.replace("_","-"),type=int,default=value)
+    disable=commands.add_parser("disable");disable.add_argument("--confirm-retirement",required=True,action="store_true")
+    args=parser.parse_args()
+    try:
+        if not rt.INSTALLED:return 75
+        rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
+        if t is None or t.history_runtime is None:raise ValueError("history unavailable")
+        if args.action=="status":
+            import time
+            deadline=time.monotonic()+4
+            with rt.observation_gate():
+                with rt.observation_budget(deadline):value=maintenance.status(t)
+            print(json.dumps(value,separators=(",",":")))
+        elif args.action=="tick":
+            result=maintenance.tick(t)
+            print("HISTORY "+result)
+        else:
+            values={name:getattr(args,name,default) for name,default in maintenance.DEFAULT.items()}
+            maintenance.configure(t,values,args.action=="enable")
+            print("HISTORY ENABLED: private actor declaration prepared; explicit load required"
+                  if args.action=="enable" else "HISTORY DISABLED: no further retirement; unload actor explicitly")
+        return 0
+    except (rt.LockBusy,rt.ObservationExpired):
+        print("HISTORY BUSY: no action")
+        return 75 if args.action!="tick" else 0
+    except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,OverflowError,rt.Deferred):
+        print("HISTORY HOLD: preserve existing evidence; no automatic replay",file=sys.stderr)
+        return 75
+
+if __name__=="__main__":sys.exit(main())
