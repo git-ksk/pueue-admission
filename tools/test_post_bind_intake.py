@@ -229,7 +229,7 @@ class PostBindIntake(unittest.TestCase):
         verify=delivery.NativeDelivery._verify_intake_queue
         stamp='2026-12-30T01:02:03+00:00'
         base={'PATH':'/usr/bin'}
-        injected={**base,'PUEUE_GROUP':'unit','PUEUE_WORKER_ID':'1'}
+        injected={**base,'PUEUE_GROUP':'unit','PUEUE_WORKER_ID':'0'}
         def raw(status,env=None):
             if env is None:env=base if 'Queued' in status else injected
             return {'groups':{},'tasks':{'1':{'id':1,'group':'unit','envs':env,'status':status},
@@ -238,6 +238,7 @@ class PostBindIntake(unittest.TestCase):
         running={'Running':{'enqueued_at':stamp,'start':stamp}}
         done={'Done':{'enqueued_at':stamp,'start':stamp,'end':stamp,'result':'Success'}}
         verify(raw(queued),raw(running),'2')
+        verify(raw(queued),raw(running,{**injected,'PUEUE_WORKER_ID':'3'}),'2')
         verify(raw(queued),raw(done),'2')
         verify(raw(queued),raw(done,base),'2') # actual dependency failure may not spawn
         verify(raw(running),raw(done),'2')
@@ -248,7 +249,8 @@ class PostBindIntake(unittest.TestCase):
                         (running,{'Done':{'enqueued_at':stamp,'start':stamp,'end':stamp,'result':'unknown'}})):
             with self.subTest(old=old,new=new),self.assertRaises((PayloadUnavailable,RuntimeError,ValueError)):
                 verify(raw(old),raw(new),'2')
-        for env in ({**injected,'PATH':'bad'},{**injected,'PUEUE_WORKER_ID':'2'},
+        for env in ({**injected,'PATH':'bad'},{**injected,'PUEUE_WORKER_ID':'02'},
+                    {**injected,'PUEUE_WORKER_ID':'x'},
                     {**injected,'PUEUE_GROUP':'wrong'},base):
             with self.subTest(env=env),self.assertRaises(PayloadUnavailable):
                 verify(raw(queued),raw(running,env),'2')

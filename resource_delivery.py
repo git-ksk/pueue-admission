@@ -949,8 +949,11 @@ class NativeDelivery:
                         or not all(type(k) is str and type(v) is str for k,v in new_env.items())
                         or type(previous.get("group")) is not str or type(previous.get("id")) is not int
                         or str(previous["id"])!=ident):raise reject()
-                started={**old_env,"PUEUE_GROUP":previous["group"],"PUEUE_WORKER_ID":ident}
-                if new_env!=started and not (new_phase=="Done" and new_env==old_env):raise reject()
+                # Worker ID is the daemon's group slot, not the task ID.
+                worker=new_env.get("PUEUE_WORKER_ID")
+                started=(type(worker) is str and re.fullmatch(r"(?:0|[1-9][0-9]{0,9})",worker)
+                         and new_env=={**old_env,"PUEUE_GROUP":previous["group"],"PUEUE_WORKER_ID":worker})
+                if not started and not (new_phase=="Done" and new_env==old_env):raise reject()
             old_data,new_data=before[phase],after[new_phase]
             if type(old_data) is not dict or type(new_data) is not dict:raise reject()
             if set(old_data)!=({"enqueued_at"} if phase=="Queued" else {"enqueued_at","start"}):raise reject()
