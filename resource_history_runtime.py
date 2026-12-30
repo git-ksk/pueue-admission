@@ -621,7 +621,19 @@ class RuntimeHistory:
                         witness.epoch,alias,contract,binding,_ref_tuple(record["key_ref"]),record["key_proof"],
                         record["manager_config"],record["policy"],record["projected_fingerprint"],
                         record["terminal"],record["archive"],True,record["native_row_proof"])
-                    slot="v2-"+token
+                    facts=record.get("terminal_facts",{})
+                    slot="extra" if facts.get("kind")=="parallel" else "v2-"+token
+                    if facts.get("proof_kind")=="VERIFIED_NO_START":
+                        # The C receipt was issued only after exact absence
+                        # of worker execution evidence. A later target
+                        # artifact is contradictory, never a launch permit.
+                        paths=[self.envelopes/(token+suffix) for suffix in
+                               (".invoked",".attempt-observed",".entered",".claimed")]
+                        paths.extend(self.diagnostics/(token+".diagnostic-"+channel) for channel in ("stdout","stderr","index"))
+                        paths.extend((t.rt.S/"resource-waiting"/(token+".json"),
+                                      t.rt.S/"resource-outcomes"/(token+"-launch.json"),
+                                      t.rt.S/"resource-outcomes"/(token+"-exit.json")))
+                        _need(not any(t.rt.exists_strict(path) for path in paths))
                     fences=(t.rt.lease_path(slot),t.rt.emergency_path(slot),t.rt.cleanup_path(slot),
                             t.rt.emergency_path(slot+"-recovery"))
                     _need(not any(t.rt.exists_strict(p) for p in fences)
@@ -1092,7 +1104,6 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
     # C projection is derived from the exact already-authenticated old
     # virtual rows, not raw wrapper metadata or invented payload timing.
     import resource_history_projection as projection
-    from dataclasses import asdict
     telemetry=runpy.run_path(str(Path(t.rt.__file__).resolve().parent/"resource-telemetry"))
     facts={}
     with t.dispatch_read_scope(gate):
@@ -1111,7 +1122,7 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
                 fact=projection.from_verified_inventory((ident,row["created_at"],telemetry["timestamp"](row["created_at"]),
                     telemetry["job_key"](ident,row),info,telemetry["state_fields"](row)),record["binding"],
                     terminal,proof_kind="STARTED_EXIT",registry_created=records[ident]["created"] if ident in records else None)
-                value={"schema":1,"proof_kind":"STARTED_EXIT","kind":info[0],"group":row["group"],"telemetry":asdict(fact)}
+                value={"schema":1,"proof_kind":"STARTED_EXIT","kind":info[0],"group":row["group"],"telemetry":projection.fact_fields(fact)}
                 hi._terminal_facts(value,record["binding"],terminal,"ARCHIVED");facts[token]=value
         t._reconfirm_dispatch()
     summary=projection.archive_bootstrap(cutoff,[projection.Fact(**v["telemetry"]) for v in facts.values()])
@@ -1125,7 +1136,8 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
     old_names={path:_file_names(path) for path in (old_history,old_diag,old_manager,old_registry,
                     t.rt.S/"resource-waiting",t.rt.S/"resource-outcomes")}
     roots,indexes,exact=_migration_archive_sources(t,old_names,old_history,old_diag,old_manager)
-    archive_sizes={}
+    archive_sizes={};native_logs={}
+    from resource_history_retirement import _native_log,_native_log_identity
     for token,record in old_pairs:
         if terminals[token] is None:continue
         ident=record["binding"]["task_id"]
@@ -1135,6 +1147,9 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
         if ident in records:
             lengths["registry/"+ident+".json"]=_migration_archive_file_size(old_registry,ident+".json",(0o600,))
         lengths["native/row.json"]=len(hi._canonical(raw["tasks"][ident]))
+        observation=_native_log(t,ident,ARCHIVE_LIMIT-sum(lengths.values()))
+        native_logs[token]=_native_log_identity(observation)
+        if observation[2] is not None:lengths["native-log/"+ident+".log"]=len(observation[2])
         archive_sizes[token]=_migration_archive_size(lengths)
     archive_bytes=sum(archive_sizes.values())
     shard_sizes=_migration_shard_sizes(old_pairs,terminals,archive_sizes,facts)
@@ -1146,13 +1161,13 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
               source_revision,cutoff,obs.evidence["raw"].hex(),t.rt.CONFIG.identity_digest,
               t.policy_digest(),t.endpoint.config_digest,identity,generation,output_digest,
               sorted(records.items()),sorted(old_pairs),sorted(terminals.items()),sorted(facts.items()),summary,hot_witness,
-              [sorted(names) for names in old_names.values()],sorted(archive_sizes.items()),shard_sizes])}
+              [sorted(names) for names in old_names.values()],sorted(archive_sizes.items()),sorted(native_logs.items()),shard_sizes])}
     return SimpleNamespace(plan=plan,t=t,history=history,identity=identity,generation=generation,
         old_pairs=old_pairs,old_names=old_names,old_history=old_history,old_diag=old_diag,
         old_manager=old_manager,old_registry=old_registry,records=records,registry_pin=registry_pin,
         raw=raw,obs=obs,protected=protected,terminals=terminals,hot=hot,hot_witness=hot_witness,
         output_digest=output_digest,tail=tail,lock=lock,archive_sources=(roots,indexes,exact),archive_sizes=archive_sizes,
-        terminal_facts=facts,projection=summary)
+        terminal_facts=facts,projection=summary,native_logs=native_logs)
 
 
 def migration_preflight(transport,gate,controller,source_revision,verify_source,*,cutoff,output_snapshot):
@@ -1214,6 +1229,10 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
         # Exact raw row stays encrypted, never emitted. Original files remain
         # byte-for-byte in their old locations; no archive-before-remove needed.
         files["native/row.json"]=hi._canonical(raw["tasks"][ident])
+        from resource_history_retirement import _native_log,_native_log_identity
+        observation=_native_log(t,ident,ARCHIVE_LIMIT-sum(map(len,files.values())))
+        _need(hi._canonical(_native_log_identity(observation))==hi._canonical(inputs.native_logs[token]))
+        if observation[2] is not None:files["native-log/"+ident+".log"]=observation[2]
         ar=_archive(history.archive,token,files,history.keys["archive"],[history.index.scope,identity,epoch])
         _need(ar["bytes"]==inputs.archive_sizes[token])
         issuance=hc.ColdIssuance(_scope_tuple(history.index.scope),_ref_tuple(identity),epoch,
@@ -1371,6 +1390,9 @@ def _verify_migrated(transport,gate,controller,before,verify_closed,*,output_che
             manifest=[[name,len(data),hmac.new(h.keys["archive"],b"history-archive-file-v1\0"+name.encode()+b"\0"+data,
                                              hashlib.sha256).hexdigest()] for name,data in sorted(files.items())]
             _need(manifest==archive["manifest"] and strict_json(files["native/row.json"])==raw["tasks"][ident])
+            from resource_history_retirement import _native_log
+            log=_native_log(t,ident)
+            _need(files.get("native-log/"+ident+".log")==log[2])
             cold[ident]=r
     _need(set(hot)==set(obs.evidence["rows"]) and not(set(hot)&set(cold))
           and set(cold)==(set(raw["tasks"])-set(obs.state["tasks"])))

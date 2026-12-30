@@ -695,7 +695,7 @@ def probe(args,*,history=False,preflight=False):
             need(private_file(root/"selector.json",16384)==selector
                  and not os.path.lexists(root/PROGRESS) and (rt.H/".local/bin").resolve()==generation)
             return True
-        modules=("resource_history_index","resource_history_lookup","resource_history_cold","resource_history_projection","resource_history_runtime")
+        modules=("resource_history_index","resource_history_lookup","resource_history_cold","resource_history_projection","resource_history_retirement","resource_history_runtime")
         need(all(name not in sys.modules for name in modules) and active())
         try:
             for name in modules:

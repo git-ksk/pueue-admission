@@ -38,11 +38,13 @@ def fact(record,kind="STARTED_EXIT"):
     binding=record["binding"];birth=datetime.fromisoformat(binding["created_at"]).timestamp()
     term=record["terminal"];wrapper=term["wrapper_result"]
     result=wrapper if wrapper in ("Success","Failed","Killed","DependencyFailed") else "Other"
-    return {"schema":1,"proof_kind":kind,"kind":"unit","group":"unit","telemetry":{
+    value={"schema":1,"proof_kind":kind,"kind":"unit","group":"unit","telemetry":{
         "task_id":binding["task_id"],"key":hi._sha((binding["task_id"]+"|"+binding["created_at"]).encode()),
         "created":birth,"kind":"unit","repo_hash":fixtures.sha("repo"),"command_hash":fixtures.sha("command"),
         "enqueued":birth,"started":birth if kind=="STARTED_EXIT" else None,"ended":birth+1,
         "result":result,"exit_code":term["wrapper_code"],"registry_created":birth}}
+    if kind=="VERIFIED_NO_START":value["telemetry"]["reported_start"]=birth+1
+    return value
 
 class RetirementSchemaTests(unittest.TestCase):
     def fixture(self,pairs=(),tail=None,*,fresh=False):
@@ -82,6 +84,11 @@ class RetirementSchemaTests(unittest.TestCase):
                               (dep,"started",NOW),(dep,"exit_code",0),(spawn,"result","Success")):
             bad=copy.deepcopy(obj);bad["terminal_facts"]["telemetry"][key]=wrong
             self.assert_held(hi._token_entry,bad,bad["binding"]["token"],fixtures.SCOPE,fixtures.IDENTITY)
+        for rec in (dep,spawn):
+            bad=copy.deepcopy(rec);bad["terminal_facts"]["telemetry"].pop("reported_start")
+            self.assert_held(hi._token_entry,bad,bad["binding"]["token"],fixtures.SCOPE,fixtures.IDENTITY)
+        bad=copy.deepcopy(r);bad["terminal_facts"]["telemetry"]["reported_start"]=NOW
+        self.assert_held(hi._token_entry,bad,t,fixtures.SCOPE,fixtures.IDENTITY)
         bad=copy.deepcopy(r);bad["terminal_facts"]["group"]="build"
         self.assert_held(hi._token_entry,bad,t,fixtures.SCOPE,fixtures.IDENTITY)
         bad=copy.deepcopy(abort);bad["terminal_facts"].pop("kind")

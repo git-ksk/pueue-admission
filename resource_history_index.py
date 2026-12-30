@@ -171,8 +171,10 @@ def _terminal_facts(value, binding, terminal, state):
     else:
         _need(state=="ARCHIVED" and kind in ("STARTED_EXIT", "VERIFIED_NO_START"))
         _terminal(terminal,binding)
-        _need(_shape(fact, ("task_id","key","created","kind","repo_hash","command_hash",
-                            "enqueued","started","ended","result","exit_code","registry_created"))
+        fields=("task_id","key","created","kind","repo_hash","command_hash",
+                "enqueued","started","ended","result","exit_code","registry_created")
+        if kind=="VERIFIED_NO_START":fields+=("reported_start",)
+        _need(_shape(fact,fields)
               and fact["task_id"]==binding["task_id"]
               and fact["key"]==_sha((binding["task_id"]+"|"+binding["created_at"]).encode())
               and _finite_time(fact["created"]) and _finite_time(fact["ended"])
@@ -192,8 +194,13 @@ def _terminal_facts(value, binding, terminal, state):
             _need(terminal["payload_state"]=="EXIT_OBSERVED" and fact["enqueued"] is not None and fact["started"] is not None
                   and fact["started"]>=fact["created"])
         else:
+            # Native Done always contains an artificial start on known
+            # no-spawn outcomes. Preserve the exact reported timestamp for
+            # old telemetry, distinguish it from any actual payload start.
             _need(wrapper in ("DependencyFailed","FailedToSpawn") and terminal["payload_state"]=="UNKNOWN"
-                  and fact["started"] is None)
+                  and fact["started"] is None and _finite_time(fact["reported_start"])
+                  and fact["created"]<=fact["reported_start"]<=fact["ended"]
+                  and (fact["enqueued"] is None or fact["enqueued"]<=fact["reported_start"]))
     _need(len(_canonical(value))<=TERMINAL_FACT_LIMIT)
 
 

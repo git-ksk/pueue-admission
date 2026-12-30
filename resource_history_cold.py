@@ -15,6 +15,7 @@ _RAW_NODES = 8192
 _STRING_LIMIT = 64 * 1024
 _NATIVE_LABEL = "protected-resource-task-v4"
 _PROOF_DOMAIN = b"history-cold-native-row-v1\0"
+_NO_START_DOMAIN = b"history-cold-no-start-native-row-v1\0"
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,7 @@ def _bounded_json(row):
     return hi._parse(raw), raw
 
 
-def _issuance(w):
+def _common_issuance(w):
     hi._need(type(w) is ColdIssuance and w.full_authenticated is True
              and type(w.scope) is tuple and len(w.scope) == 3
              and type(w.identity_ref) is tuple and len(w.identity_ref) == 2
@@ -124,14 +125,19 @@ def _issuance(w):
     binding = w.binding.fields()
     hi._binding(binding, w.binding.token, scope["deployment"])
     hi._terminal(w.terminal, binding)
-    hi._need(w.terminal["payload_state"] == "EXIT_OBSERVED"
-             and w.terminal["wrapper_result"] in ("Success", "Killed", "Errored", "Failed"))
     hi._archive(w.archive, w.binding.token, "ARCHIVED")
     return scope, identity, key_ref, binding
 
 
-def _validate_native(row, issuance):
-    """Mirror the old started-terminal contract, not an invented projection."""
+def _issuance(w):
+    value=_common_issuance(w)
+    hi._need(w.terminal["payload_state"]=="EXIT_OBSERVED"
+             and w.terminal["wrapper_result"] in ("Success","Killed","Errored","Failed"))
+    return value
+
+
+def _native_base(row, issuance):
+    """Exact native identity and opaque wrapper, common to typed C receipts."""
     b = issuance.binding
     hi._need({"id", "created_at", "command", "original_command", "path", "label",
               "group", "status", "envs", "dependencies"} <= set(row)
@@ -152,6 +158,12 @@ def _validate_native(row, issuance):
     hi._need(hi._shape(done, ("enqueued_at", "start", "end", "result")))
     for field in ("enqueued_at", "start", "end"):
         hi._stamp(done[field])
+    return done
+
+
+def _validate_native(row, issuance):
+    """Mirror the old started-terminal contract, not an invented projection."""
+    done=_native_base(row,issuance)
     result = done["result"]
     if type(result) is str:
         hi._need(result in ("Success", "Killed", "Errored"))
@@ -203,6 +215,69 @@ def issue_retained_fields(raw_row, issuance, cold_key):
         raise hi.HistoryHeld("cold terminal proof unavailable; hold") from None
 
 
+def no_start_terminal(raw_row, binding):
+    """C-only native result classifier. Native synthetic timestamps are not
+    worker/child start evidence. Caller must additionally prove exact absent
+    invocation/entry/claim/wait/outcome and all existing authority.
+    """
+    from datetime import datetime
+    hi._need(type(raw_row) is dict and type(raw_row.get("status")) is dict
+             and set(raw_row["status"])=={"Done"})
+    done=raw_row["status"]["Done"];hi._need(hi._shape(done,("enqueued_at","start","end","result")))
+    for name in ("enqueued_at","start","end"):hi._stamp(done[name])
+    times=[datetime.fromisoformat(x).timestamp() for x in (binding["created_at"],done["enqueued_at"],done["start"],done["end"])]
+    hi._need(all(hi._finite_time(x) for x in times) and times==sorted(times))
+    result=done["result"]
+    if result=="DependencyFailed":wrapper="DependencyFailed"
+    else:
+        hi._need(hi._shape(result,("FailedToSpawn",)) and type(result["FailedToSpawn"]) is str
+                 and 0<len(result["FailedToSpawn"])<=_STRING_LIMIT)
+        wrapper="FailedToSpawn"
+    terminal={"epoch":"protected","task_id":binding["task_id"],"native_state":"Done",
+              "wrapper_result":wrapper,"wrapper_code":None,"payload_state":"UNKNOWN",
+              "payload_exit_code":None,"cleanup_fence":"NO_FENCE_OBSERVED"}
+    hi._terminal(terminal,binding)
+    return terminal
+
+
+def _no_start_raw_proof(raw_row,w,facts,cold_key):
+    from datetime import datetime
+    hi._need(type(cold_key) is bytes and len(cold_key)==32)
+    scope,identity,key_ref,binding=_common_issuance(w)
+    snapshot,raw=_bounded_json(raw_row);done=_native_base(snapshot,w)
+    terminal=no_start_terminal(snapshot,binding)
+    hi._need(hi._canonical(terminal)==hi._canonical(w.terminal)
+             and facts["proof_kind"]=="VERIFIED_NO_START")
+    hi._terminal_facts(facts,binding,terminal,"ARCHIVED")
+    fact=facts["telemetry"]
+    hi._need(facts["group"]==snapshot["group"]
+             and all(fact[field]==datetime.fromisoformat(done[native]).timestamp()
+                     for field,native in (("enqueued","enqueued_at"),("reported_start","start"),("ended","end"))))
+    context=hi._canonical([scope,identity,w.epoch,binding,w.alias,w.contract,key_ref,w.key_proof,
+                           w.manager_config,w.policy,w.projected_fingerprint,w.terminal,w.archive,facts])
+    return hmac.new(cold_key,_NO_START_DOMAIN+len(context).to_bytes(4,"big")+context+raw,hashlib.sha256).hexdigest()
+
+
+def pin_no_start_source(raw_row,issuance,facts,cold_key,*,no_execution_verified):
+    """Separate C issuance; real caller establishes full no-execution proof."""
+    try:
+        hi._need(no_execution_verified is True and type(issuance) is ColdIssuance and issuance.native_row_proof is None)
+        return replace(issuance,native_row_proof=_no_start_raw_proof(raw_row,issuance,facts,cold_key))
+    except Exception:raise hi.HistoryHeld("cold no-start proof unavailable; hold") from None
+
+
+def issue_no_start_fields(raw_row,issuance,facts,cold_key):
+    """Reconfirm complete immutable C no-start proof, never infer launch."""
+    try:
+        hi._need(type(issuance) is ColdIssuance and hi._hex(issuance.native_row_proof,hi._HEX64))
+        proof=_no_start_raw_proof(raw_row,issuance,facts,cold_key)
+        hi._need(hmac.compare_digest(proof,issuance.native_row_proof))
+        return {"native_presence":"RETAINED","native_row_proof":proof,
+                "projected_fingerprint":issuance.projected_fingerprint,
+                "manager_config":issuance.manager_config,"policy":issuance.policy}
+    except Exception:raise hi.HistoryHeld("cold no-start proof unavailable; hold") from None
+
+
 def _authority(expected):
     hi._need(type(expected) is ColdAuthority
              and hi._hex(expected.policy_sha256, hi._HEX64) and hi._hex(expected.endpoint_config_sha256, hi._HEX64))
@@ -227,7 +302,9 @@ def _same_issuance(source, record, expected, token, cold_key):
                                               source.no_emergency, source.no_unknown_or_foreign, source.no_inbound_dependents))
              and source.cleanup_fence == "NO_FENCE_OBSERVED")
     w = source.issuance
-    scope, identity, key_ref, binding = _issuance(w)
+    facts=record.get("terminal_facts")
+    no_start=type(facts) is dict and facts.get("proof_kind")=="VERIFIED_NO_START"
+    scope, identity, key_ref, binding = _common_issuance(w) if no_start else _issuance(w)
     hi._need(w.scope == expected.history.scope and w.identity_ref == expected.history.identity_ref
              and w.epoch == expected.history.root.epoch and w.alias == record["alias"] and w.contract == record["contract"]
              and w.binding == source.binding and binding["config_digest"] == expected.endpoint_config_sha256
@@ -238,7 +315,7 @@ def _same_issuance(source, record, expected, token, cold_key):
              and hi._hex(w.native_row_proof, hi._HEX64)
              and hmac.compare_digest(w.native_row_proof, record["native_row_proof"])
              and w.terminal == record["terminal"] and w.archive == record["archive"])
-    fields = issue_retained_fields(source.raw_row, w, cold_key)
+    fields = issue_no_start_fields(source.raw_row,w,facts,cold_key) if no_start else issue_retained_fields(source.raw_row,w,cold_key)
     hi._need(all(fields[k] == record[k] for k in ("native_presence", "projected_fingerprint", "manager_config", "policy"))
              and hmac.compare_digest(fields["native_row_proof"], record["native_row_proof"]))
 
@@ -261,8 +338,11 @@ def verify_cold_terminal(token, expected, observe_authority, index, read_source,
             else:
                 hi._need(resolved.state == "ARCHIVED" and type(record) is dict
                          and record["native_presence"] == "RETAINED" and record["binding"]["token"] == token
-                         and record["terminal"]["payload_state"] == "EXIT_OBSERVED"
-                         and record["terminal"]["wrapper_result"] in ("Success", "Killed", "Errored", "Failed"))
+                         and ((record["terminal"]["payload_state"]=="EXIT_OBSERVED"
+                               and record["terminal"]["wrapper_result"] in ("Success","Killed","Errored","Failed"))
+                              or (record.get("terminal_facts",{}).get("proof_kind")=="VERIFIED_NO_START"
+                                  and record["terminal"]["payload_state"]=="UNKNOWN"
+                                  and record["terminal"]["wrapper_result"] in ("DependencyFailed","FailedToSpawn"))))
                 if record_source:
                     import copy
                     source = read_source(token, record["alias"], record["contract"], expected, copy.deepcopy(record))
