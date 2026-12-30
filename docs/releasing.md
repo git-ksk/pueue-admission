@@ -187,3 +187,43 @@ The final reviewed implementation in [PR #74](https://github.com/git-ksk/pueue-a
 A separate [hosted diagnostic](https://github.com/git-ksk/pueue-admission/actions/runs/52458009361) reproduced same-parent rename permission failure for an inactive 0500 staging root (errno 13), while the 0700 control completed. The reviewed correction shares one publication helper between the ordinary and protected-compatible installers: a durable pending marker precedes a temporary root-only mode change; the exact root is re-sealed and the whole generation verified before existing activation steps. The previous active generation and staged descendants are never chmodded by this helper. Publication uncertainty retains the existing pending-operation hold; no automatic rollback or retry is authorized. The final hosted compatible-package gate passed with this correction.
 
 Independent review, isolated acceptance, public release and a controlled live update remain separate gates. No live update is implied by isolated acceptance or a release tag. Verify main CI on the final release commit, rebuild the official package from its full Git revision and verify the artifact/checksum before publication as required above. The source-tree acceptance record does not itself publish a release; exact published tags and assets are recorded in GitHub Releases.
+
+
+## v0.1.4 acceptance and publication boundary
+
+The eight-issue candidate scope is #75–#80, #82 and #84. Evidence from
+previous releases remains historical; this candidate has its own gates:
+
+- Full existing source regression/custody and native Pueue acceptance, with
+  separate independent review. Keep the dispatcher eight-second budget and
+  intake fifteen-second budget.
+- Real isolated native overflow of exactly 33 authenticated unscheduled
+  protected stashes: previous same-ID receipt is retained, new capacity
+  denied, phase-only recovery changes no native rows or execution evidence,
+  and a later normal tick independently selects one original task without
+  replay. Preserve the existing 38-row native and synthetic large-history
+  pre-release recovery checks. Unverified/foreign/34-stash overflow is HOLD.
+- Shared read status and telemetry scale/parity at 0/8/40/100 history rows;
+  bounded contention/timeouts, complete atomic telemetry rollback and
+  retained prior sample. Explicit valid timing denominators, strict wait
+  receipt handling and batch 1/5/10 protected results; parked diagnostic
+  failure must not change dispatch.
+- Registration retirement: native candidate-owned preparation tick retains
+  both journal and private marker, second fresh proof retires both without
+  native enqueue/registry changes, third normal tick runs the original ID
+  once and independently observes child exit zero. Fault tests include early
+  incomplete writes, marker/file sync uncertainty, marker-only restart,
+  corrupt evidence, changed custody and prior release, with no extra scans
+  or deadline expansion.
+- Verify the actual published v0.1.3 asset against its exact tag and all 38
+  source manifest members, then build this candidate from its exact reviewed
+  Git revision with the pinned dependencies. Run the existing compatible
+  old/new package acceptance under one isolated native daemon, including
+  prior terminal/parked/interrupted-before-record history and the new
+  committed retirement scenario. Historical older inventories remain
+  readable but cannot authorize direct older-source compatible upgrade.
+
+Publication and a controlled live update are separate: rerun required main
+checks on the final revision, verify the exact package artifact and checksum,
+and publish only after all release gates have succeeded. Do not imply that
+any existing installation has been updated from isolated acceptance.

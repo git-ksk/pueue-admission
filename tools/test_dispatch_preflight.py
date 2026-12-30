@@ -60,6 +60,177 @@ class DispatchPreflight(unittest.TestCase):
     def absent_release(self,token):
         self.assertFalse((self.history/(token+".release")).exists())
 
+    def capacity_fixture(self,count):
+        self.seed(0,count)
+        records=park.read()
+        for ident,row in self.queue["tasks"].items():
+            row["status"]={"Stashed":{"enqueue_at":None}}
+            park.save(ident,{**records[ident],"phase":"parked"})
+        return "1000",records["1000"]["token"]
+
+    def interrupt_first_dispatch(self,ident,token):
+        with patch.object(self.transport,"pre_release",side_effect=PayloadUnavailable("fixture")):
+            self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
+        self.assertEqual(park.read()[ident]["phase"],"dispatching")
+        self.absent_release(token)
+        self.assertEqual(self.enqueued,[])
+
+    def submit_capacity(self,request):
+        from pathlib import Path
+        previous=Path.cwd()
+        self.fresh_transport()
+        try:
+            os.chdir(self.work)
+            with patch.object(park,"intake_enabled",return_value=True),contextlib.redirect_stdout(io.StringIO()) as out:
+                result=self.transport.submit("unit","synthetic label",["/bin/true","password=synthetic-only"],
+                    512,15.0,request,env=self.payload.env)
+            self.assertEqual(result,0)
+            return out.getvalue().strip()
+        finally:os.chdir(previous)
+
+    def assert_capacity_refused(self):
+        before=self.registry_bytes(),self.index.read_bytes(),json.dumps(self.queue,sort_keys=True)
+        adds=self.calls.count("add")
+        with self.assertRaisesRegex(rt.Deferred,"parked capacity reached"):
+            self.submit_capacity("fresh-request-at-capacity")
+        self.assertEqual(self.calls.count("add"),adds)
+        self.assertEqual((self.registry_bytes(),self.index.read_bytes(),json.dumps(self.queue,sort_keys=True)),before)
+        self.assertFalse(self.journal.exists())
+
+    def test_capacity_31_with_arrival_has_room_to_recover(self):
+        ident,token=self.capacity_fixture(31)
+        self.interrupt_first_dispatch(ident,token)
+        self.assertEqual(self.submit_capacity(self.request),"16")
+        self.assert_capacity_refused()
+        self.assertEqual(self.service(),("","DISPATCH WAIT pre-release-intent-recovered"))
+        self.assertEqual(self.enqueued,[])
+        self.assertEqual(self.service(),("DISPATCH "+ident,""))
+        self.assertEqual(self.enqueued,[ident]);self.assertEqual(self.calls.count("add"),1)
+
+    def test_capacity_32_reserves_dispatching_and_still_honors_same_id(self):
+        ident,token=self.capacity_fixture(32)
+        self.interrupt_first_dispatch(ident,token)
+        self.assert_capacity_refused()
+        self.assertEqual(self.submit_capacity("history-0"),ident)
+        self.assertEqual(self.submit_capacity("history-1"),"1001")
+        self.assertNotIn("add",self.calls)
+        self.assertEqual(self.service(),("","DISPATCH WAIT pre-release-intent-recovered"))
+        self.assertEqual(self.enqueued,[])
+        self.assert_capacity_refused()
+        self.assertEqual(self.service(),("DISPATCH "+ident,""))
+        self.assertEqual(self.enqueued,[ident])
+        self.assertEqual(self.submit_capacity(self.request),"16")
+        self.assertEqual(self.calls.count("add"),1)
+
+    def historical_capacity_overflow(self):
+        ident,token=self.capacity_fixture(32)
+        self.interrupt_first_dispatch(ident,token)
+        # Simulate the one extra ID admitted by the previous parked-only
+        # limit, but write it through the real producer and custody.
+        with patch.object(park,"MAX_PARKED",park.MAX_PARKED+1):
+            self.assertEqual(self.submit_capacity(self.request),"16")
+        self.fresh_transport()
+        return ident,token
+
+    def test_historical_capacity_33_recovers_phase_only_and_drains_once_after_restart(self):
+        ident,token=self.historical_capacity_overflow()
+        before=self.registry_bytes(ident);index=self.index.read_bytes()
+        native=json.dumps(self.queue,sort_keys=True)
+        self.assert_capacity_refused()
+        self.assertEqual(self.submit_capacity(self.request),"16")
+        with patch.object(self.transport,"capture_dispatch",wraps=self.transport.capture_dispatch) as capture:
+            self.assertEqual(self.service(),("","DISPATCH WAIT pre-release-intent-recovered"))
+            self.assertEqual(capture.call_count,2)
+        self.assertEqual(park.read()[ident]["phase"],"parked")
+        self.assertEqual(self.registry_bytes(ident),before)
+        self.assertEqual(self.index.read_bytes(),index)
+        self.assertEqual(json.dumps(self.queue,sort_keys=True),native)
+        self.assertEqual(self.enqueued,[]);self.absent_release(token)
+        self.fresh_transport()
+        self.assert_capacity_refused()
+        self.assertEqual(self.service(),("DISPATCH "+ident,""))
+        self.assertEqual(self.enqueued,[ident])
+        self.assertEqual(park.read()[ident]["phase"],"dispatched")
+        self.assertEqual(self.registry_bytes(ident),before)
+        self.assertEqual(self.index.read_bytes(),index)
+        self.assertEqual(len(park._reserved_stashes(park.read())),32)
+        self.assert_capacity_refused()
+        self.assertEqual(self.submit_capacity("history-0"),ident)
+        self.assertEqual(self.service()[0],"")
+        self.assertEqual(self.enqueued,[ident]);self.assertEqual(self.calls.count("add"),1)
+
+    def test_historical_overflow_holds_unproved_or_changed_stashes(self):
+        ident,token=self.historical_capacity_overflow()
+        peer="1001";original=park.read()[peer];native=self.queue["tasks"][peer]
+        def held():
+            snapshots=self.registry_bytes(),self.index.read_bytes()
+            self.assertEqual(self.service(),("","DISPATCH WAIT authority-hold"))
+            self.assertEqual((self.registry_bytes(),self.index.read_bytes()),snapshots)
+            self.assertEqual(self.enqueued,[]);self.absent_release(token)
+            self.assertEqual(park.read()[ident]["phase"],"dispatching")
+        # Failed exact native witness and a raw/unregistered additional stash.
+        native["status"]={"Stashed":{"enqueue_at":"future"}}
+        held()
+        native["status"]={"Stashed":{"enqueue_at":None}}
+        self.queue["tasks"]["9"]={**native,"id":9,"command":"/bin/true","original_command":"/bin/true","label":""}
+        held()
+        del self.queue["tasks"]["9"]
+        # No repair of duplicate intents or false registry identity.
+        park.save(peer,{**original,"phase":"dispatching"})
+        held()
+        park.save(peer,{**original,"authorized":False})
+        held()
+        park.save(peer,original)
+        # A late witness for any peer, not just the dispatching target, holds.
+        release=self.history/(original["token"]+".release")
+        self.put(release,{"synthetic":"not authorization"})
+        held()
+        release.unlink()
+        self.assertEqual(self.service(),("","DISPATCH WAIT pre-release-intent-recovered"))
+        # On restart, the overflow drain checks fresh proof, not a prior
+        # successful recovery tick. A new mismatch does not hold or drop a peer.
+        self.fresh_transport()
+        statuses=self.registry_bytes()
+        native["status"]={"Stashed":{"enqueue_at":"future"}}
+        self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
+        self.assertEqual(self.registry_bytes(),statuses);self.assertEqual(self.enqueued,[])
+        native["status"]={"Stashed":{"enqueue_at":None}}
+        raw="/synthetic/bin/resource-submit v2-run --parked v2 -- /bin/true"
+        self.queue["tasks"]["9"]={**native,"id":9,"status":{"Done":{}},
+                                   "command":raw,"original_command":raw,"label":""}
+        self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
+        self.assertEqual(self.registry_bytes(),statuses);self.assertEqual(self.enqueued,[])
+
+    def test_capacity_does_not_block_reconcile_of_an_already_accepted_journal(self):
+        from test_registration_recovery import RecoveryTests
+        ident,token=self.capacity_fixture(32)
+        self.interrupt_first_dispatch(ident,token)
+        self.historical=park.read()
+        # Prior release accepted the native add, then stopped before registry
+        # commit. Explicit #63 reconciliation must not be treated as intake.
+        with patch.object(park,"MAX_PARKED",park.MAX_PARKED+1), \
+             patch.object(park,"save",side_effect=OSError("synthetic write interruption")):
+            with self.assertRaisesRegex(rt.Deferred,"registration uncertain"):
+                self.submit_capacity(self.request)
+        self.assertTrue(self.journal.exists())
+        self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
+        RecoveryTests.recover(self)
+        self.assertEqual(len(park._reserved_stashes(park.read())),33)
+        self.assertEqual(self.service(),("","DISPATCH WAIT pre-release-intent-recovered"))
+        self.assertEqual(self.enqueued,[]);self.absent_release(token)
+        self.assertEqual(self.service(),("DISPATCH "+ident,""))
+        self.assertEqual(self.enqueued,[ident]);self.assertEqual(self.calls.count("add"),1)
+
+    def test_historical_overflow_does_not_drain_34_exact_stashes(self):
+        ident,token=self.capacity_fixture(34)
+        park.save(ident,{**park.read()[ident],"phase":"dispatching"})
+        before=self.registry_bytes(),self.index.read_bytes()
+        with patch.object(self.transport,"capture_dispatch",wraps=self.transport.capture_dispatch) as capture:
+            self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
+            capture.assert_not_called()
+        self.assertEqual((self.registry_bytes(),self.index.read_bytes()),before)
+        self.assertEqual(self.enqueued,[]);self.absent_release(token)
+
     def test_normal_dispatch_at_38_and_100_rows_under_existing_tick_budget(self):
         for count,begin in ((38,0),(100,38)):
             # Prior candidate finished for the second iteration (a synthetic

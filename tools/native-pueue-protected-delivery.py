@@ -42,8 +42,26 @@ def setup(q,route="generic"):
     return provider,scope,manifest
 
 
-def call(q,args,cwd=None,env=None,expected=0):
-    result=subprocess.run([PYTHON,"-B",str(REPO/"resource-submit"),*args],
+def call(q,args,cwd=None,env=None,expected=0,*,old_count_fixture=False):
+    command=[PYTHON,"-B",str(REPO/"resource-submit"),*args]
+    if old_count_fixture:
+        # Only this isolated synthetic producer reconstructs the historical
+        # parked-only reservation count for one native submission. The real
+        # custody/envelope, registry/index writes and native add are intact.
+        require((q.root/"fixture-protected-v4").is_file() and args[0]=="unit" and "--fixture-protected" in args,
+                "historical capacity fixture not isolated")
+        code=(
+            "import sys,runpy; from pathlib import Path; g=Path(sys.argv.pop(1)); sys.path.insert(0,str(g)); "
+            "import resource_park as park\n"
+            "def old_count(records):\n"
+            " assert len(records)==32 and sum(r['phase']=='dispatching' for r in records.values())==1 "
+            "and sum(r['phase']=='parked' for r in records.values())==31\n"
+            " return {i:r for i,r in records.items() if r['phase']=='parked'}\n"
+            "park._reserved_stashes=old_count; sys.argv[0]=str(g/'resource-submit'); "
+            "runpy.run_path(sys.argv[0],run_name='__main__')"
+        )
+        command=[PYTHON,"-B","-c",code,str(REPO),*args]
+    result=subprocess.run(command,
             cwd=q.root if cwd is None else cwd,env=q.env if env is None else env,capture_output=True,timeout=30)
     D["absent_metadata"](result.stdout+result.stderr,CANARIES)
     require(result.returncode==expected,"protected CLI exit mismatch")
@@ -51,7 +69,7 @@ def call(q,args,cwd=None,env=None,expected=0):
     return text[-1] if text else ""
 
 
-def generic(q,kind="unit",*,request=None,flags=(),diagnostics=False,expected=0,different=False,parallel=False):
+def generic(q,kind="unit",*,request=None,flags=(),diagnostics=False,expected=0,different=False,parallel=False,old_count_fixture=False):
     args=[kind,"--fixture-protected","--label",GEN_LABEL,"--disk-mib","128" if parallel else "512",
           *([] if parallel else ["--min-free-gib","15"]),
           *(["--request-id",request] if request is not None else []),*flags,
@@ -60,7 +78,7 @@ def generic(q,kind="unit",*,request=None,flags=(),diagnostics=False,expected=0,d
     if different:args[-1]="different-synthetic-value"
     env={**q.env,**{os.fsdecode(k):os.fsdecode(v) for k,v in GEN_ENV.items()},
          "FIXTURE_UNSET_CANARY":"not-transferred"}
-    return call(q,args,q.root/GEN_CWD,env,expected)
+    return call(q,args,q.root/GEN_CWD,env,expected,old_count_fixture=old_count_fixture)
 
 
 def tick(q,expected=0):
@@ -243,6 +261,107 @@ def recover_pre_release(q):
         "recovery_cli_seconds":round(recovery_elapsed,3),"dispatch_cli_seconds":round(dispatch_elapsed,3),
         "recovery_enqueue":0,"normal_enqueue":1,"payload":1}),flush=True)
     replay(q,ident,token,result);scan(q)
+
+
+
+def recover_capacity_overflow(q):
+    setup(q)
+    state=q.root/"home/.local/state";registry=state/"resource-parked"
+    index=state/"resource-registration-index.json";journal=state/"resource-park-registration.json"
+    execution=q.root/"executions.txt"
+    requests=[REQUEST+"-capacity-"+str(n) for n in range(33)]
+    ids=[generic(q,request=requests[n]) for n in range(32)]
+    first=ids[0]  # normal oldest accepted identity
+    rows=q.tasks()
+    require(len(rows)==32 and set(rows)==set(ids) and
+            all(row["status"]=={"Stashed":{"enqueue_at":None}} for row in rows.values()),
+            "genuine capacity fixture missing stashes")
+    tokens={i:native_token(row) for i,row in rows.items()}
+    flag=q.root/"fixture-stop-before-release";private_file(flag,b"stop\n")
+    tick(q,75);flag.unlink()
+    require(P["rec"](q,first)["phase"]=="dispatching" and
+            all(P["rec"](q,i)["phase"]=="parked" for i in ids[1:]) and q.tasks()==rows,
+            "capacity pre-release intent changed native rows")
+    def registry_bytes():return {p.name:p.read_bytes() for p in registry.glob("*.json")}
+    # Source-native fixtures do not install a package index. Preserve its
+    # exact absence (or bytes if present) and use the independent installed
+    # synthetic/compatible gates for index authority.
+    def index_bytes():return index.read_bytes() if index.exists() else None
+    def no_execution():
+        require(not execution.exists() and not journal.exists()
+                and all(not (q.root/"envelopes"/(token+".release")).exists() for token in tokens.values())
+                and not any(state.glob("resource-v2-*-lease.json"))
+                and not any((state/"resource-waiting").glob("*.json"))
+                and not any((state/"resource-outcomes").glob("*.json")),
+                "capacity recovery released or started work")
+    before=registry_bytes();saved_index=index_bytes()
+    require(generic(q,request=requests[32],expected=75)=="" and generic(q,request=requests[0])==first
+            and q.tasks()==rows and registry_bytes()==before and index_bytes()==saved_index,
+            "new reservation or same-ID receipt changed at capacity")
+    no_execution()
+    # Deliberately reproduce the prior count bug only in this subprocess.
+    # All following processes run the unmodified candidate implementation.
+    extra=generic(q,request=requests[32],old_count_fixture=True)
+    all_rows=q.tasks();tokens[extra]=native_token(all_rows[extra])
+    require(extra not in ids and len(all_rows)==33 and
+            {i:all_rows[i] for i in ids}==rows and all_rows[extra]["status"]=={"Stashed":{"enqueue_at":None}},
+            "historical count fixture did not create one exact native stash")
+    before=registry_bytes();saved_index=index_bytes()
+    require(generic(q,request=REQUEST+"-unaccepted",expected=75)=="" and generic(q,request=requests[0])==first
+            and q.tasks()==all_rows and registry_bytes()==before and index_bytes()==saved_index,
+            "overflow accepted additional work")
+    no_execution()
+    start=time.monotonic()
+    require(tick(q)=="" and P["rec"](q,first)["phase"]=="parked",
+            "exact overflow pre-release recovery held")
+    recovery_elapsed=time.monotonic()-start
+    require(recovery_elapsed<8 and q.tasks()==all_rows and index_bytes()==saved_index and
+            {k:v for k,v in registry_bytes().items() if k!=first+".json"}==
+            {k:v for k,v in before.items() if k!=first+".json"},
+            "overflow recovery changed peer state or exceeded tick")
+    expected=json.loads(before[first+".json"]);expected["phase"]="parked"
+    require(P["rec"](q,first)==expected,"overflow recovery changed more than target phase")
+    no_execution()
+    start=time.monotonic()
+    require(tick(q)==first,"overflow drain did not select oldest accepted native ID")
+    dispatch_elapsed=time.monotonic()-start
+    require(dispatch_elapsed<8,"overflow drain exceeded tick")
+    token,result=terminal(q,first);after=q.tasks()
+    require({i:after[i] for i in all_rows if i!=first}=={i:r for i,r in all_rows.items() if i!=first}
+            and len(after)==33 and index_bytes()==saved_index and
+            {k:v for k,v in registry_bytes().items() if k!=first+".json"}==
+            {k:v for k,v in before.items() if k!=first+".json"}
+            and execution.read_bytes()==b"executed\n" and generic(q,request=requests[0])==first
+            and len(q.tasks())==33 and result["exit_code"]==0,
+            "overflow drain changed peers or duplicated original")
+    require(all(not (q.root/"envelopes"/(tokens[i]+".release")).exists() for i in all_rows if i!=first),
+            "overflow drain released peer")
+    # Existing single-task observer and telemetry collector plus explicit
+    # batch/global reads exercise the actual native projection; no new jobs.
+    observe(q,first,0,"unit")
+    def read_status(*args):
+        run=subprocess.run([PYTHON,"-B",str(REPO/"resource-status"),"--json",*args],
+                           cwd=q.root,env=q.env,capture_output=True,timeout=20)
+        D["absent_metadata"](run.stdout+run.stderr,CANARIES)
+        require(run.returncode==0,"capacity status unavailable")
+        return json.loads(run.stdout)
+    single=read_status("--task",first)["payload_observation"]
+    peer=read_status("--task",extra)["payload_observation"]
+    batch=read_status("--tasks",first,extra)["payload_observations"]
+    global_status=read_status()
+    require(single["pueue_state"]=="Done" and single["wrapper_result"]=="Success"
+            and single["payload_state"]=="EXIT_OBSERVED" and single["payload_exit_code"]==0
+            and single["cleanup_fence"]=="NO_FENCE_OBSERVED"
+            and batch==[single,peer] and peer["pueue_state"]=="Stashed"
+            and peer["payload_state"]=="UNKNOWN" and peer["payload_exit_code"] is None
+            and sum(job["state"]=="PARKED" for job in global_status["jobs"])==32
+            and q.tasks()==after and execution.read_bytes()==b"executed\n",
+            "native global/batch/terminal receipt parity failed")
+    print("NATIVE_CAPACITY_OVERFLOW "+json.dumps({"rows":33,"historical_count_fixture":True,
+        "recovery_cli_seconds":round(recovery_elapsed,3),"dispatch_cli_seconds":round(dispatch_elapsed,3),
+        "recovery_enqueue":0,"normal_enqueue":1,"payload":1,"unchanged_peers":32,
+        "batch_single_parity":True}),flush=True)
+    scan(q)
 
 
 def lost(q,case):
@@ -868,7 +987,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--pueue",required=True);p.add_argument("--pueued",required=True)
     a=p.parse_args()
     scenarios=(("direct",direct),("parked rotation",parked),("legacy collision",legacy_collision),("lost add",lambda q:lost(q,"add")),
-               ("lost enqueue",lambda q:lost(q,"enqueue")),("pre-release intent recovery",recover_pre_release),("lost direct enqueue",lambda q:lost(q,"direct")),
+               ("lost enqueue",lambda q:lost(q,"enqueue")),("pre-release intent recovery",recover_pre_release),("historical capacity overflow",recover_capacity_overflow),("lost direct enqueue",lambda q:lost(q,"direct")),
                ("readonly",readonly),("deploy success",lambda q:deploy(q,"success")),
                ("deploy failure",lambda q:deploy(q,"failure")),("deploy drift",lambda q:deploy(q,"drift")),
                ("parallel success",parallel),("parallel primary ending",lambda q:parallel(q,True)),

@@ -1,6 +1,7 @@
 """Explicit, owner-planned compatible protected update; no daemon or payload actions."""
-import contextlib, fcntl, hashlib, json, os, plistlib, re, runpy, stat, subprocess, sys, uuid
+import contextlib, errno, fcntl, hashlib, json, os, plistlib, re, runpy, stat, subprocess, sys, uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 TIMERS={"disk-poll":(["maintenance","poll"],300),"telemetry":(["telemetry","collect"],30),
         "dispatch":(["tick"],30),"storage-poll":(["maintenance","poll"],21600)}
@@ -161,6 +162,67 @@ def exclusive(route,login):
         check();yield root,lock,check,fd
 
 
+def lock_pin(path,fd,*,empty=True):
+    # Full initial pin, not only the inode or a later observed replacement.
+    need(type(fd) is int and fd>2 and path.is_absolute() and path.resolve(strict=True)==path)
+    st=os.fstat(fd)
+    need(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and st.st_nlink==1
+         and stat.S_IMODE(st.st_mode)==0o600 and (not empty or st.st_size==0)
+         and pin(st)==pin(path.lstat()))
+    return pin(st)
+
+
+def inherited_exclusive(path,fd,expected):
+    need(lock_pin(path,fd)==expected)
+    # Denial-only independent descriptor: an unheld/shared lock must NOT be
+    # silently acquired as EX by the child. It never replaces the inherited
+    # authority FD. The trusted parent holds EX continuously through reap.
+    contender=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        need(lock_pin(path,contender)==expected)
+        try:fcntl.flock(contender,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        except OSError as exc:need(exc.errno in (errno.EWOULDBLOCK,errno.EAGAIN))
+        else:raise ValueError("compatible protected update held")
+        need(lock_pin(path,contender)==expected)
+    finally:os.close(contender)
+    # Reaffirm only on the inherited same open file description; never unlock.
+    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    need(lock_pin(path,fd)==expected)
+
+
+def lock_paths(root,home):
+    import resource_package as pkg
+    # The synthetic native fixture has its own login; the trusted parent
+    # supplies its exact host route root, not a caller-selected lock pathname.
+    need(root.name=="pueue-admission-route" and root.parent.name==".local"
+         and root.resolve(strict=True)==root)
+    pkg.private_dir(root,0o700)
+    state=home/".local/state";pkg.private_dir(state,0o700)
+    return (root/"handoff.lock",state/"resource-start.lock",state/"resource-park-controller.lock")
+
+
+def lock_witness(root,home,host_fd,gate_fd,controller_fd):
+    fds=(host_fd,gate_fd,controller_fd);need(len(set(fds))==3)
+    return {"parent":os.getpid(),"root":str(root),"fds":list(fds),
+            "pins":[list(lock_pin(path,fd)) for path,fd in zip(lock_paths(root,home),fds)]}
+
+
+def borrowed_locks(witness,home):
+    need(type(witness) is dict and set(witness)=={"parent","root","fds","pins"}
+         and type(witness["parent"]) is int and witness["parent"]==os.getppid()
+         and type(witness["root"]) is str and type(witness["fds"]) is list
+         and len(witness["fds"])==3 and all(type(fd) is int and fd>2 for fd in witness["fds"])
+         and len(set(witness["fds"]))==3 and type(witness["pins"]) is list and len(witness["pins"])==3)
+    paths=lock_paths(Path(witness["root"]),home)
+    fds=witness["fds"];pins=witness["pins"]
+    need(all(type(value) is list and len(value)==8 and all(type(x) is int for x in value) for value in pins))
+    def check():
+        for path,fd,expected in zip(paths,fds,pins):
+            inherited_exclusive(path,fd,tuple(expected))
+    check()
+    return SimpleNamespace(fd=fds[1]),fds[2],check
+
+
 @contextlib.contextmanager
 def manager_fence(home):
     from install import _worker_locks
@@ -168,16 +230,19 @@ def manager_fence(home):
     try:
         for name in ("resource-park-controller.lock","resource-start.lock",*sorted(locks)):
             path=state/name;before=path.lstat();fd=os.open(path,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK)
-            held.append((path,fd));st=os.fstat(fd)
-            need(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and st.st_nlink==1
-                 and stat.S_IMODE(st.st_mode)==0o600 and pin(st)==pin(before))
+            empty=name in ("resource-start.lock","resource-park-controller.lock")
+            held.append((path,fd,pin(before),empty))
+            need(lock_pin(path,fd,empty=empty)==pin(before))
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         def check():
             need(_worker_locks(os.listdir(state))==locks)
-            for path,fd in held:need(pin(os.fstat(fd))==pin(path.lstat()))
-        check();yield check
+            for path,fd,expected,empty in held:need(lock_pin(path,fd,empty=empty)==expected)
+        check()
+        try:yield check,held[1][1],held[0][1]
+        finally:check()
     finally:
-        for _,fd in reversed(held):os.close(fd)
+        for _,fd,_,_ in reversed(held):os.close(fd)
+
 
 def group_digest(ad,raw):
     # Exact accepted topology, including cap alternatives and group pause
@@ -196,41 +261,47 @@ def group_digest(ad,raw):
 def probe(args):
     """Read-only child under outer EX/controller/start/worker fences."""
     generation=Path(args[0]);helper=Path(args[1]);pending=json.loads(args[2]);ignore=args[3] or None
+    lock_proof=json.loads(args[4])
     sys.path.insert(0,str(generation))
     import resource_runtime as rt
     import resource_park as park
     import resource_dispatch as dispatch
     from resource_protected import InstalledTransport
-    from resource_payload import _strict_json
+    from resource_payload import _strict_json,KeyRef
+    from resource_delivery import _dispatch_digest
     need(rt.INSTALLED and Path(rt.__file__).resolve()==generation/"resource_runtime.py")
+    gate,controller,check=borrowed_locks(lock_proof,rt.H)
     rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
     need(type(t) is InstalledTransport and t.ctx is None and t.payload is None)
     rt.ensure_current_config();rt.check_emergency()
     need(not rt.lease_names() and not park.journal_exists() and os.path.lexists(park.REGISTRATION)==(pending is not None))
     records=park.read() # exact index; only a before-record pending journal may carry across
-    raw=t.raw();topology=group_digest(t.ad,raw);s=t.snapshot(raw);t.unfinished_direct();lane=t.lane();target=None
+    raw=t.raw();topology=group_digest(t.ad,raw)
+    obs=t.capture_dispatch(gate,controller);s=obs.state
+    need(_dispatch_digest(raw)==obs.evidence["raw"])
+    t.unfinished_direct();target=None
     witness=runpy.run_path(str(helper))
     if pending is not None:
         journal=t.endpoint.private(park.REGISTRATION,4096);need(sha(journal)==pending["journal_sha256"])
         intent=_strict_json(journal)
         need(type(intent) is dict and set(intent)=={"phase","token","class","group","created","payload_hash","request_id"}
              and intent["phase"]=="registering" and pending["task_id"] not in records)
-        target,_,_=witness["registration_recovery_proof"](t,intent,pending["request_id"],records)
-        need(target==pending["task_id"])
+        target,_,target_raw=witness["registration_recovery_proof"](t,intent,pending["request_id"],records)
+        need(target==pending["task_id"] and _dispatch_digest(target_raw)==_dispatch_digest(raw["tasks"][target]))
     for i,row in s["tasks"].items():
         need(row.get("_protected_delivery") is not None and set(row["status"]) in ({"Done"},{"Stashed"}))
         rec=records.get(i)
         if row["_protected_route"]=="park":
             if i==target:continue
             need(rec is not None and rec.get("token")==row["_protected_delivery"] and rec.get("task_created_at")==rt.identity(row)
-                 and rec.get("fingerprint")==lane.fingerprint(row) and rec.get("authorized") is True)
+                 and rec.get("fingerprint")==obs.fingerprint(row) and rec.get("authorized") is True)
             if set(row["status"])=={"Stashed"}:
-                need(rec["phase"]=="parked" and dispatch.eligible_record(rec,row))
+                need(rec["phase"]=="parked" and dispatch.eligible_record(rec,row,digest=obs.fingerprint))
                 witness["assert_unreleased_registration"](t,rec["token"])
             else:need(rec["phase"]=="dispatched")
         else:need(rec is None and set(row["status"])=={"Done"})
     need(set(records)<=set(s["tasks"]))
-    native=[(i,r["created_at"],r["status"],lane.fingerprint(r)) for i,r in sorted(s["tasks"].items())]
+    native=[(i,r["created_at"],r["status"],obs.fingerprint(r)) for i,r in sorted(s["tasks"].items())]
     endpoint=t.endpoint;endpoint.verify()
     authority=[rt.CONFIG.identity_digest,sha(endpoint.private(endpoint.marker,4096)),
                endpoint.queue,endpoint.config_digest,endpoint.authority_snapshot]
@@ -260,6 +331,24 @@ def probe(args):
         if path.name=="resource-payload-delivery-identity.json" or path.name.startswith("resource-payload-token-"):
             witnesses.append((path.name,sha(private_file(path,4096))))
     histories["manager_witnesses"]=sha(canonical(witnesses))
+    # Final independently fresh pins after all existing read-only checks.
+    # The capture closed its lane already; reconfirm exact custody witness
+    # in a new bounded key view without retaining any key or release permit.
+    with t.dispatch_read_scope(gate):
+        view=t._dispatch_custody;expected=obs.evidence["custody"]
+        view.identity(t.scope)
+        if expected[1] is not None:view.current_encrypt_key(t.scope)
+        for key_id,version,_ in expected[2]:view.decrypt_key(t.scope,KeyRef(key_id,version))
+        need(view.witness()==expected)
+    rt.ensure_current_config();t.endpoint.verify();rt.check_emergency()
+    need(_dispatch_digest(t.raw())==obs.evidence["raw"]
+         and canonical(park.read())==canonical(records)
+         and t._snapshot_metadata_pin()==obs.evidence["metadata"])
+    need(not rt.lease_names() and not park.journal_exists()
+         and os.path.lexists(park.REGISTRATION)==(pending is not None))
+    if pending is not None:need(sha(t.endpoint.private(park.REGISTRATION,4096))==pending["journal_sha256"])
+    need([(i,r["created_at"],r["status"],obs.fingerprint(r)) for i,r in sorted(s["tasks"].items())]==native)
+    obs.check();check()
     # Authenticated metadata and ciphertext digests only; no raw/secrets.
     print(json.dumps({"native":sha(canonical(native)),"native_count":len(native),"manager":sha(canonical(authority)),"groups":topology,
         "histories":histories,"registry":sha(canonical({i:r for i,r in records.items() if i!=ignore})),
@@ -271,10 +360,22 @@ def env_for(route,home):
     return env
 
 
-def observe(route,home,generation,helper,pending,ignore,fd):
-    result=subprocess.run([str(route.fixed_python()),"-I","-B",str(helper.parent/"resource_compatible_upgrade.py"),
-        "--probe",str(generation),str(helper),json.dumps(pending,separators=(",",":")),ignore or ""],
-        env=env_for(route,home),stdin=subprocess.DEVNULL,capture_output=True,cwd=generation,pass_fds=(fd,),timeout=90)
+def observe(route,home,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd):
+    proof=lock_witness(root,home,fd,gate_fd,controller_fd)
+    def check():
+        need(lock_witness(root,home,fd,gate_fd,controller_fd)==proof)
+        for path,borrowed,expected in zip(lock_paths(root,home),proof["fds"],proof["pins"]):
+            inherited_exclusive(path,borrowed,tuple(expected))
+    check()
+    try:
+        result=subprocess.run([str(route.fixed_python()),"-I","-B",str(helper.parent/"resource_compatible_upgrade.py"),
+            "--probe",str(generation),str(helper),json.dumps(pending,separators=(",",":")),ignore or "",json.dumps(proof,separators=(",",":"))],
+            env=env_for(route,home),stdin=subprocess.DEVNULL,capture_output=True,cwd=generation,
+            pass_fds=(fd,gate_fd,controller_fd),timeout=90)
+    finally:
+        # subprocess.run reaps even on timeout; the parent still owns the
+        # same lock descriptors until this proof and its outer fences finish.
+        check()
     need(result.returncode==0 and not result.stderr)
     value=json.loads(result.stdout)
     need(type(value) is dict and set(value)=={"native","native_count","manager","groups","histories","registry","record_count","pending","target_registered"}
@@ -345,9 +446,9 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                 verified=pkg.verify_generation(new)
                 need(verified["version"]==pkg.VERSION and verified["artifact_sha256"]==artifact_sha256 and verified["revision"]==revision)
                 helper=new/"resource_registration_recovery.py"
-                with manager_fence(home) as check:
+                with manager_fence(home) as (check,gate_fd,controller_fd):
                     actor_state(login,p,old,False);actors,links=actor_files(login,p,old,new)
-                    before=observe(route,home,old,helper,p["pending"],None,fd)
+                    before=observe(route,home,old,helper,p["pending"],None,root,fd,gate_fd,controller_fd)
                     check();stable();route.verify_manager(home,old,selected)
                     need(private_file(root/"selector.json")==raw and load_plan(plan_path,plan_sha,login,home)==p)
                     actor_state(login,p,old,False)
@@ -368,7 +469,7 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                         need(private_file(path,mode=mode)==replacement)
                     progress["phase"]="ACTORS_REPINNED";record(progress)
                     _,verified,_=closed_state(route,root,lock,stable,login,home,p,progress)
-                    need(observe(route,home,verified,helper,p["pending"],None,fd)==before);check()
+                    need(observe(route,home,verified,helper,p["pending"],None,root,fd,gate_fd,controller_fd)==before);check()
                     progress["phase"]="READY_CLOSED";record(progress)
                     print("READY_CLOSED; no daemon or payload action")
                 return
@@ -383,8 +484,8 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
             if phase=="recover":
                 need(pending is not None and confirm_recover and progress["phase"]=="READY_CLOSED")
                 actor_state(login,p,new,False)
-                with manager_fence(home):
-                    need(observe(route,home,new,helper,pending,None,fd)==progress["before"])
+                with manager_fence(home) as (check,gate_fd,controller_fd):
+                    need(observe(route,home,new,helper,pending,None,root,fd,gate_fd,controller_fd)==progress["before"])
                 # Old start/controller fences released only while EX/CLOSED;
                 # the new normal reconciliation acquires its own Gate.
                 # Mark attempt first: a lost response never auto-retries.
@@ -394,8 +495,8 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
                     "reconcile-registration",pending["request_id"]],env=env_for(route,home),stdin=subprocess.DEVNULL,
                     cwd=new,capture_output=True,pass_fds=(fd,),timeout=90)
                 need(result.returncode==0 and result.stdout==pending["task_id"].encode()+b"\n" and not result.stderr)
-                with manager_fence(home):
-                    after=observe(route,home,new,helper,None,pending["task_id"],fd);before=progress["before"]
+                with manager_fence(home) as (check,gate_fd,controller_fd):
+                    after=observe(route,home,new,helper,None,pending["task_id"],root,fd,gate_fd,controller_fd);before=progress["before"]
                     need(all(after[k]==before[k] for k in ("native","native_count","manager","groups","histories","registry"))
                          and after["record_count"]==before["record_count"]+1 and not after["pending"] and after["target_registered"])
                     progress["phase"]="RECOVERED_CLOSED";progress["recovered"]=after;record(progress)
@@ -403,9 +504,9 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
             need(not confirm_recover and ((pending is None and progress["phase"]=="READY_CLOSED") or
                  (pending is not None and progress["phase"]=="RECOVERED_CLOSED")))
             actor_state(login,p,new,True)
-            with manager_fence(home) as check:
+            with manager_fence(home) as (check,gate_fd,controller_fd):
                 expected=progress["recovered"] if pending is not None else progress["before"]
-                need(observe(route,home,new,helper,None,pending["task_id"] if pending else None,fd)==expected)
+                need(observe(route,home,new,helper,None,pending["task_id"] if pending else None,root,fd,gate_fd,controller_fd)==expected)
                 actor_state(login,p,new,True);check()
                 _,_,verified=closed_state(route,root,lock,stable,login,home,p,progress);need(verified==active)
                 # Preserve the proof and keep the intake blocker until ACTIVE
@@ -443,7 +544,7 @@ def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confi
 
 if __name__=="__main__":
     try:
-        need(sys.argv[1:2]==["--probe"] and len(sys.argv)==6 and sys.flags.isolated and sys.dont_write_bytecode)
+        need(sys.argv[1:2]==["--probe"] and len(sys.argv)==7 and sys.flags.isolated and sys.dont_write_bytecode)
         probe(sys.argv[2:])
     except (Exception,KeyboardInterrupt):
         print("HOLD: compatible update observation unavailable",file=sys.stderr);raise SystemExit(75)

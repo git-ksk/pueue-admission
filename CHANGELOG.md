@@ -2,6 +2,18 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
+## [0.1.4] — Candidate: bounded observations and registration reliability
+
+- #75: Reserve capacity for parked and unresolved dispatching records. Only exact authenticated historical overflow of 33 never-released native stashes may recover and drain; no new intake while the reservation is full, no broad capacity increase.
+- #76: Read global protected status in one bounded shared-gate capture; do not repeatedly authenticate history per row or use raw fallback on incomplete proof.
+- #77: Collect telemetry from one verified queue observation, retain the previous committed sample on observation or database failure, and publish each complete sanitized sample atomically. Report age/staleness without presenting missing measurements as zero.
+- #78: Report independently validated creation-to-enqueue, creation-to-wrapper-start and enqueue-to-wrapper-start means and sample counts. Unknown or inconsistent timestamps do not enter the denominator.
+- #79: Document a strict one-shot wait receipt check; wrapper success alone, incomplete receipt, timeout or cleanup fence is not a successful payload result.
+- #80: Show last verified parked defer reason and observation age where available. Advisory diagnostics never grant admission or change the scheduling outcome.
+- #82: Add an explicit protected batch status observation for 1–10 distinct native IDs using one verification scope. Preserve the single-task result contract and refuse malformed/unknown/unauthenticated batch evidence.
+- #84: Retire a fully committed, independently authenticated, still-unreleased registration journal through a durable private preparation marker and fresh retirement tick. Neither tick enqueues or rewrites registration history; incomplete or ambiguous cases remain owner review. Bound final confirmation within existing intake budgets and expose only fixed pending-registration observations.
+- Exact v0.1.3 → v0.1.4 compatible package verification and independent native/CI acceptance are required before publication or controlled live update. Earlier exact inventory readers remain available, but do not authorize direct older-source upgrade.
+
 ## [0.1.3] — Release notes: cooperative lifecycle, recovery and operational reliability
 
 - #61: Explicit opt-in cooperative detached worker lifecycle with authenticated readiness and durable EOF/terminal evidence. A scope violation or unverified detached process remains HOLD; arbitrary vendor-owned workers are not adopted or signalled.

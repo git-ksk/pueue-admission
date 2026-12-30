@@ -84,6 +84,60 @@ writing a dispatch intent. It verifies the exact current native row, registry,
 custody and authority before release, without re-projecting the entire
 history per record. A fixed stage name can accompany a tick timeout.
 
+If a protected submission was durably registered but interrupted during
+final confirmation or journal retirement, the dispatcher can retire only
+that exact fully committed journal. It authenticates the original intent,
+record, index, protected payload binding and fingerprint; the task must
+still be the unique unscheduled stash with no release or execution
+witness. A frozen manager, conflicting reconciliation, unresolved lease,
+ambiguous record or changed custody remains HOLD. The preparation and retirement ticks
+do not release, enqueue, repair any registry entry or add a task. A normal
+tick after retirement can independently select that same native ID. Before
+removing the original registration journal it fsyncs a distinct, private
+retirement marker at the existing reconciliation-journal path. That tick
+reports `WAIT retirement-prepared`; both files remain, and the next
+tick independently authenticates the marker and original before removal.
+If either
+original-journal removal or its directory sync is interrupted, the marker
+blocks new admission and dispatch. A later tick can resume only after
+fresh authentication of the same exact still-unreleased committed record,
+and durably prove the original journal absent before removing the marker.
+No compensating writes run after an expired tick. If the final marker
+removal sync fails, the original absence is already durable; a marker
+that reappears after a crash and whose native task has since been released
+requires owner review. Incomplete registration, malformed markers and
+unrelated reconciliation remain owner-review cases.
+
+Global resource status includes `pending_registration` only when a
+registration journal or retirement marker is observed or unreadable. Its age in seconds may
+be unknown. An exact fully authenticated committed observation can show
+the native ID and `PENDING_COMMITTED_OBSERVED`; otherwise it reports
+`PENDING_UNVERIFIED` with no native ID. These are observations, not
+permission to replay. No request ID, alias, payload or local path is
+included in this diagnostic. A failed retirement or durability check is
+HOLD; never retry a submission under a new ID.
+
+For an eligible parked task, status may show the last observed dispatcher
+reason and its time, such as `GROUP_RESERVED`, `REPOSITORY_CONFLICT`,
+`EXCLUSIVE_WORKLOAD`, or `DISK_RESERVE`. These are last verified decisions,
+not current blockers or permission to run. A task not individually examined
+can show `ADMISSION_NOT_YET_OBSERVED`; an earlier reason is never refreshed
+merely by skipping it again. Evidence older than 90 seconds is
+`STALE_PARKED_OBSERVATION`; malformed, unavailable or future-dated evidence
+is `PARKED_OBSERVATION_UNAVAILABLE`. No blocker ID is inferred from those
+reasons; the nominal 30-second recheck is not a start-time prediction.
+
+The bounded private observation sidecar is distinct from the registration
+ledger. Only completed dispatch passes with verified per-job decisions and
+spare time attempt one optional atomic publication, after releasing the scheduling locks and timer. Its
+independent nonblocking writer lock cannot authorize or delay another
+admission pass. The optional filesystem I/O is not a hard real-time wall
+clock bound; the existing eight-second scheduling budget is unchanged.
+Failure to publish does not change the selected task, authorize a replay,
+or refresh the earlier evidence. Status verifies the exact still-parked
+identity and generation before displaying any reason; it does not repeat
+admission or infer a reason from current resource usage.
+
 A protected `dispatching` record is still a fence. Automatic recovery is
 limited to one exact unscheduled, authenticated native stash with matching
 registration and two independent current observations that establish no
@@ -274,6 +328,27 @@ Telemetry retains its historical observation parser. Legacy helpers still
 have migration callers and remain installed. See [release gates](releasing.md).
 
 
+## Queue timing in telemetry
+
+The class report uses each retained job once (the existing retention window).
+All three averages are independently paired intervals in seconds:
+
+- `mean_queue_seconds` / `native_queue_samples`: native actual
+  `enqueued_at` to wrapper `start`, as before.
+- `mean_created_to_enqueue_seconds` / `created_to_enqueue_samples`: native
+  `created_at` to actual `enqueued_at`, including time spent parked. This
+  is creation-to-enqueue, not a measurement of only the parked phase.
+- `mean_created_to_wrapper_start_seconds` /
+  `created_to_wrapper_start_samples`: native `created_at` to wrapper
+  `start`, not payload start.
+
+Counts are jobs with two valid, ordered timestamps for that particular
+interval, not host samples. They can differ for partly observed jobs.
+An unavailable or invalid interval is excluded; when no valid job has
+that interval, the mean is `null` and the count is zero. A measured zero
+is included. A scheduled stash timestamp, observation time or payload
+measurement does not substitute for an actual native boundary.
+
 ## Observing a v2 payload result independently of cleanup (#40)
 
 `resource-status --task <native-task-id>` (or with `--json`) reports an
@@ -298,6 +373,119 @@ task ID again rather than replaying it. Each capture remains at most 10 seconds.
 Explicit protected task reads use a short, shared lock on the existing
 start-gate inode and one verified snapshot; they never create a lock or
 grant admission authority. Ordinary global status is unchanged.
+
+For 1 to 10 already accepted protected native task IDs, use a single explicit
+batch query in the protected epoch instead of repeating status calls. Run
+this from the owner login shell (not with the private manager HOME):
+
+```sh
+"$HOME/.local/bin/resource-migration-route" observe protected status-batch 7 12 8
+```
+
+Replace the example IDs with IDs from the protected submission records.
+Duplicates, noncanonical numeric IDs and larger lists are rejected; receipts
+are returned in the exact input order. This is a status query, not a batch
+wait or polling service. The JSON object contains `schema_version`,
+`observed_at` (UTC, verified queue-read completion time), `consistency` and
+`receipts`. Each receipt has the same fixed eight fields as an individual
+protected observation. An unknown/missing/mismatched or raw legacy task has
+`native_state`, `wrapper_result`, `wrapper_code` and `payload_exit_code`
+`null`, with payload and cleanup `UNKNOWN`. A failure verifying the common
+snapshot fails the entire read (75); a valid snapshot can contain individually
+unknown or partial evidence. No unrequested task list or raw output is emitted.
+
+The private manager's equivalent JSON-only command is `resource-status
+--json --tasks 7 12 8`; it emits `payload_observations` in its existing
+un-normalized six-field per-task format. The manager authenticates one fresh queue
+snapshot within the existing four-second shared-read budget and releases the
+shared gate before per-task receipt/fence reads. The per-task records may
+change while being read; this is not an atomic status transaction. The
+facade uses one capture, still bounded by 10 seconds and the existing
+25-second outer observation bound. Successful observation (exit 0) does
+not establish any task's success; apply the individual receipt conditions
+below to each expected ID. Never resubmit merely because an observation is
+unknown, incomplete or failed.
+
+### Counting observed success in automation
+
+The facade's `wait` exit 0 acknowledges the observation, not task success.
+Set `PROTECTED_TASK_ID` to the native ID from the already accepted protected
+submission record (not a guessed ID, a legacy epoch ID, or an ID read back
+from the observation itself). A caller can use the following as a single
+success check. The example's exit 0 is PASS; exit 1 is HOLD, meaning success
+was not established. HOLD is not permission to resubmit or to clear a fence.
+The 30-second observation timeout is a caller-side bound, not a job timeout.
+The example selects the installed facade from the owner login home, not
+from an overridden `HOME` (such as the protected manager home).
+
+<!-- protected-wait-success-example -->
+```sh
+/opt/homebrew/bin/python3 - "${PROTECTED_TASK_ID-}" <<'PY'
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+def hold():
+    print("HOLD: protected success not verified; do not resubmit", file=sys.stderr)
+    raise SystemExit(1)
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+def reject_constant(value):
+    raise ValueError("non-JSON number")
+
+if len(sys.argv) != 2 or re.fullmatch(r"(?:0|[1-9][0-9]{0,19})", sys.argv[1], re.ASCII) is None:
+    hold()
+task_id = sys.argv[1]
+try:
+    uid = os.getuid()
+    if uid == 0 or uid != os.geteuid():
+        hold()
+    login = Path(pwd.getpwuid(uid).pw_dir)
+    if not login.is_absolute() or login == Path("/") or login.resolve(strict=True) != login:
+        hold()
+    info = login.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+        hold()
+    route = login / ".local" / "bin" / "resource-migration-route"
+    observed = subprocess.run(
+        [str(route), "observe", "protected", "wait", task_id],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=30, check=False,
+    )
+    if observed.returncode != 0 or type(observed.stdout) is not bytes or len(observed.stdout) > 4096:
+        hold()
+    receipt = json.loads(observed.stdout.decode("utf-8"),
+                         object_pairs_hook=unique_object, parse_constant=reject_constant)
+    expected = {
+        "epoch": "protected", "task_id": task_id, "native_state": "Done",
+        "wrapper_result": "Success", "wrapper_code": None,
+        "payload_state": "EXIT_OBSERVED", "payload_exit_code": 0,
+        "cleanup_fence": "NO_FENCE_OBSERVED",
+    }
+    if type(receipt) is not dict or receipt != expected or type(receipt["payload_exit_code"]) is not int:
+        hold()
+except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
+    hold()
+print("PASS: protected success observed")
+raise SystemExit(0)
+PY
+```
+<!-- end-protected-wait-success-example -->
+
+Even PASS is an observation of those conditions, not independent verification
+of the payload's external side effects. On HOLD retain the original epoch
+and task ID for any later separately chosen observation. Do not submit again
+solely because the read failed or cleanup remains uncertain.
 
 A payload can report 0 while the wrapper/Pueue task indicates failure (75)
 and its cleanup fence is still present. Do not rerun it on that basis.
@@ -325,15 +513,14 @@ result between native task identities or generations. This is an isolated accept
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
 
 
-## Compatible protected package update (v0.1.3 candidate)
+## Compatible protected package update (v0.1.4 candidate)
 
 Ordinary upgrade, rollback and uninstall still refuse protected state. The
 separate `install.py upgrade-protected-compatible` action is deliberately
-limited to a verified v0.1.2 package with the host route and an exact
-v0.1.3 artifact after its release/acceptance gates. The previous v0.1.2
-candidate supported the verified post-release v0.1.1 host-route package as
-its upgrade source; v0.1.3 retains the validated historical v0.1.1 reader,
-but does not authorize a direct v0.1.1 → v0.1.3 compatible update. It is not
+limited to a verified v0.1.3 package with the host route and an exact
+v0.1.4 artifact after its release/acceptance gates. The validated historical
+v0.1.1 and v0.1.2 inventory readers are retained, but a direct older-source
+upgrade to v0.1.4 is not authorized. It is not
 a general migration, a queue reset, or a method for changing custody,
 configuration, worker wire, or the daemon.
 Unknown/raw native history, even fixed-maintenance history, maintenance

@@ -162,18 +162,23 @@ class _DispatchObservation:
         row=self.state["tasks"].get(ident)
         if row is None or ident not in self.evidence["rows"]:raise reject()
         bound,digest,contract,_=self.evidence["rows"][ident]
-        ctx=bound.context
-        if (self.fingerprint(row)!=digest or ctx.route!="park" or set(record)!={
-                "id","version","phase","authorized","fingerprint","token","created",
-                "task_created_at","request_id","request_hash"}
-                or record["phase"]!=phase or type(record["version"]) is not int
-                or record["version"]!=2 or record["authorized"] is not True
-                or record["id"]!=ident or record["token"]!=bound.token
-                or record["task_created_at"]!=bound.native.created_at
-                or record["request_id"]!=ctx.request_alias or record["request_hash"]!=contract
-                or record["fingerprint"]!=digest or row["status"]!={"Stashed":{"enqueue_at":None}}):
-            raise reject()
+        if self.fingerprint(row)!=digest or not _verified_park_record(ident,record,phase,row,bound,digest,contract):raise reject()
         return _DispatchTarget(self.transport,self.gate,self.controller,self.evidence,bound,record)
+
+
+def _verified_park_record(ident,record,phase,row,bound,digest,contract):
+    # Common authenticated binding check for exact dispatch targets and
+    # committed-registration diagnostics. Supplies no launch authority.
+    ctx=bound.context
+    return (ctx.route=="park" and set(record)=={
+            "id","version","phase","authorized","fingerprint","token","created",
+            "task_created_at","request_id","request_hash"}
+            and record["phase"]==phase and type(record["version"]) is int
+            and record["version"]==2 and record["authorized"] is True
+            and record["id"]==ident and record["token"]==bound.token
+            and record["task_created_at"]==bound.native.created_at
+            and record["request_id"]==ctx.request_alias and record["request_hash"]==contract
+            and record["fingerprint"]==digest and row["status"]=={"Stashed":{"enqueue_at":None}})
 
 
 class _DispatchTarget:
@@ -420,6 +425,7 @@ class NativeDelivery:
     def preflight_token(self,token,*,own_registration=False,after_raw_journal=False):
         import resource_park as park
         if type(token) is not str or not _TOKEN.fullmatch(token):raise reject()
+        if self.rt.exists_strict(park.JOURNAL):raise reject()
         if (token in self.durable_tokens() or token in self.token_inventory(self.raw())
                 or any(rec.get("token")==token for rec in park.read().values())):
             raise reject()
@@ -503,9 +509,10 @@ class NativeDelivery:
     def wire(self,token,ctx):
         return self.wire_spec(token,ctx.route,ctx.kind,ctx.disk_mib,ctx.floor_gib)
 
-    def raw(self):
+    def raw(self,*,timeout=None):
         self.endpoint.verify()
-        raw=json.loads(self.endpoint.call(["status","--json"]))
+        options={} if timeout is None else {"timeout":timeout}
+        raw=json.loads(self.endpoint.call(["status","--json"],**options))
         if type(raw) is not dict or type(raw.get("tasks")) is not dict:raise reject()
         return raw
 
@@ -606,7 +613,7 @@ class NativeDelivery:
             self.validate_payload(payload,bound.context)
         return bound,payload
 
-    def _snapshot(self,raw,lane=None,*,evidence=None):
+    def _snapshot(self,raw,lane=None,*,evidence=None,metrics=None):
         rows={}
         self.token_inventory(raw)
         known={}
@@ -638,6 +645,11 @@ class NativeDelivery:
                 if lane is None:raise reject()
                 value=rows[ident]
                 evidence[ident]=(bound,lane.fingerprint(value),lane.request_digest(bound.context),_dispatch_digest(value))
+            if metrics is not None:
+                if lane is None:raise reject()
+                value=rows[ident]
+                metrics[ident]=(bound.native.created_at,bound.token,_dispatch_digest(value),
+                                lane.telemetry_digests(value,list(map(os.fsdecode,payload.argv))))
         return {**raw,"tasks":rows}
 
     def _snapshot_metadata_pin(self):
@@ -670,12 +682,13 @@ class NativeDelivery:
         self._reconfirm_dispatch()
         pin=self._snapshot_metadata_pin()
         has_history=bool(pin[0][1] or pin[1][1] or pin[2][1])
+        options={} if evidence is None or "metrics" not in evidence else {"metrics":evidence["metrics"]}
         if not has_history:
-            result=self._snapshot(raw,evidence=None if evidence is None else evidence["rows"])
+            result=self._snapshot(raw,evidence=None if evidence is None else evidence["rows"],**options)
         else:
             lane=self.lane()
             with lane.snapshot_generation():
-                result=self._snapshot(raw,lane,evidence=None if evidence is None else evidence["rows"])
+                result=self._snapshot(raw,lane,evidence=None if evidence is None else evidence["rows"],**options)
         # Reauthenticate global manager proof after the pass, and compare exact
         # relevant directory/file identities. Custody/key drift must not escape.
         if has_history:self.lane()._current()
@@ -695,6 +708,69 @@ class NativeDelivery:
         result=_DispatchObservation(self,gate,controller,state,evidence)
         result.check()
         return result
+
+    def capture_status(self,gate,deadline,*,pending_diagnostic=False):
+        # Read-only projection. Do not issue a dispatch observation/permit
+        # or retain a BoundAttempt, key view or authority after this call.
+        with self.dispatch_read_scope(gate):
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise reject()
+            evidence={"rows":{}}
+            state=self._scoped_snapshot(self.raw(timeout=remaining),evidence=evidence)
+            fingerprints={ident:(bound.native.created_at,bound.token,witness,digest)
+                          for ident,(bound,digest,_,witness) in evidence["rows"].items()}
+            if fingerprints.keys()!={i for i,row in state["tasks"].items() if row.get("_protected_delivery")}:
+                raise reject()
+            raw_fingerprint=self.ad.command_digest
+            def fingerprint(row):
+                ident=str(row.get("id"))
+                if state["tasks"].get(ident) is not row:raise reject()
+                saved=fingerprints.get(ident)
+                if saved is None:
+                    if row.get("_source_opaque") or row.get("_protected_delivery"):raise reject()
+                    return raw_fingerprint(row)
+                created,token,witness,digest=saved
+                if (row.get("created_at")!=created or row.get("_protected_delivery")!=token
+                        or _dispatch_digest(row)!=witness):raise reject()
+                return digest
+            if pending_diagnostic:
+                # The raw native endpoint cannot supply this advisory entry.
+                # Only a sanitized result may escape the existing read scope;
+                # no request alias, payload, key or additional native capture.
+                from resource_park import pending_registration_summary
+                state.pop("_pending_registration_diagnostic",None)
+                summary=pending_registration_summary(self,state,evidence,fingerprint,deadline)
+                if summary is not None:state["_pending_registration_diagnostic"]=summary
+        return state,fingerprint
+
+    def capture_telemetry(self,gate,deadline,classify):
+        # Same verified lane as the projection, not per-row reauthentication.
+        def raw_with_budget():
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise reject()
+            return self.raw(timeout=remaining)
+        with self.dispatch_read_scope(gate):
+            evidence={"rows":None,"metrics":{}}
+            state=self._scoped_snapshot(raw_with_budget(),evidence=evidence)
+            metrics=evidence["metrics"]
+            if metrics.keys()!={i for i,row in state["tasks"].items() if row.get("_protected_delivery")}:
+                raise reject()
+            def lookup(row,argv):
+                ident=str(row.get("id"))
+                if state["tasks"].get(ident) is not row or ident not in metrics:raise reject()
+                created,token,witness,digests=metrics[ident]
+                if (row.get("created_at")!=created or row.get("_protected_delivery")!=token
+                        or _dispatch_digest(row)!=witness):raise reject()
+                words=shlex.split(row["command"])
+                if argv!=words[words.index("--")+1:]:raise reject()
+                return digests
+            # The caller's existing parser returns sanitized facts only.
+            # Neither a projection nor a digest/custody callback escapes.
+            projected=classify(state,lookup=lookup)
+            if _dispatch_digest(raw_with_budget())!=evidence["raw"] or self._snapshot_metadata_pin()!=evidence["metadata"]:
+                raise reject()
+            self._reconfirm_dispatch()
+        return projected
 
     def _recheck_dispatch_keys(self,witness):
         def material(value):
@@ -802,10 +878,10 @@ class NativeDelivery:
         # Worker/status without a proven Gate do not acquire any new cache.
         return self._snapshot(raw)
 
-    def native(self,raw,token,ctx,phase):
+    def native(self,raw,token,ctx,phase,*,lane=None):
         matches=[]
         self.token_inventory(raw)
-        lane=self.lane()
+        lane=lane or self.lane()
         for ident,row in raw["tasks"].items():
             if not self.candidate(row):continue
             native,words=self.binding(ident,row)
@@ -908,19 +984,36 @@ class NativeDelivery:
     def invocation_fault(self,handle):pass
     def after_invocation(self):pass
 
-    def confirm_parked_commit(self,ident,record,projected):
-        # Fresh native/custody confirmation after the durable registry/index
-        # write and before dropping the registration fence. No new add or
-        # full snapshot; the exact target binding and payload must still agree.
-        if getattr(self,"_dispatch_custody",None) is not None:raise reject()
+    def _confirm_parked_record(self,ident,record,projected,*,lane=None):
         self.rt.ensure_current_config()
-        native,row=self.native(self.raw(),record["token"],self.ctx,"Stashed")
+        native,row=self.native(self.raw(),record["token"],self.ctx,"Stashed",lane=lane)
         if native.task_id!=ident or native.created_at!=record["task_created_at"]:raise reject()
-        bound,payload=self.inspect_row(ident,row)
+        bound,payload=self.inspect_row(ident,row) if lane is None else self._inspect_row(ident,row,lane)
         if bound.native!=native or bound.context!=self.ctx or payload!=self.payload:raise reject()
-        self.park_record(record,bound,projected,("parked",))
+        self.park_record(record,bound,projected,("parked",),lane=lane)
         import resource_park as park
         if park.read().get(ident)!=record:raise reject()
+
+    def confirm_parked_commit(self,ident,record,projected):
+        # Fresh target-only confirmation after durable registry/index and
+        # before journal retirement. Normal intake already owns the Gate;
+        # reuse one operation-local authenticated lane instead of repeatedly
+        # rescanning history for native, payload, and fingerprint checks.
+        if getattr(self,"_dispatch_custody",None) is not None:raise reject()
+        intake=getattr(self,"_intake_observation",None)
+        if intake is None:return self._confirm_parked_record(ident,record,projected)
+        gate,pid,thread=intake
+        if gate.fd is None or pid!=os.getpid() or thread!=threading.get_ident():raise reject()
+        with self.dispatch_read_scope(gate):
+            self._reconfirm_dispatch()
+            pin=self._snapshot_metadata_pin()
+            lane=self.lane()
+            with lane.snapshot_generation():
+                self._confirm_parked_record(ident,record,projected,lane=lane)
+            self.lane()._current()
+            if self._snapshot_metadata_pin()!=pin:raise reject()
+            self._reconfirm_dispatch()
+        # The view is closed when the caller retires its journal.
 
     def add_parked(self,token,kind,label,disk,floor,cmd,cwd,argv):
         if self.ctx is None or self.ctx.route!="park":
@@ -1340,12 +1433,12 @@ class ConfiguredEndpoint:
                     ("config","conf"),("data","data"),("state","state"),("cache","cache"))},
                 "XDG_RUNTIME_DIR":str(root/"run")}
 
-    def call(self,args,*,cwd=None,env=None):
+    def call(self,args,*,cwd=None,env=None,timeout=4):
         self.verify()
         meta=self.authority_snapshot[0]
         result=self.subprocess.run([meta["client"],"--config",str(self.root/"queue.yml"),"--color","never",*args],
             cwd=self.cwd if cwd is None else cwd,env=self.native_env() if env is None else env,
-            stdin=self.subprocess.DEVNULL,capture_output=True,timeout=4)
+            stdin=self.subprocess.DEVNULL,capture_output=True,timeout=min(4,timeout))
         if result.returncode:raise reject()
         return result.stdout
 
