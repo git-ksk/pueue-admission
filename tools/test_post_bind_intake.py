@@ -201,6 +201,30 @@ class PostBindIntake(unittest.TestCase):
             self.assertEqual(self.submit(),(0,'16\n'))
         self.assertEqual(bind_calls,[1]);self.assertEqual(self.calls.count('add'),1)
 
+    def test_legitimate_native_peer_completion_during_bind_and_postbind(self):
+        self.seed(0,2)
+        t=self.transport;native=t.native;snapshot=t._scoped_snapshot
+        first=self.queue['tasks']['1000'];second=self.queue['tasks']['1001']
+        for peer in (first,second):
+            peer['status']={'Running':{'enqueued_at':peer['created_at'],'start':peer['created_at']}}
+        def done(peer):
+            original=peer['status']['Running']
+            peer['status']={'Done':{**original,'result':'Success','end':datetime.now().astimezone().isoformat()}}
+        def bind(*args,**kw):
+            value=native(*args,**kw)
+            if 'Running' in first['status']:done(first)
+            return value
+        def capture(*args,**kw):
+            value=snapshot(*args,**kw)
+            if 'intake_target' in (kw.get('evidence') or {}) and 'Running' in second['status']:done(second)
+            return value
+        with patch.object(t,'native',side_effect=bind),patch.object(t,'_scoped_snapshot',side_effect=capture):
+            self.assertEqual(self.submit(),(0,'16\n'))
+        self.assertEqual(first['status']['Done']['result'],'Success')
+        self.assertEqual(second['status']['Done']['result'],'Success')
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.calls.count('add'),1);self.assertNotIn('enqueue',self.calls)
+
     def test_actual_prebind_drift_holds_original_unbound_stash_without_replay(self):
         self.seed(0,2)
         t=self.transport;native=t.native
