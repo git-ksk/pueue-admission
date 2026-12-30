@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import resource_history_index as hi
 import resource_history_retirement as retirement
-import resource_history_runtime as hr
+import history_fixture_support as hr
 import resource_park as park
 import resource_runtime as rt
 from resource_compatible_upgrade import migration_output_fence

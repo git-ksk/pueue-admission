@@ -370,7 +370,12 @@ assert allowed==(allow=="yes")
             call.return_value=raw
             with self.assertRaises((ValueError,hi.HistoryHeld)):hr._migration_raw(t)
 
+    def test_legacy_state_builder_is_not_a_runtime_entrypoint(self):
+        for fn in ("migrate_shadow", "_migrate_shadow", "migration_preflight", "verify_migrated"):
+            self.assertFalse(hasattr(hr,fn))
+
     def test_original_historical_index_exact_bound_above_four_mib(self):
+        from tools.history_fixture_support import _read_original_index
         import json
         import resource_park as park
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
@@ -382,12 +387,12 @@ assert allowed==(allow=="yes")
         self.assertGreater(len(raw),park.REGISTRATION_INDEX_LIMIT)
         self.assertEqual(len(raw),park._index_size(expected))
         path.write_bytes(raw);path.chmod(0o600)
-        self.assertEqual(hr._read_original_index(path,records),expected)
+        self.assertEqual(_read_original_index(path,records),expected)
         path.write_bytes(raw+b" ")
-        with self.assertRaises((ValueError,hi.HistoryHeld)):hr._read_original_index(path,records)
+        with self.assertRaises((ValueError,hi.HistoryHeld)):_read_original_index(path,records)
         changed=copy.deepcopy(expected);changed["1"][1]="c"*64
         path.write_bytes(json.dumps(changed).encode("ascii"))
-        with self.assertRaises(hi.HistoryHeld):hr._read_original_index(path,records)
+        with self.assertRaises(hi.HistoryHeld):_read_original_index(path,records)
         print(f"B3_HISTORICAL_INDEX bytes={len(raw)} exact_expected_only=True")
 
     def test_runtime_hot_projection_mismatch_denied_before_write(self):

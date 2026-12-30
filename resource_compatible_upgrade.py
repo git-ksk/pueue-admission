@@ -456,7 +456,7 @@ def group_digest(ad,raw):
     return sha(canonical(groups))
 
 
-def probe(args,*,history=False,preflight=False):
+def probe(args,*,history=False):
     """Read-only child under outer EX/controller/start/worker fences."""
     generation=Path(args[0]);helper=Path(args[1]);pending=json.loads(args[2]);ignore=args[3] or None
     lock_proof=json.loads(args[4]);output_proof=json.loads(args[5]) if history else None
@@ -575,55 +575,6 @@ def probe(args,*,history=False,preflight=False):
     value={"native":sha(canonical(native)),"native_count":len(native),"manager":sha(canonical(authority)),"groups":topology,
         "histories":histories,"registry":sha(canonical({i:r for i,r in records.items() if i!=ignore})),
         "record_count":len(records),"pending":pending is not None,"target_registered":ignore in records}
-    if preflight:
-        # Run the verified candidate planner without replacing old runtime,
-        # payload, Pueue or custody imports used to authenticate the source.
-        proof=json.loads(args[6])
-        need(type(proof) is dict and set(proof) in ({"cutoff","selector","revision","artifact"},
-                                                   {"cutoff","selector","revision","artifact","scratch"})
-             and matches(HEX,proof["selector"]) and matches(REV,proof["revision"])
-             and matches(HEX,proof["artifact"]) and type(proof["cutoff"]) is int
-             and 0<proof["cutoff"]<=time.time()<2**53 and pending is None and ignore is None)
-        candidate=helper.parent
-        need(helper==candidate/"resource_registration_recovery.py"
-             and candidate!=generation and candidate.resolve(strict=True)==candidate and matches(GEN,candidate.name))
-        if "scratch" in proof:
-            scratch=Path(proof["scratch"]);st=scratch.lstat()
-            need(candidate.parent==scratch and scratch.resolve(strict=True)==scratch
-                 and scratch.name.startswith("pueue-preflight-") and stat.S_ISDIR(st.st_mode)
-                 and st.st_uid==os.geteuid() and stat.S_IMODE(st.st_mode)==0o700
-                 and scratch!=generation.parent and not scratch.is_relative_to(rt.H))
-        else:need(candidate.parent==generation.parent)
-        pkg=runpy.run_path(str(candidate/"resource_package.py"))
-        manifest=pkg["verify_generation"](candidate)
-        need(manifest["version"]=="0.1.6" and manifest["revision"]==proof["revision"]
-             and manifest["artifact_sha256"]==proof["artifact"])
-        selector=private_file(root/"selector.json",16384)
-        selected=pkg["strict_json"](selector)
-        need(sha(selector)==proof["selector"] and selected["state"]=="PROTECTED_ACTIVE"
-             and selected["generation"]==generation.name and matches(REV,selected["revision"]))
-        def active():
-            check()
-            need(private_file(root/"selector.json",16384)==selector
-                 and not os.path.lexists(root/PROGRESS) and (rt.H/".local/bin").resolve()==generation)
-            return True
-        modules=("resource_history_index","resource_history_lookup","resource_history_cold","resource_history_projection","resource_history_retirement","resource_history_runtime")
-        need(all(name not in sys.modules for name in modules) and active())
-        try:
-            for name in modules:
-                path=candidate/(name+".py")
-                need(path.name in manifest["files"])
-                spec=spec_from_file_location(name,path);need(spec is not None and spec.loader is not None)
-                module=module_from_spec(spec);sys.modules[name]=module
-                spec.loader.exec_module(module)
-            plan=sys.modules["resource_history_runtime"].migration_preflight(
-                t,gate,controller,selected["revision"],active,cutoff=proof["cutoff"],
-                output_snapshot=lambda:verify_output_quiescent(t,output_check))
-        finally:
-            for name in reversed(modules):sys.modules.pop(name,None)
-        need(active() and verify_output_quiescent(t,output_check)==output_digest
-             and _dispatch_digest(t.raw())==obs.evidence["raw"])
-        value={"before":value,"preflight":plan}
     print(json.dumps(value,separators=(",",":")))
 
 

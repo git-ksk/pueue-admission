@@ -14,7 +14,7 @@ from unittest.mock import patch
 import resource_compatible_upgrade as cu
 import resource_delivery as delivery
 import resource_file_custody as file_custody
-import resource_history_runtime as hr
+import history_fixture_support as hr
 import resource_park as park
 import resource_runtime as rt
 from resource_payload import ManagedAttempt,ManagedBinding,ManagedLane,PayloadUnavailable,PrivateRecords,_json

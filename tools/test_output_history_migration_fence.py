@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import resource_compatible_upgrade as upgrade
-import resource_history_runtime as history_runtime
+import history_fixture_support as history_runtime
 import resource_park as park
 import resource_runtime as rt
 import resource_waiting as waiting
