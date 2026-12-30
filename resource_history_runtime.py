@@ -823,7 +823,7 @@ def _migration_archive_sources(t,old_names,old_history,old_diag,old_manager):
     return roots,indexes,exact
 
 
-def _migration_shard_sizes(pairs,terminals,archives):
+def _migration_shard_sizes(pairs,terminals,archives,facts):
     """Measure typed JSON with fixed-width placeholders, never sign/publish it."""
     shards=[{} for _ in range(hi.BUCKETS)]
     placeholder="0"*64
@@ -834,14 +834,19 @@ def _migration_shard_sizes(pairs,terminals,archives):
                 "kind":"terminal","ref":token,"manifest_sha256":placeholder,
                 "bytes":archives[token],"proof_sha256":placeholder},
                 "native_presence":"RETAINED","native_row_proof":placeholder,
-                "projected_fingerprint":placeholder,"manager_config":placeholder,"policy":placeholder}
+                "projected_fingerprint":placeholder,"manager_config":placeholder,"policy":placeholder,
+                "terminal_facts":facts[token]}
         for key,entry in (("token:"+token,value),("alias:"+record["alias"],{"token":token,"contract":record["contract"]})):
             _,_,bucket=hi._typed_key(key)
             shard=shards[bucket]
             _need(key not in shard and len(shard)<hi.SHARD_ENTRIES)
             shard[key]=entry
     sizes=[len(hi._canonical({"data":shard,"tag":placeholder})) for shard in shards]
-    _need(all(size<=hi.SHARD_LIMIT for size in sizes))
+    for size,shard in zip(sizes,shards):
+        reserve=sum(hi.TERMINAL_RECORD_LIMIT-len(hi._canonical(v))
+                    for k,v in shard.items() if k.startswith("token:") and v["state"]=="HOT")
+        _need(reserve>=0 and size+reserve<=hi.SHARD_LIMIT
+              and all(len(hi._canonical(v))<=hi.TERMINAL_RECORD_LIMIT for k,v in shard.items() if k.startswith("token:")))
     return sizes
 
 
@@ -1084,6 +1089,33 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
         terminals[token]=None if bound.context.route=="parallel" else _old_terminal(
             status_module,obs.state,ident,record["binding"],now,inbound,tail,records.get(ident),pending_created,
             identity_index=identity_index)
+    # C projection is derived from the exact already-authenticated old
+    # virtual rows, not raw wrapper metadata or invented payload timing.
+    import resource_history_projection as projection
+    from dataclasses import asdict
+    telemetry=runpy.run_path(str(Path(t.rt.__file__).resolve().parent/"resource-telemetry"))
+    facts={}
+    with t.dispatch_read_scope(gate):
+        lane=t.lane()
+        with lane.snapshot_generation():
+            for token,record in old_pairs:
+                terminal=terminals[token]
+                if terminal is None:continue
+                ident=record["binding"]["task_id"];row=obs.state["tasks"][ident];bound=protected[ident]
+                _need(obs.fingerprint(row)==obs.evidence["rows"][ident][1])
+                def lookup(current,argv):
+                    _need(current is row)
+                    return lane.telemetry_digests(current,argv)
+                info=telemetry["managed"](row,lookup=lookup)
+                _need(info is not None and info[:2]==(bound.context.kind,token))
+                fact=projection.from_verified_inventory((ident,row["created_at"],telemetry["timestamp"](row["created_at"]),
+                    telemetry["job_key"](ident,row),info,telemetry["state_fields"](row)),record["binding"],
+                    terminal,proof_kind="STARTED_EXIT",registry_created=records[ident]["created"] if ident in records else None)
+                value={"schema":1,"proof_kind":"STARTED_EXIT","kind":info[0],"group":row["group"],"telemetry":asdict(fact)}
+                hi._terminal_facts(value,record["binding"],terminal,"ARCHIVED");facts[token]=value
+        t._reconfirm_dispatch()
+    summary=projection.archive_bootstrap(cutoff,[projection.Fact(**v["telemetry"]) for v in facts.values()])
+    hi._projection(summary)
     hot=[(token,record) for token,record in old_pairs if terminals[token] is None]
     hot_witness=hi.runtime_projection(hot)
     _need(set(records)<=set(raw["tasks"]) and verify_source() is True
@@ -1105,7 +1137,7 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
         lengths["native/row.json"]=len(hi._canonical(raw["tasks"][ident]))
         archive_sizes[token]=_migration_archive_size(lengths)
     archive_bytes=sum(archive_sizes.values())
-    shard_sizes=_migration_shard_sizes(old_pairs,terminals,archive_sizes)
+    shard_sizes=_migration_shard_sizes(old_pairs,terminals,archive_sizes,facts)
     shard_bytes=sum(shard_sizes)
     _need(_migration_disk_space(t.endpoint.root,archive_bytes+shard_bytes))
     _need(output_snapshot()==output_digest and verify_source() is True)
@@ -1113,13 +1145,14 @@ def _plan_migration_inputs(transport,gate,controller,source_revision,verify_sour
           "sha256":_manifest_digest(history.keys["mode"],"preflight",[
               source_revision,cutoff,obs.evidence["raw"].hex(),t.rt.CONFIG.identity_digest,
               t.policy_digest(),t.endpoint.config_digest,identity,generation,output_digest,
-              sorted(records.items()),sorted(old_pairs),sorted(terminals.items()),hot_witness,
+              sorted(records.items()),sorted(old_pairs),sorted(terminals.items()),sorted(facts.items()),summary,hot_witness,
               [sorted(names) for names in old_names.values()],sorted(archive_sizes.items()),shard_sizes])}
     return SimpleNamespace(plan=plan,t=t,history=history,identity=identity,generation=generation,
         old_pairs=old_pairs,old_names=old_names,old_history=old_history,old_diag=old_diag,
         old_manager=old_manager,old_registry=old_registry,records=records,registry_pin=registry_pin,
         raw=raw,obs=obs,protected=protected,terminals=terminals,hot=hot,hot_witness=hot_witness,
-        output_digest=output_digest,tail=tail,lock=lock,archive_sources=(roots,indexes,exact),archive_sizes=archive_sizes)
+        output_digest=output_digest,tail=tail,lock=lock,archive_sources=(roots,indexes,exact),archive_sizes=archive_sizes,
+        terminal_facts=facts,projection=summary)
 
 
 def migration_preflight(transport,gate,controller,source_revision,verify_source,*,cutoff,output_snapshot):
@@ -1158,7 +1191,7 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
     namespace.metadata(t,obs.evidence["metadata"])
     for path in (history.root,history.anchor):
         namespace.mkdir(path)
-    for path in (history.envelopes,history.diagnostics,history.manager,history.registry,history.archive,history.root/"index"):
+    for path in (history.envelopes,history.diagnostics,history.manager,history.registry,history.archive,history.root/"index",history.root/"projection"):
         path.mkdir(mode=0o700)
     _sync_dir(history.root)
     for name,data in _read_matching(old_history,lambda n:n==".identity-v4" or n.startswith(".generation-"),names=old_names[old_history]).items():
@@ -1189,7 +1222,8 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
             terminal,ar,True)
         pinned=hc.pin_full_auth_source(raw["tasks"][ident],issuance,history.keys["cold"])
         value={**record,"state":"ARCHIVED","terminal":terminal,"archive":ar,
-               **hc.issue_retained_fields(raw["tasks"][ident],pinned,history.keys["cold"])}
+               **hc.issue_retained_fields(raw["tasks"][ident],pinned,history.keys["cold"]),
+               "terminal_facts":inputs.terminal_facts[token]}
         out.append((token,value));cold_rows[ident]=raw["tasks"][ident];cold_ids.add(ident)
     _need([(token,r) for token,r in out if r["state"]=="HOT"]==hot)
     aliases={r["alias"] for _,r in hot}
@@ -1213,7 +1247,8 @@ def _migrate_shadow(transport,gate,controller,source_revision,verify_closed,*,ho
              "cold":retained_descriptor(cold_rows,context,history.keys["aggregate"]),"hot":hot_witness,
              "policy":policy,"endpoint_config":endpoint,"pending_token":None,"raw_pending":None,
              "raw":raw_descriptor({i:r for i,r in raw["tasks"].items() if i not in protected},context,history.keys["aggregate"]),
-             "cold_registry_max_created":max((records[i]["created"] for i in cold_ids if i in records),default=None)}
+             "cold_registry_max_created":max((records[i]["created"] for i in cold_ids if i in records),default=None),
+             "retirement":None,"projection":inputs.projection,"removed_count":0,"aborted_count":0}
     inventory={}
     for name,items in (("native",raw["tasks"]),("registry",records),("manager",old_pairs),("lineage",generation)):
         inventory[name]={"digest":_manifest_digest(history.keys["mode"],name,items),"count":1 if name=="lineage" else len(items)}
@@ -1352,6 +1387,20 @@ def _verify_migrated(transport,gate,controller,before,verify_closed,*,output_che
     maximum=max((old_records[i]["created"] for i in cold if i in old_records),default=None)
     anchored=root["runtime"]["cold_registry_max_created"]
     _need(type(maximum) is type(anchored) and maximum==anchored)
+    # Every archived fact and the compact projection came from the exact
+    # old full-auth preflight/recomputed build. Recheck exact retained
+    # source receipt/registry relation and root summary before ACTIVE.
+    _need(hi._c_enabled(root["runtime"]))
+    import resource_history_projection as projection
+    fact_rows=[]
+    for ident,record in cold.items():
+        fields=record["terminal_facts"]["telemetry"]
+        expected=old_records[ident]["created"] if ident in old_records else None
+        _need(hi._canonical(fields["registry_created"])==hi._canonical(expected))
+        fact_rows.append(projection.Fact(**fields))
+    compact=projection.archive_bootstrap(root["runtime"]["projection"]["watermark"],fact_rows)
+    _need(hi._canonical(compact)==hi._canonical(root["runtime"]["projection"])
+          and not os.listdir(h.root/"projection"))
     h.order_after_cold(anchored,park.read())
     _need(cu.sha(cu.canonical(old_records))==before["registry"])
     _read_original_index(t.rt.S/"resource-registration-index.json",old_records)
