@@ -1,5 +1,6 @@
 """Synthetic C2 proposed contract tests, no native daemon or installed state."""
 import hashlib
+import os
 import tempfile
 from types import SimpleNamespace
 from dataclasses import asdict
@@ -203,6 +204,69 @@ class C2Projection(unittest.TestCase):
             current=store/c._name(q.bucket);current.write_bytes(b"damaged")
             with self.assertRaises(c.Held):c.read_facts(h,q.projection_after,NOW)
             self.assertEqual(c.read_facts(h,q.projection_after,NOW+c.RETENTION+1),())
+
+    def test_postcommit_reclaim_many_rewrites_and_whole_day_expiry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            h=SimpleNamespace(root=Path(folder).resolve())
+            store=h.root/"projection";store.mkdir(mode=0o700)
+            unknown=store/"unrelated-artifact";unknown.write_text("keep")
+            root=c.serialized(c.bootstrap(NOW))
+            def append(f,now):
+                nonlocal root
+                p=c.prepare_append(h,root,{"proof_kind":"STARTED_EXIT","telemetry":asdict(f)},now)
+                c.publish(p,lambda:True)
+                self.assertTrue(c.reclaim_obsolete(p,p.projection_after,lambda:True))
+                root=p.projection_after
+            for i in range(1,101):
+                append(fact(i,reg=i+10),NOW)
+                self.assertEqual(len(list(store.glob("bucket-*.json"))),1)
+            next_day=NOW+c.DAY
+            append(fact(101,next_day,reg=111),next_day)
+            self.assertEqual(len(list(store.glob("bucket-*.json"))),2)
+            # Whole-day exact cutoff is inclusive: keep old buckets at equality.
+            append(fact(102,NOW+c.RETENTION,reg=112),NOW+c.RETENTION)
+            self.assertEqual(len(list(store.glob("bucket-*.json"))),3)
+            append(fact(103,NOW+c.RETENTION+1,reg=113),NOW+c.RETENTION+1)
+            self.assertEqual(len(list(store.glob("bucket-*.json"))),2)
+            self.assertEqual(unknown.read_text(),"keep")
+            self.assertEqual(len(c.read_facts(h,root,NOW+c.RETENTION+1)),3)
+            # An expired-only append may drop all previous days without
+            # creating any replacement file; latest-eight still advances.
+            later=NOW+3*c.RETENTION
+            append(fact(104,NOW,reg=114),later)
+            self.assertEqual(list(store.iterdir()),[unknown])
+            self.assertEqual(root["latest"][-1],[114,104])
+
+    def test_reclaim_refuses_wrong_root_symlinks_tamper_and_uncertain_fsync(self):
+        for fault in ("authority","wrong-root","symlink","hardlink","tamper","fsync","missing"):
+            with self.subTest(fault=fault),tempfile.TemporaryDirectory() as folder:
+                h=SimpleNamespace(root=Path(folder).resolve())
+                store=h.root/"projection";store.mkdir(mode=0o700)
+                def prepare(root,i):
+                    return c.prepare_append(h,root,{"proof_kind":"STARTED_EXIT","telemetry":asdict(fact(i,reg=i+10))},NOW)
+                p=prepare(c.serialized(c.bootstrap(NOW)),1);c.publish(p,lambda:True)
+                q=prepare(p.projection_after,2);c.publish(q,lambda:True)
+                old=store/c._name(p.bucket);new=store/c._name(q.bucket)
+                original=new.read_bytes();other=h.root/"untouched"
+                other.write_bytes(old.read_bytes());other.chmod(0o600)
+                if fault=="symlink":old.unlink();old.symlink_to(other)
+                elif fault=="hardlink":old.unlink();os.link(other,old)
+                elif fault=="tamper":old.write_bytes(b"bad")
+                elif fault=="missing":old.unlink()
+                expected=p.projection_after if fault=="wrong-root" else q.projection_after
+                check=lambda:fault!="authority"
+                with (patch.object(c.os,"fsync",side_effect=OSError("fixture failure")) if fault=="fsync" else patch.object(c,"MAX_DAYS",15)):
+                    with self.assertRaises(c.hi.HistoryHeld):
+                        c.reclaim_obsolete(q,expected,check)
+                self.assertEqual(new.read_bytes(),original)
+                self.assertTrue(other.is_file())
+                if fault in ("authority","wrong-root","symlink","hardlink","tamper"):
+                    self.assertTrue(old.exists())
+                # No implicit retry based on absence after an uncertain sync.
+                if fault in ("fsync","missing"):
+                    with self.assertRaises(c.hi.HistoryHeld):
+                        c.reclaim_obsolete(q,q.projection_after,lambda:True)
+                self.assertEqual(c.read_facts(h,q.projection_after,NOW)[-1][6],"Done")
 
     def test_protected_scheduler_uses_retired_exact_latest8(self):
         import resource_dispatch as dispatch

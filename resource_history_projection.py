@@ -289,15 +289,15 @@ def _directory(history):
         raise Held("terminal projection unavailable; hold") from None
 
 
-def _read_rows(fd,d):
-    raw,_=hi._read(fd,_name(d),d.size)
+def _read_rows(fd,d,*,with_pin=False):
+    raw,pin=hi._read(fd,_name(d),d.size)
     need(len(raw)==d.size and len(raw)<=BUCKET_BYTES and sha(raw)==d.digest)
     try:
         values=hi._parse(raw)
         need(type(values) is list and len(values)==d.count and all(type(v) is list and len(v)==12 for v in values))
         rows=tuple(Fact(*v) for v in values)
         need(rows_for_day(d.day,rows)==d and canon([astuple(f) for f in rows])==raw)
-        return rows
+        return (rows,pin) if with_pin else rows
     except (ValueError,TypeError,KeyError,OverflowError,RecursionError):
         raise Held("terminal projection unavailable; hold") from None
 
@@ -362,6 +362,54 @@ def verify(prepared,expected_projection):
     if prepared.bucket is not None:
         need(asdict(prepared.bucket) in expected_projection["days"])
         with _directory(prepared.history) as fd:_read_rows(fd,prepared.bucket)
+    return True
+
+
+def reclaim_obsolete(prepared,expected_projection,check_committed):
+    """Postcommit cleanup under the caller's continuously held EX/START fence.
+
+    C1's authenticated archive_committed marker must bind this exact plan
+    and new descriptor. No scan, no unknown-file removal, no read fallback.
+    A partial/missing/uncertain deletion raises HOLD; caller must retain the
+    existing retirement journal rather than publish an unfenced success.
+    """
+    need(type(prepared) is Prepared and check_committed() is True
+         and canon(expected_projection)==prepared.after)
+    prior=hi._parse(prepared.prior);before=summary(prior,prior["watermark"])
+    after=summary(expected_projection,expected_projection["watermark"])
+    need(after.watermark>=before.watermark)
+    live={_name(d):d for d in after.days}
+    days={d.day:d for d in after.days}
+    obsolete=[]
+    for d in before.days:
+        if _name(d) in live:
+            need(live[_name(d)]==d)
+            continue
+        if d.max_end>=after.watermark-RETENTION:
+            # Non-expired bucket may only disappear via the one exact
+            # replacement already authenticated by C1's append transition.
+            nxt=days.get(d.day)
+            need(nxt is not None and nxt==prepared.bucket and
+                 nxt.count==d.count+1 and nxt.size>d.size and nxt.max_end>=d.max_end)
+        obsolete.append(d)
+    need(len(obsolete)<=MAX_DAYS and all(_name(d) not in live for d in obsolete))
+    need(verify(prepared,expected_projection) is True and check_committed() is True)
+    if not obsolete:return True
+    with _directory(prepared.history) as fd:
+        pins=[]
+        # Authenticate all selected old bytes before the first deletion,
+        # retaining exact owner-only file identities, not file contents.
+        for d in obsolete:
+            _,pin=_read_rows(fd,d,with_pin=True)
+            pins.append((_name(d),pin))
+        for name,pin in pins:
+            need(name not in live and check_committed() is True)
+            hi._same_file(fd,name,pin)
+            os.unlink(name,dir_fd=fd)
+            need(hi._absent(fd,name))
+            os.fsync(fd)
+        need(check_committed() is True)
+    need(verify(prepared,expected_projection) is True and check_committed() is True)
     return True
 
 
