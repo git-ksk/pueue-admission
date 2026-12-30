@@ -930,14 +930,31 @@ class NativeDelivery:
         for ident,previous in raw["tasks"].items():
             current=fresh["tasks"][ident]
             if _dispatch_digest(previous)==_dispatch_digest(current):continue
-            if (ident==target or _dispatch_digest({k:v for k,v in previous.items() if k!="status"})
-                    !=_dispatch_digest({k:v for k,v in current.items() if k!="status"})):raise reject()
+            if ident==target:raise reject()
             before,after=previous["status"],current["status"]
             if type(before) is not dict or type(after) is not dict or len(before)!=1 or len(after)!=1:raise reject()
             phase,new_phase=next(iter(before)),next(iter(after))
             if new_phase not in {"Queued":{"Running","Done"},"Running":{"Done"}}.get(phase,set()):raise reject()
+            # Pueue 4.0.5 adds/overwrites only these two daemon-owned
+            # environment fields on native process start. A quickly
+            # completed queued dependency may never start. Preserve every
+            # other field and never allow this delta on the target.
+            excluded={"status","envs"} if phase=="Queued" else {"status"}
+            if (_dispatch_digest({k:v for k,v in previous.items() if k not in excluded})
+                    !=_dispatch_digest({k:v for k,v in current.items() if k not in excluded})):raise reject()
+            if phase=="Queued":
+                old_env,new_env=previous.get("envs"),current.get("envs")
+                if (type(old_env) is not dict or type(new_env) is not dict
+                        or not all(type(k) is str and type(v) is str for k,v in old_env.items())
+                        or not all(type(k) is str and type(v) is str for k,v in new_env.items())
+                        or type(previous.get("group")) is not str or type(previous.get("id")) is not int
+                        or str(previous["id"])!=ident):raise reject()
+                started={**old_env,"PUEUE_GROUP":previous["group"],"PUEUE_WORKER_ID":ident}
+                if new_env!=started and not (new_phase=="Done" and new_env==old_env):raise reject()
             old_data,new_data=before[phase],after[new_phase]
             if type(old_data) is not dict or type(new_data) is not dict:raise reject()
+            if set(old_data)!=({"enqueued_at"} if phase=="Queued" else {"enqueued_at","start"}):raise reject()
+            if new_phase=="Running" and set(new_data)!={"enqueued_at","start"}:raise reject()
             # Reuse existing strict native enqueue/start and terminal
             # evidence checks; no optimistic interpretation of a peer.
             from resource_package import valid_stamp
