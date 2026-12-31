@@ -11,6 +11,57 @@ class V9(unittest.TestCase):
  def test_exclusive_pending_reserves_all(self):
   s=self.state();s['tasks']['1']=self.task('simulator')
   with patch.object(r,'exists_strict',return_value=False):self.assertEqual(p.pending_groups(s),set(a.CAP))
+ def test_pending_groups_skips_inactive_history(self):
+  stamp='2026-12-30T00:00:00Z'
+  for count in (1000,10000):
+   with self.subTest(count=count):
+    s=self.state()
+    for i in range(count):
+     t=self.task('unit',token=format(i,'032x'))
+     t['status']=({'Done':{'enqueued_at':stamp,'start':stamp,'end':stamp,'result':'Success'}}
+                  if i%2 else {'Stashed':{'enqueue_at':None}})
+     s['tasks'][str(i)]=t
+    queued=self.task('unit',status='Queued')
+    running=self.task('review',status='Running')
+    leased=self.task('build',token='b'*32,status='Running')
+    s['tasks'].update(queued=queued,running=running,leased=leased)
+    with patch.object(r,'exists_strict',side_effect=lambda path:path==r.lease_path('v2-'+'b'*32)),patch.object(a,'task_info',wraps=a.task_info) as info:
+     self.assertEqual(p.pending_groups(s),{'unit',a.GROUP['review']})
+     self.assertEqual([call.args[0] for call in info.call_args_list],[queued,running,leased])
+ def test_pending_groups_inactive_filter_preserves_other_shapes(self):
+  # Mixed status must not hide active entries. Unknown/malformed entries
+  # still take the original parsing path (including its existing errors).
+  for status,kind,command,expected in (
+      ({'Done':{},'Queued':{}},'unit',None,{'unit'}),
+      ({'Stashed':{},'Running':{}},'review',None,{a.GROUP['review']}),
+      ({'Future':{}},'unit',None,set()),
+      ({'Done':None},'unit',None,set()),
+      ({'Stashed':[]},'unit',None,set()),
+      ('Queued','unit',None,{'unit'}),
+      ({'Paused':{}},'unit',None,set(a.CAP)),
+      ({'Running':{}},'simulator',None,set(a.CAP)),
+      ({'Queued':{}},'unit','true',set(a.CAP)),
+      ({'Done':{},'Paused':{}},'unit',None,set(a.CAP)),
+  ):
+   with self.subTest(status=status,kind=kind,command=command):
+    t=self.task(kind);t['status']=status
+    if command is not None:t['command']=command
+    s=self.state();s['tasks']['1']=t
+    with patch.object(r,'exists_strict',return_value=False),patch.object(a,'task_info',wraps=a.task_info) as info:
+     self.assertEqual(p.pending_groups(s),expected)
+     info.assert_called_once_with(t)
+  for status,command,exc in ((None,'true',TypeError),({'Done':{}},42,AttributeError)):
+   t=self.task('unit');t.update(status=status,command=command)
+   s=self.state();s['tasks']['1']=t
+   with patch.object(a,'task_info',wraps=a.task_info) as info:
+    with self.assertRaises(exc):p.pending_groups(s)
+    info.assert_called_once_with(t)
+ def test_pending_groups_parked_still_reserves_all(self):
+  t=self.task('unit',status='Queued')
+  t['command']=t['command'].replace(' -- true',' --parked yes -- true')
+  s=self.state();s['tasks']['1']=t
+  with patch.object(r,'exists_strict',return_value=False):
+   self.assertEqual(p.pending_groups(s),set(a.CAP))
  def test_dispatch_skips_pending_group(self):
   s=self.state();s['tasks']={'1':self.task('unit',status='Stashed'),'2':self.task('review',token='b'*32,status='Stashed')}
   with patch.object(d,'eligible_record',return_value=True),patch.object(a,'evaluate') as ev:

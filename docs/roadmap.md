@@ -12,16 +12,93 @@ The public v0.1.1 tag and assets do not contain or claim a general migration of 
 
 [v0.1.2](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.2) — protected registration reliability — and [v0.1.3](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.3) — cooperative lifecycle, recovery and operational reliability — are publicly released. Their separate acceptance records document exact package and source evidence; neither public release establishes that a particular existing installation is updated.
 
+[v0.1.4](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.4) — bounded observations and registration reliability — and [v0.1.5](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.5) — protected intake reliability — are publicly released. Their acceptance and compatibility scopes remain separate from v0.1.6.
+
+## v0.1.6 release scope
+
+Finish [v0.1.6 — Authenticated history scalability](https://github.com/git-ksk/pueue-admission/milestone/12)
+before changing how submissions are acknowledged. This release requires a
+clean isolated installation. History from v0.1.5 is not migrated.
+
+### Implemented in [PR #88](https://github.com/git-ksk/pueue-admission/pull/88)
+
+- Bound active history reads, archive eligible terminal records and safely
+  prune native rows while preserving request identity (#45, #53). Reuse
+  authenticated records within a single read to avoid duplicate scans.
+- Check the remaining producer budget before the first durable registration
+  write. With 12 seconds or less left out of 20, hold new registration.
+  A later timeout can still leave partial state that requires reconciliation.
+- Let authorized operators [look up a lost task ID](operator.md#recovering-a-lost-task-id)
+  by request ID without resubmitting (#81). Distinguish a verified match,
+  archived history, a verified miss and an inconclusive read.
+
+### Candidate verification and remaining publication steps
+
+The runtime at `7192f0e` passed the isolated [R1–R7 criteria](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change).
+With 128 starting rows, the slowest intake was 12.211 seconds and the
+slowest dispatch was 5.648 seconds. The stricter N10 targets remain open.
+
+Before publication, complete independent review, verify CI and rebuild
+the package on the exact release commit. Follow the [evidence transfer rules](releasing.md#publication-commit-verification)
+and obtain maintainer approval for the tag and release.
+
+## v0.1.7 — Intake and recovery architecture
+
+Keep submissions responsive as history grows and other agents compete for
+resources. Pueue remains the authoritative queue. Start with keyed work and
+preserve deploy authorization, resource exclusion and existing direct routes.
+
+### Responsibilities to prototype
+
+- **Intake** validates input, checks request identity, encrypts the payload
+  and durably records acceptance before returning a receipt. Use
+  [River's transactional enqueueing](https://riverqueue.com/docs/transactional-enqueueing),
+  [unique jobs](https://riverqueue.com/docs/unique-jobs) and
+  [Asynq's enqueue operations](https://github.com/hibiken/asynq/blob/master/internal/rdb/rdb.go#L78-L129)
+  as references for keeping deduplication and persistence atomic.
+- **Dispatcher** registers accepted work with Pueue asynchronously, checks
+  resources and revalidates authorization immediately before release.
+- **Reconciler** follows the [Kubernetes controller pattern](https://kubernetes.io/docs/concepts/architecture/controller/).
+  Compare durable intent with observed Pueue state after interruption.
+  Recover a proven match without adding another task. Hold ambiguous work.
+- **Maintenance** archives eligible terminal records and prunes native rows.
+  Preserve request identity and replay protection after pruning.
+
+| Planned change | How to verify it |
+| --- | --- |
+| Separate durable acceptance from dispatch. Define what the caller receives while native registration is pending, how it resolves to a task ID and how existing numeric-ID clients remain compatible. | Lose the reply, restart the dispatcher and query the original request. Confirm one native registration and no duplicate execution. |
+| Move expensive checks out of the intake lock where safe. Revalidate mutable evidence before publication and launch. | Measure lock hold time and history reads under concurrent submissions. Change authority or queue state between checks and confirm the operation holds. |
+| Isolate interrupted registrations when ownership and independence are proven. Preserve shared safety fences whenever evidence is ambiguous. | Interrupt each durable transition. Verify independent work can progress safely and that started or uncertain payloads are never replayed. |
+| Increase archive and pruning throughput with bounded batches. | Under sustained arrivals and concurrent work, measure completed archive/prune cycles per hour, backlog growth, capacity restored and lock duration. Check that ineligible rows remain untouched. |
+| Evaluate SQLite as a local registration ledger with a unique request index. Keep the existing store as the comparison baseline. | Compare lookup and commit latency, contention and crash recovery. SQLite and Pueue cannot share a transaction. Interrupt the process on both sides of the native add and verify reconciliation without replay. |
+
+### Proposed performance targets
+
+Use the prototype to assess feasibility before setting release requirements.
+Both columns are goals for repeated measurements on an idle host.
+
+| Measurement | Interim goal | Design goal |
+| --- | ---: | ---: |
+| Keyed CLI invocation to durable acknowledgement | ≤3 s | ≤1 s |
+| Dispatcher wall time for one eligible job, including pending native registration | ≤3 s | ≤2 s |
+| Read-only lookup by request ID, CLI invocation to verified response | ≤500 ms | ≤100 ms |
+| Keyed intake with 10,000 history records | ≤3 s | ≤1 s |
+
+Compare small, 128-row, 200-row and 10,000-row histories. Record active,
+archived and native row counts separately. Label synthetic fixtures and
+report sample counts, median, maximum, failures and holds for each route.
+Use existing telemetry (#48) to track time from submission to payload start
+alongside acknowledgement and dispatch. Repeat under contention to detect
+delays shifted to the dispatcher. Report [N10 headroom](ACCEPTANCE_MATRIX.md)
+separately.
+
 ## Upcoming milestones
 
 | Milestone | Issues | Exit criteria |
 | --- | --- | --- |
-| v0.1.4 — Bounded observations and registration reliability | #75, #76, #77, #78, #79, #80, #82, #84 | Exact bounded overflow recovery, one verified status/telemetry capture, validated timing sample counts and wait receipts, advisory parked reasons, explicit protected batch observation, and durable committed registration retirement without replay. Require independent review, full regression and native 33-stash/three-tick retirement acceptance, and exact published v0.1.3 compatible-package verification. |
-| v0.1.5 — Protected intake reliability | #86 | Bound the existing keyed intake proof at actual 103+ authenticated native history rows under the unchanged fifteen-second limit; retain whole-history and exact-target verification, same-ID recovery and fail-closed pre-bind uncertainty. Exact v0.1.4 compatible package acceptance. |
 | [v0.2.0 — Admission and operational improvements](https://github.com/git-ksk/pueue-admission/milestone/6) | #37, #38, #39, #43, #44 | Durable pre-launch deferral across workload classes, verifiable installation and upgrades, structured outcomes, measured fairness, dispatcher health diagnostics, and broader operational acceptance. Arbitrary third-party detached helpers remain unsupported without verified lifecycle integration. |
-| [Registry scalability](https://github.com/git-ksk/pueue-admission/milestone/7) | #45 | Measure and bound registry growth while preserving request identity and recovery evidence. |
 
-Build on the completed #40/#42 and #41 acceptance boundaries while continuing #37/#39 and #38. Keep #61 separate from the explicitly owned direct helper already accepted in #42; never terminate an arbitrary detached process without positive ownership evidence. Keep deploy authorization and resource exclusivity intact; credential patterns must not determine execution eligibility. Each milestone requires its issue acceptance criteria, regression evidence, review and controlled rollout where applicable. Never automatically replay a started or ambiguous payload.
+Build on the completed #40/#42 and #41 acceptance boundaries while continuing #37/#39 and #38. Keep #61 separate from the explicitly owned direct helper already accepted in #42; never terminate an arbitrary detached process without positive ownership evidence. Keep deploy authorization and resource exclusivity intact; credential patterns must not determine execution eligibility. Each milestone requires its issue acceptance criteria, regression evidence, review and controlled rollout where applicable. Select additional native upgrade scenarios using the [risk-based release testing policy](risk-based-release-testing.md); it does not waive current v0.1.6 gates. Never automatically replay a started or ambiguous payload.
 
 ## Historical v0.1.0 plan
 

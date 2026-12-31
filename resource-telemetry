@@ -200,14 +200,16 @@ def write_sample(c,batch,*,deadline=None):
 def collect(c,s,rows,host,now,lease_dir):
     write_sample(c,prepare(inventory(s),rows,host,now,lease_dir))
 
-def queue_sample(deadline):
+def queue_sample(deadline,*,now=None):
     transport=rt.SOURCE_DELIVERY
     if transport is None:return inventory(rt.state(timeout=min(5,remaining(deadline))))
     queue_deadline=min(deadline,time.monotonic()+QUEUE_SECONDS)
     rt.observation_alarm_owner()
     with rt.observation_gate() as gate:
         with rt.observation_budget(queue_deadline):
-            captured=transport.capture_telemetry(gate,queue_deadline,inventory)
+            if getattr(transport,"history_runtime",None) is not None:
+                captured=transport.capture_telemetry(gate,queue_deadline,inventory,now=now)
+            else:captured=transport.capture_telemetry(gate,queue_deadline,inventory)
     remaining(queue_deadline)
     return captured
 
@@ -223,7 +225,7 @@ def sample(root,*,deadline=None):
         except BlockingIOError:return
         remaining(deadline)
         now=time.time()
-        observed=queue_sample(deadline)
+        observed=queue_sample(deadline,now=now)
         rows=HOST.process_rows(detailed=True,timeout=min(5,remaining(deadline)))
         pressure=HOST.pressure(timeout=min(5,remaining(deadline)))
         remaining(deadline);free=HOST.disk_free_bytes()

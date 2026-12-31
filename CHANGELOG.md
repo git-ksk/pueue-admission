@@ -2,6 +2,23 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
+## [0.1.6] — Bounded authenticated history
+
+- **Breaking:** v0.1.6 requires a clean install. History and state from v0.1.5 or earlier are not carried over; drain the queue and move old state aside first.
+- #45: Authenticated alias/token index, retained terminal history proofs and bounded hot payload/registry reads for history created by v0.1.6.
+- #53: Skip terminal rows before pending-group token parsing; preserve existing active-group validation and scheduler semantics.
+- Reuse a single verified HOT history view per Stashed observation and within an exact keyed-ID lookup; keep independent release and enqueue fences.
+- Reuse verified registration records during a history scan and check for changes before returning the result.
+- #81: [Look up a lost task ID](docs/operator.md#recovering-a-lost-task-id) with `observe protected request <request-id>` without resubmitting work. An inconclusive read remains on hold.
+- Hold new protected history registrations before the first durable write when 12 seconds or less remain in the producer budget. The `precommit-budget` diagnostic identifies this condition. Later interruptions can still require reconciliation.
+- Scope each independent dispatch target recheck to a pure authenticated history view; preserve full native/registry/key/metadata verification and the existing release fences.
+- Add fresh authenticated history initialization and automatic terminal archive/prune for eligible records, with preserved replay protection.
+- Archive verified owned helper records with their job. Defer incomplete helper records without blocking later eligible jobs. Report selection timeouts and stale maintenance status.
+- Restrict archived request lookup to proven keyed registrations. Document the standalone observer separately from the selected host route.
+- Reuse macOS ACL function signatures while querying every descriptor and checking the fresh result as before.
+- Protected intake uses a 20-second internal budget; dispatcher remains at 8 seconds. Report the 15-second outer CLI intake performance target separately from the 20-second internal hard budget. Native R6 intake observation is capped at 30 seconds with no uncertain replay.
+- Isolated clean-install, prior-state refusal, rollback, retirement and 128-row performance evidence is recorded in [release verification](docs/releasing.md#v016-clean-install-release-evidence). The 15-second outer intake target passed; the stricter operational margin target did not.
+
 ## [0.1.5] — Candidate: bounded protected intake reliability
 
 - #86: Reuse one authenticated read scope for each pure keyed intake observation, including the exact post-bind projected row's fingerprint and request contract. Retain fresh independent pre-bind and committed-record confirmation, the original fifteen-second intake deadline, and the existing journal, native ID, registry and encrypted custody checks. Legitimate peer completion does not invalidate an unchanged target and immutable inventory.

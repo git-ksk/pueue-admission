@@ -2,12 +2,14 @@
 from contextlib import redirect_stdout
 from datetime import datetime
 import io
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import shlex
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock,patch
 
@@ -141,6 +143,44 @@ class RecoveryTests(unittest.TestCase):
                     512,15.0,self.request,env=self.payload.env)
             self.assertEqual(code,0);self.assertEqual(receipt.getvalue(),"16\n")
         finally:os.chdir(previous)
+        self.assertEqual(self.calls.count("add"),1)
+
+    def closed_authority(self,**overrides):
+        return SimpleNamespace(**{**dict(check=Mock(),task="16",journal_sha256=sha256(self.journal.read_bytes()).hexdigest(),
+            native_digest=delivery._dispatch_digest(self.queue),target_digest=delivery._dispatch_digest(self.queue["tasks"]["16"]),
+            raw=self.transport.raw),**overrides})
+
+    def test_closed_recovery_borrows_gate_and_only_records_same_task(self):
+        self.interrupt();proof=self.closed_authority()
+        with rt.Gate(wait=1) as gate,patch.object(rt,"Gate",side_effect=AssertionError("cannot reacquire inherited Gate")):
+            self.assertEqual(park._reconcile_registration_locked(self.request,gate,closed=proof),"16")
+        self.assertGreaterEqual(proof.check.call_count,5)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(set(park.read()),{"16"})
+        self.assertEqual(self.calls.count("add"),1)
+        self.assertEqual(set(self.calls),{"status","add"})
+
+    def test_closed_recovery_wrong_task_journal_or_native_proof_has_no_writer(self):
+        self.interrupt()
+        for incorrect in (dict(task="17"),dict(journal_sha256="e"*64),dict(target_digest=b"f"*32),
+                          dict(native_digest=b"g"*32),dict(check=Mock(side_effect=rt.Deferred("fence")))):
+            with self.subTest(incorrect=list(incorrect)),rt.Gate(wait=1) as gate,patch.object(park,"save") as save, \
+                 patch.object(rt,"write_lease") as write,self.assertRaises(rt.Deferred):
+                park._reconcile_registration_locked(self.request,gate,closed=self.closed_authority(**incorrect))
+            save.assert_not_called();write.assert_not_called()
+            self.assertTrue(self.journal.exists());self.assertFalse(list(self.registry.iterdir()))
+
+    def test_closed_recovery_peer_change_preserves_journal_and_stops_before_index_write(self):
+        self.interrupt();proof=self.closed_authority()
+        save=park.save
+        def record_then_change(i,rec):
+            save(i,rec)
+            self.queue["groups"]["unit"]["parallel_tasks"]+=1
+        with rt.Gate(wait=1) as gate,patch.object(park,"save",side_effect=record_then_change), \
+             patch.object(rt,"write_lease",wraps=rt.write_lease) as write,self.assertRaises(rt.Deferred):
+            park._reconcile_registration_locked(self.request,gate,closed=proof)
+        self.assertEqual([call.args[0] for call in write.call_args_list],[self.registry/"16.json"])
+        self.assertTrue(self.journal.exists())
         self.assertEqual(self.calls.count("add"),1)
 
     def test_after_bound_before_registry(self):

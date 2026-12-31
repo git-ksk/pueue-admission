@@ -30,7 +30,11 @@ def registration_recovery_proof(transport,intent,request_id,records):
     if any(key!=ident and (r.get("token")==token or r.get("request_id")==alias)
            for key,r in records.items()):raise reject()
     # Do not retire a fence while another unregistered parked row exists.
-    for key,other in raw["tasks"].items():
+    # Retained cold rows are not absent registry records: only the exact
+    # authenticated migration complement may be excluded, never mere Done.
+    history=getattr(transport,"history_runtime",None)
+    inventory_raw=raw if history is None else history.partition(raw,lane)[0]
+    for key,other in inventory_raw["tasks"].items():
         if key==ident or key in records:continue
         opts=transport.rt.words(other)
         if transport.candidate(other):

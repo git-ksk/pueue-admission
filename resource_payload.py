@@ -834,7 +834,7 @@ class ManagedLane(EnvelopeLane):
         except (OSError,ValueError,TypeError,KeyError,AttributeError):
             raise reject() from None
 
-    def _generation_history(self,current,proposed_token=None):
+    def _generation_history(self,current,proposed_token=None,*,project=False):
         """Never silently select an older or different generation.
 
         Surviving authenticated registration or generation evidence is
@@ -846,7 +846,9 @@ class ManagedLane(EnvelopeLane):
         try:
             with self.store._directory() as fd:
                 names=os.listdir(fd)
-            seen={};intents={};bounds={};artifacts={};reservations={}
+            seen={};intents={};bounds={};artifacts={};reservations={};bindings={}
+            if project:
+                before=self._history_pin(names)
             for name in names:
                 if name==".identity-v4": continue
                 if name.startswith(".generation-"):
@@ -874,6 +876,7 @@ class ManagedLane(EnvelopeLane):
                         if name!=bind.token+".bound" or bind.queue!=self.scope.deployment:
                             raise reject()
                         bounds[bind.token]=ctx
+                        if project:bindings[bind.token]=bind
                     observed=KeyRef(ctx.key_id,ctx.key_version)
                     actual=ctx.key_proof
                 elif re.fullmatch(r"[0-9a-f]{32}\.reserved",name):
@@ -905,6 +908,13 @@ class ManagedLane(EnvelopeLane):
                 if token not in intents or _json(ctx.record())!=_json(intents[token].record()) or "sealed" not in artifacts.get(token,()):
                     raise reject()
             if set(artifacts)-set(bounds): raise reject()
+            if project:
+                # No cached records escape this read. The same scan checked
+                # scope, generation, unique intent, reservation and binding.
+                self._continuity()
+                with self.store._directory() as fd:
+                    if self._history_pin(os.listdir(fd))!=before:raise reject()
+                return [(token,ctx,bindings.get(token)) for token,ctx in intents.items()]
             return {"key_id":ref.key_id,"version":ref.version,"proof":proof}
         except (OSError,TypeError,ValueError,KeyError,RecursionError,AttributeError):
             raise reject() from None
@@ -927,7 +937,18 @@ class ManagedLane(EnvelopeLane):
     def _no_snapshot_mutation(self):
         if getattr(self,"_snapshot_generation",None) is not None:raise reject()
 
-    def _current(self):
+    def _history_pin(self,names):
+        def pin(st):
+            return (st.st_dev,st.st_ino,st.st_mode,st.st_uid,st.st_nlink,
+                    st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        with self.store._directory() as fd:
+            return (pin(os.fstat(fd)),{n:pin(os.stat(n,dir_fd=fd,follow_symlinks=False)) for n in names})
+
+    def current_projection(self):
+        """One authenticated read. Never retain a view for a later write."""
+        return self._current(project=True)
+
+    def _current(self,*,project=False):
         self._continuity()
         try:
             key=self.custody.current_encrypt_key(self.scope)
@@ -938,9 +959,10 @@ class ManagedLane(EnvelopeLane):
                                       self._commitment(ref,self.custody.decrypt_key(self.scope,ref))):
                 raise reject()
             pin=getattr(self,"_snapshot_generation",None)
-            if pin is None:self._generation_history(key)
-            elif (KeyRef(pin.key_id,pin.version)!=ref or not hmac.compare_digest(pin.key,key.key)):
+            if pin is not None and (KeyRef(pin.key_id,pin.version)!=ref or not hmac.compare_digest(pin.key,key.key)):
                 raise reject()
+            if project:return self._generation_history(key,project=True)
+            if pin is None:self._generation_history(key)
             return key
         except (OSError,ValueError,TypeError,AttributeError,KeyError):
             raise reject() from None
@@ -996,6 +1018,10 @@ class ManagedLane(EnvelopeLane):
         if previous.request_alias!=ctx.request_alias: raise reject()
         return self._existing_key(ctx,previous)
 
+    def request_alias(self,request_id):
+        if type(request_id) is not bytes or not 0<len(request_id)<=256:raise reject()
+        return hmac.new(self._alias_key,request_id,hashlib.sha256).hexdigest()
+
     def context(self,request_id,payload,config_digest,policy_digest,*,approval_context,
                 route,kind,disk,floor,group,review_profile="",cloud_ref_digest="",
                 primary_binding="",child_binding=""):
@@ -1006,7 +1032,7 @@ class ManagedLane(EnvelopeLane):
             raise reject()
         key=self._current()
         ref=KeyRef(key.key_id,key.version)
-        alias=hmac.new(self._alias_key,request_id,hashlib.sha256).hexdigest()
+        alias=self.request_alias(request_id)
         approval=hmac.new(self._approval_key,_json([route,kind,group])+b"\0"+approval_context,hashlib.sha256).hexdigest()
         ctx=ManagedContext(4,self.scope.owner,self.scope.deployment,
                 self._identity_ref.key_id,self._identity_ref.version,alias,self._proof(payload),

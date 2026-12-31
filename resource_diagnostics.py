@@ -7,9 +7,9 @@ import selectors
 import threading
 import time
 
+from resource_payload import PrivateRecords,ManagedAttempt,attempt_record,_json,reject
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from resource_payload import PrivateRecords,ManagedAttempt,attempt_record,_json,reject
 
 PREFIX=16*1024
 MAX_TOTAL=(1<<63)-1

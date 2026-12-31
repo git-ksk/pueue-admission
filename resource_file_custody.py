@@ -5,6 +5,7 @@ private queue persistence against accidental disclosure, not code executing as
 this owner. Missing or changed custody never falls back to plaintext.
 """
 from contextlib import contextmanager
+from functools import cache
 import errno
 import hashlib
 import hmac
@@ -26,17 +27,26 @@ def _identity(s):
     return (s.st_dev,s.st_ino,s.st_mode,s.st_uid,s.st_nlink,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
 
 
-def _no_acl(fd):
-    # A macOS ACL can grant access even if the POSIX mode is 0600/0700.
-    # The supported macOS package does not change or strip an existing ACL.
-    if sys.platform != "darwin":
-        raise reject()
+@cache
+def _acl_api():
+    # Cache only immutable ctypes function signatures after configuration.
+    # Each opened descriptor still gets a real ACL query and fresh errno.
     import ctypes
     libc=ctypes.CDLL(None,use_errno=True)
     get=libc.acl_get_fd_np
     get.argtypes=(ctypes.c_int,ctypes.c_int);get.restype=ctypes.c_void_p
     free=libc.acl_free
     free.argtypes=(ctypes.c_void_p,);free.restype=ctypes.c_int
+    return get,free
+
+
+def _no_acl(fd):
+    # A macOS ACL can grant access even if the POSIX mode is 0600/0700.
+    # The supported macOS package does not change or strip an existing ACL.
+    if sys.platform != "darwin":
+        raise reject()
+    import ctypes
+    get,free=_acl_api()
     ctypes.set_errno(0)
     acl=get(fd,0x00000100)  # ACL_TYPE_EXTENDED in Darwin sys/acl.h
     if acl:

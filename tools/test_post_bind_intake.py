@@ -50,15 +50,47 @@ class PostBindIntake(unittest.TestCase):
         self.queue['tasks']['18']={**row,'id':18,'command':'/usr/bin/true','original_command':'/usr/bin/true','label':'synthetic raw peer'}
         self.fresh_transport()
 
-    def submit(self):
+    def submit(self, *, label="synthetic label"):
         previous=os.getcwd()
         try:
             os.chdir(self.work)
             with patch.object(park,'intake_enabled',return_value=True),redirect_stdout(io.StringIO()) as out:
-                rc=self.transport.submit('unit','synthetic label',['/bin/true','password=synthetic-only'],
+                rc=self.transport.submit('unit',label,['/bin/true','password=synthetic-only'],
                     512,15.,self.request,env=self.payload.env)
             return rc,out.getvalue()
         finally:os.chdir(previous)
+
+    def test_lost_ack_after_history_growth_never_creates_a_second_task(self):
+        self.seed(0,8)
+        with patch.object(self.transport,'return_id',side_effect=BrokenPipeError) as reply:
+            with self.assertRaises(BrokenPipeError):self.submit()
+            reply.assert_called_once_with('16')
+        committed=park.read()['16'];self.assertFalse(self.journal.exists())
+        self.seed(8,24)
+        before=park.read();self.assertEqual(before['16'],committed)
+        def evidence():
+            return (park.read(),self.index.read_bytes(),
+                    {p.name:p.read_bytes() for p in self.history.iterdir() if p.is_file()},
+                    {p.name:p.read_bytes() for p in self.state.glob('resource-payload-token-*.json')},
+                    self.journal.exists())
+        saved=evidence();native=json.dumps(self.queue,sort_keys=True)
+        self.assertEqual(self.submit(),(0,'16\n'));self.assertEqual(evidence(),saved)
+        self.fresh_transport()
+        with redirect_stderr(io.StringIO()),self.assertRaisesRegex(rt.Deferred,'different arguments'):
+            self.submit(label='changed label')
+        self.assertEqual(evidence(),saved);self.assertEqual(json.dumps(self.queue,sort_keys=True),native)
+        self.fresh_transport()
+        target=self.queue['tasks']['16'];birth=target['created_at']
+        try:
+            target['created_at']='2001-01-01T00:00:00+00:00'
+            faulted=json.dumps(self.queue,sort_keys=True)
+            with redirect_stderr(io.StringIO()),self.assertRaises((PayloadUnavailable,rt.Deferred)):self.submit()
+            self.assertEqual(json.dumps(self.queue,sort_keys=True),faulted)
+            self.assertEqual(evidence(),saved)
+        finally:target['created_at']=birth
+        self.assertEqual(json.dumps(self.queue,sort_keys=True),native)
+        self.assertEqual(self.calls.count('add'),1);self.assertEqual(set(self.calls),{'status','add'})
+        self.assertFalse(self.journal.exists());self.assertEqual(evidence(),saved)
 
     def test_actual_producer_history_120_mixed_and_independent_postcommit(self):
         self.seed(0,120);self.mixed_peers()

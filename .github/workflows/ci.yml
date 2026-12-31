@@ -16,9 +16,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - name: Regression suite (isolated HOME)
-        run: ./run-tests.sh
-      - name: Isolated custody source tests (hash-pinned binary wheels)
+      - name: Regression and custody source tests (isolated HOME, hash-pinned binary wheels)
         shell: bash
         run: |
           set -euo pipefail
@@ -50,6 +48,10 @@ jobs:
           for wheel in WHEELS.values():
               assert importlib.metadata.version(wheel["name"]) == wheel["version"]
           PYTHON
+          # Both source suites import the protected history/custody code.
+          # Use the same verified isolated wheel environment before either
+          # suite starts; each script still creates its own test HOME.
+          PATH="$lab/venv/bin:$PATH" ./run-tests.sh
           PATH="$lab/venv/bin:$PATH" RECOVERY_BASELINE_MEASURE=1 ./run-custody-tests.sh
   native-pueue:
     runs-on: macos-15
@@ -94,13 +96,13 @@ jobs:
             --pueued "$bin_dir/pueued" --birth-probe "$bin_dir/custody-fixture-birth"
   compatible-package:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Exact old and candidate protected packages, one isolated daemon
+      - name: Clean install, prior package refusal and fresh protected lifecycle
         shell: bash
         run: |
           set -euo pipefail
@@ -143,22 +145,22 @@ jobs:
             --disable-pip-version-check --no-index --no-cache-dir --only-binary=:all: --require-hashes --no-deps \
             --find-links "$lab/wheels" -r requirements-encryption-macos-arm64.txt
           "$lab/venv/bin/python" -I -B -m pip --isolated check
-          # Exact published v0.1.4 asset, not a rebuilt substitute: the
+          # Exact published v0.1.5 asset, not a rebuilt substitute: the
           # embedded revision and tagged source tree are pinned.
-          tag=b2dbfbf92ea1d1859dd1412422d425f1f379e00a
-          old=b2dbfbf92ea1d1859dd1412422d425f1f379e00a
+          tag=b4f31e766b2e3d7ee99da8ce7de1bb25cd0a4730
+          old=b4f31e766b2e3d7ee99da8ce7de1bb25cd0a4730
           new="$(git rev-parse HEAD)"
-          old_sha=c36e3f1c03d5333ef34db3df44f2bc89cfa5dfa310a33ca8bcc6d10e5a0079ab
-          test "$(git rev-parse refs/tags/v0.1.4^{commit})" = "$tag"
-          test "$(git rev-parse refs/tags/v0.1.4^{tree})" = 858b2a1949db528fc30c4bfc7dd4dd987fc85ad9
+          old_sha=01257f8c9ef4c9d480e24d2f0e60f084edbd76ad8757caa72029a72a8a36d09e
+          test "$(git rev-parse refs/tags/v0.1.5^{commit})" = "$tag"
+          test "$(git rev-parse refs/tags/v0.1.5^{tree})" = ab942d40a9a76318a6bf214106d3202eda59743e
           git merge-base --is-ancestor "$tag" "$new"
           verify_tag(){
-            test "$(git ls-remote --exit-code --refs https://github.com/git-ksk/pueue-admission.git refs/tags/v0.1.4 | cut -f1)" = "$tag"
+            test "$(git ls-remote --exit-code --refs https://github.com/git-ksk/pueue-admission.git refs/tags/v0.1.5 | cut -f1)" = "$tag"
           }
           verify_tag
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
-            'https://github.com/git-ksk/pueue-admission/releases/download/v0.1.4/pueue-admission-0.1.4-macos-arm64-cpython3.14.zip' --output "$lab/old.zip"
-          test "$(wc -c < "$lab/old.zip" | tr -d ' ')" = 5012180
+            'https://github.com/git-ksk/pueue-admission/releases/download/v0.1.5/pueue-admission-0.1.5-macos-arm64-cpython3.14.zip' --output "$lab/old.zip"
+          test "$(wc -c < "$lab/old.zip" | tr -d ' ')" = 5022241
           test "$(shasum -a 256 "$lab/old.zip" | awk '{print $1}')" = "$old_sha"
           chmod 400 "$lab/old.zip"
           "$py" -I -B - "$PWD" "$lab/old.zip" "$old_sha" "$old" "$tag" <<'PYTHON'
@@ -168,7 +170,7 @@ jobs:
           sys.path.insert(0, repo)
           from resource_package import parse_artifact, PREVIOUS_SOURCE_FILES
           manifest, files = parse_artifact(Path(archive).read_bytes(), sha, old)
-          assert manifest["version"] == "0.1.4" and manifest["revision"] == old
+          assert manifest["version"] == "0.1.5" and manifest["revision"] == old
           assert len(manifest["source"]) == 38 and set(manifest["source"]) == set(PREVIOUS_SOURCE_FILES)
           for name, record in manifest["source"].items():
               assert hashlib.sha256(files[name]).hexdigest() == record["sha256"]
@@ -200,9 +202,25 @@ jobs:
           done
           HOME="$lab/cooperative-home" "$lab/venv/bin/python" -B tools/native-pueue-owned-helper.py \
             --pueue "$lab/pueue" --pueued "$lab/pueued" --cooperative
-          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-package.py --repo "$PWD" \
+          mkdir "$lab/previous"
+          # BSD tar can stop at the end marker before Git writes its final
+          # padding. Check both commands independently under pipefail.
+          git archive --format=tar --output="$lab/previous.tar" "$tag"
+          tar -xf "$lab/previous.tar" -C "$lab/previous"
+          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-clean-install.py \
+            --previous-installer "$lab/previous/install.py" --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
             --pueue "$lab/pueue" --pueued "$lab/pueued" --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
-          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-compatible-upgrade.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
-            --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
+          HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-payload-home.py --pueue "$lab/pueue" --pueued "$lab/pueued" \
             --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
+          # These disposable hosted-runner checks never import live history.
+          # The three-row restart check does not satisfy the 128-row R6 gate.
+          driver=("$py" -B tools/native-pueue-history-performance.py
+            --pueue "$lab/pueue" --pueued "$lab/pueued"
+            --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new")
+          HOME="$lab/cooperative-home" "${driver[@]}" --create 3 > "$lab/receipt"
+          dataset="$(tail -1 "$lab/receipt" | jq -er 'select(.rows == 3) | .dataset')"
+          proof="$(tail -1 "$lab/receipt" | jq -er '.dataset_sha256')"
+          HOME="$lab/cooperative-home" "${driver[@]}" --reuse "$dataset" --dataset-sha256 "$proof" > "$lab/next"
+          tail -1 "$lab/next" | jq -e '.rows == 4'
+          HOME="$lab/cooperative-home" "${driver[@]}" --exercise-retirement
           verify_tag

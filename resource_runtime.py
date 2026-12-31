@@ -50,7 +50,8 @@ def installed_protection_selected():
     # observation remains available on installations without protected state.
     if not INSTALLED:return False
     try:
-        if any(os.path.lexists(S/name) for name in ("resource-protected-delivery-v1.json","resource-protected-v1")):
+        if any(os.path.lexists(S/name) for name in ("resource-protected-delivery-v1.json","resource-protected-v1",
+                "resource-history-fresh-required-v1.json","resource-history-active-v1.json","resource-history-anchor-v1")) or os.path.lexists(H/".local/resource-history-required-v1.json"):
             return True
         if not os.path.lexists(S):return False
         fd=os.open(S,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)

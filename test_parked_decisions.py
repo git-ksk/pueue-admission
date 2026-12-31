@@ -165,6 +165,69 @@ class ParkedDecisionsTest(unittest.TestCase):
         self.publish(batch,self.when+6,selected='2')
         self.assertEqual(self.view(self.when+7)['1']['reason_code'],'EXCLUSIVE_WORKLOAD')
 
+    def test_legacy_dynamic_state_ignores_stale_canonical_registry(self):
+        decoy=self.root/'unrelated-registry';decoy.mkdir(mode=0o700)
+        for i in self.records:
+            q=decoy/(i+'.json');q.write_text(json.dumps({**self.records[i],'phase':'dispatched'}));q.chmod(0o600)
+        seen=[];actual=self.status['record']
+        def read(path):seen.append(path);return actual(path)
+        with patch.object(park,'ROOT',decoy):
+            data=self.status['observe'](self.state,self.when+2,read=read)
+        self.assertEqual({r['state'] for r in data['jobs']},{'PARKED'})
+        self.assertTrue(all(self.registry/(i+'.json') in seen for i in self.records))
+        self.assertFalse(any(p.is_relative_to(decoy) for p in seen))
+
+    def test_active_registry_requires_authenticated_shadow_and_ignores_old_decoy(self):
+        shadow=self.root/'shadow';shadow.mkdir(mode=0o700)
+        for i in self.records:
+            q=shadow/(i+'.json');q.write_text(json.dumps(self.records[i]));q.chmod(0o600)
+            self.records[i]['phase']='dispatched';self.write_registry(i)
+        transport=SimpleNamespace(_history_invocation=True)
+        history=SimpleNamespace(transport=transport,registry=shadow,read_root=Mock(return_value=(object(),{})))
+        transport.history_runtime=history
+        seen=[];actual=self.status['record']
+        def read(path):seen.append(path);return actual(path)
+        with patch.object(rt,'SOURCE_DELIVERY',transport),patch.object(park,'ROOT',shadow):
+            data=self.status['observe'](self.state,self.when+2,read=read,digest=ad.command_digest)
+        history.read_root.assert_called_once_with()
+        self.assertEqual({r['state'] for r in data['jobs']},{'PARKED'})
+        self.assertTrue(all(shadow/(i+'.json') in seen for i in self.records))
+        self.assertFalse(any(p.is_relative_to(self.registry) for p in seen))
+
+    def test_active_registry_missing_mismatch_corruption_and_drift_never_read_records(self):
+        shadow=self.root/'shadow';shadow.mkdir(mode=0o700)
+        transport=SimpleNamespace(_history_invocation=True)
+        history=SimpleNamespace(transport=transport,registry=shadow,read_root=Mock())
+        cases=(
+            (None,shadow,None),
+            (history,self.registry,None),
+            (history,shadow,RuntimeError('private synthetic corruption')),
+            (history,shadow,lambda:setattr(transport,'history_runtime',None)),
+        )
+        for selected,root,effect in cases:
+            with self.subTest(effect=type(effect).__name__,selected=selected is not None,matching=root==shadow):
+                transport.history_runtime=selected;history.read_root.reset_mock();history.read_root.side_effect=effect
+                reader=Mock(side_effect=AssertionError('record read on unavailable mode'))
+                with patch.object(rt,'SOURCE_DELIVERY',transport),patch.object(park,'ROOT',root):
+                    with self.assertRaises((rt.Deferred,RuntimeError)):
+                        self.status['observe'](self.state,self.when+2,read=reader)
+                reader.assert_not_called()
+        # The public CLI converts an active mismatch into fixed observation
+        # HOLD, not a fake parked success or old registry fallback.
+        transport.history_runtime=history;code=self.status['main'];ns=code.__globals__;out=io.StringIO()
+        with patch.object(rt,'SOURCE_DELIVERY',transport),patch.object(park,'ROOT',self.registry),patch.dict(ns,{'status_snapshot':lambda task:(self.state,None)}),patch.object(sys,'argv',['resource-status','--json']),contextlib.redirect_stdout(out):
+            self.assertEqual(code(),1)
+        data=json.loads(out.getvalue());self.assertEqual(data['jobs'],[])
+        self.assertEqual(data['recovery']['queue_observation'],'unavailable')
+        # An active-path mismatch also discards captured historical receipt
+        # evidence instead of combining stale success with an unavailable queue.
+        out=io.StringIO();prior={'task_id':'1','pueue_state':'Done','wrapper_result':'Success','payload_state':'EXIT_OBSERVED','payload_exit_code':0,'cleanup_fence':'NO_FENCE_OBSERVED'}
+        with patch.object(rt,'SOURCE_DELIVERY',transport),patch.object(rt,'activate_protected_fixture_observer'),patch.object(park,'ROOT',self.registry),patch.dict(ns,{'protected_status_snapshot':lambda *a,**k:(self.state,ad.command_digest,{'1':prior})}),patch.object(sys,'argv',['resource-status','--json','--task','1']),contextlib.redirect_stdout(out):
+            self.assertEqual(code(),1)
+        data=json.loads(out.getvalue());self.assertEqual(data['jobs'],[])
+        self.assertEqual(data['payload_observation']['payload_state'],'UNKNOWN')
+        self.assertIsNone(data['payload_observation']['payload_exit_code'])
+
     def test_status_text_includes_observation_time_and_single_sidecar_read(self):
         batch=self.batch();self.note(batch,'1','DISK_RESERVE',self.when+1);self.note(batch,'2','GROUP_RESERVED',self.when+1);self.publish(batch,self.when+2)
         code=self.status['main'];globals_=code.__globals__;out=io.StringIO()

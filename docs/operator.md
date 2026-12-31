@@ -149,8 +149,9 @@ unknown evidence, changed authority or raw legacy dispatch intent remains
 HOLD, even if the native task looks stashed. Do not manually replay it.
 
 Use a new non-secret stable ID per logical operation. Save it before
-calling. A numeric response identifies the accepted native task. Retry
-only an identical keyed call after timeout or lost acknowledgement.
+calling. A numeric response identifies the accepted native task. After a
+timeout or lost acknowledgement, [look up the request](#recovering-a-lost-task-id)
+first. If a retry is independently authorized, use the identical keyed call.
 No new ID, unkeyed fallback, native restart of a task or automatic replay.
 A changed fingerprint, missing history or journal requires investigation.
 The v0.1.2 candidate adds a fixed `INTAKE HOLD stage=...` diagnostic to
@@ -175,6 +176,10 @@ enqueue intent. Lost enqueue response requires reconciliation. Dispatched
 means inspect the native queue for queued, running or terminal state.
 Held or unresolved evidence blocks unsafe automation. Revoke an undispatched
 ID with resource_park.py revoke ID. This leaves the native stash intact.
+In history-adopted mode, per-ID revocation requires verified active history
+custody and exact shadow registry readback; unavailable custody is HOLD,
+not a successful revocation against the preserved legacy registry. The common
+freeze remains a deny-only control even when custody is locked.
 Use resource_park.py freeze to stop new keyed intake and ticks. Pause
 direct producers and explicit park separately.
 
@@ -287,7 +292,9 @@ the same namespace and empty backlog, resume as above, submit one harmless
 keyed canary and verify one terminal execution. Only then restart ticks
 and restore approved producers.
 
-## Upgrade, rollback and removal
+## Upgrade, rollback and removal of historical flat installations
+
+For v0.1.6 use the [clean installation and offline rollback procedure](protected-setup.md). The historical commands below cannot update a protected installation.
 
 A protected activation marker/root or related protected history fences package upgrade, rollback and uninstall. Do not remove the marker/root, restore old state or deploy an older reader to work around HOLD. Compatible protected transitions remain a separate approval/implementation gate. The commands below describe the existing raw-only drained namespace lifecycle.
 
@@ -373,6 +380,48 @@ task ID again rather than replaying it. Each capture remains at most 10 seconds.
 Explicit protected task reads use a short, shared lock on the existing
 start-gate inode and one verified snapshot; they never create a lock or
 grant admission authority. Ordinary global status is unchanged.
+
+### Recovering a lost task ID
+
+If the numeric ID was lost after a keyed submission, use its original
+non-secret request ID in the **same installation**. You do not need the
+original command or working directory. Request IDs are local to an instance.
+
+For a standalone installation, set `private_target` to the canonical absolute
+path of the original private HOME. Run the installed observer as the owner.
+
+```sh
+HOME="$private_target" "$private_target/.local/bin/resource-status" --json --request-id smoke-001
+```
+
+For a host with a configured migration facade, use the owner login shell
+with the normal login HOME. This command reads only the currently selected
+protected deployment. Confirm it still selects the original instance first.
+
+```sh
+"$HOME/.local/bin/resource-migration-route" observe protected request smoke-001
+```
+
+* `MATCH` includes the native task ID and protected status fields under
+  `payload_observation` (standalone) or `receipt` (facade). Check the payload
+  exit and cleanup fence separately.
+* `ARCHIVED` means the request is retained in history. No live task ID is returned.
+* `NOT_FOUND` means no match in this verified snapshot of this deployment.
+* Exit 75 means the observation is uncertain. Pending registration, conflicting
+  evidence, unavailable keys or expiry of the four-second read budget can
+  cause this. Repeat the read after the condition clears.
+
+No lookup result authorizes a retry. The lookup cannot submit, repair or
+release work. It does not support unkeyed deploys or the legacy queue.
+
+Protected history intake checks remaining time before writing the first
+registration intent or direct reservation. If 12 seconds or less remain
+in the 20-second producer budget, `INTAKE HOLD stage=precommit-budget`
+means this attempt did not start a new registration. An existing keyed
+receipt can still be returned. A later timeout can leave partial state.
+Preserve it and inspect the original request before taking recovery action.
+
+### Observing multiple task IDs
 
 For 1 to 10 already accepted protected native task IDs, use a single explicit
 batch query in the protected epoch instead of repeating status calls. Run
@@ -511,93 +560,3 @@ existing isolated state boundary; migration/rollback must retain it
 untouched (retention design is a separate issue). Do not manually copy a
 result between native task identities or generations. This is an isolated acceptance step for #40,
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
-
-
-## Compatible protected package update (v0.1.4 candidate)
-
-Ordinary upgrade, rollback and uninstall still refuse protected state. The
-separate `install.py upgrade-protected-compatible` action is deliberately
-limited to a verified v0.1.3 package with the host route and an exact
-v0.1.4 artifact after its release/acceptance gates. The validated historical
-v0.1.1 and v0.1.2 inventory readers are retained, but a direct older-source
-upgrade to v0.1.4 is not authorized. It is not
-a general migration, a queue reset, or a method for changing custody,
-configuration, worker wire, or the daemon.
-Unknown/raw native history, even fixed-maintenance history, maintenance
-receipts, unverified stashes, active jobs, ambiguous registrations, leases
-and emergency evidence remain HOLD. Only terminal protected history,
-verified registered parked stashes and optionally one exact **before-record**
-bound never-released keyed registration are supported.
-
-The operator prepares an owner-only mode-0600 JSON plan and supplies its
-independently recorded SHA-256. Schema 1 has exactly the following keys:
-
-- `old_generation`, `old_revision`, `old_artifact_sha256`, `new_revision`,
-  `new_artifact_sha256`, `selector_sha256`, `manager_home`,
-  `manager_config`, `activation_digest`, `legacy_digest`.
-- `shim_dir`, `shims`: exact existing wrapper directory and each expected
-  command/module name, with its whole-file `sha256` and numeric POSIX `mode`.
-  The updater accepts only the fixed existing host route shim templates and
-  does not replace their global symlinks.
-- `timers`: four existing exact roles `disk-poll`, `telemetry`, `dispatch`,
-  `storage-poll`, each with the existing `label` and plist `sha256`.
-  Expected intervals are 300, 30, 30 and 21600 seconds respectively, with
-  `RunAtLoad` true and only the known fixed command arguments.
-- `pending`: null for a verified journal-free state, otherwise the original
-  non-secret `request_id`, `task_id` and exact `journal_sha256`.
-
-The operator's separate reviewed host procedure must first quiesce all
-producers, stop exactly the four pinned service labels, preserve their
-desired enabled state, and confirm no bypass process is active. Never stop
-the selected daemon or interrupt running work. The updater only **observes**
-launchd loaded/absent status; it never executes a launchctl mutation.
-
-Use the fixed package-supported interpreter, the reviewed source for the new
-artifact, and exact private values below (these are operator placeholders,
-not a command to run against a live queue without acceptance):
-
-```sh
-python3 -B install.py upgrade-protected-compatible --target "$manager" \
-  --compatible-plan "$plan" --compatible-plan-sha256 "$plan_sha" \
-  --compatible-phase switch --artifact "$artifact" --artifact-sha256 "$artifact_sha" \
-  --revision "$revision" --confirm-offline
-```
-
-After verification, the source prepares and self-checks the new immutable
-version, acquires the existing exclusive host handoff and manager controller,
-start and known worker locks, and proves the same native/registry/authority
-state, including the exact running group topology/capacities, against old and
-new installed versions. It durably selects CLOSED
-before replacing the bin symlink or exact pinned actor references. Only the
-matching generation reference changes; old installed files and the working
-daemon remain. Successful switch returns `READY_CLOSED`, not permission to
-run jobs. A failed partial write after durable CLOSED also leaves the route held. A
-crash before publishing the progress record can leave CLOSED with no
-progress; preserve the staged generation and original operator plan. Do not
-retry blindly, manually clear progress, or roll back.
-
-If and only if the plan named an exact original pending request and the
-operator separately approved its reconciliation, use the same plan with
-`--compatible-phase recover --confirm-recover --confirm-offline` (omit the
-artifact arguments). An attempt marker is durable before the existing new
-registration recovery command runs. It returns `RECOVERED_CLOSED` only after
-the journal is retired by exact same-ID recovery and prior native and
-registry history are unchanged. An uncertain response remains CLOSED; never
-replay or replace the request.
-
-Reconnect only the separately verified four exact service labels under
-CLOSED and check their loaded identities, pinned files and desired state.
-Then the same plan with `--compatible-phase finalize --confirm-offline`
-publishes the new ACTIVE selector last, after rechecking the exact native,
-custody, registry, actor and selector state. The durable FINALIZING blocker
-remains until ACTIVE is fsynced and read back; a crash before blocker
-retirement remains held. If finalization encounters a reported error, it
-restores and verifies CLOSED under the existing exclusive lock and retains
-FINALIZATION_HELD progress. If that restoration cannot be verified, the
-result explicitly reports UNKNOWN; keep all producers fenced, preserve the
-complete proof and require an operator-reviewed recovery. Do not retry.
-RunAtLoad while CLOSED or while the progress blocker exists must hold. A
-partial transition is not a release or a usable generation switch;
-preserve old versions, progress and evidence for an explicitly reviewed
-recovery decision. Native package acceptance and host-specific actor readiness
-are separate gates; source fixture results cannot establish them.

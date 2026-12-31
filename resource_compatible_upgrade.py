@@ -1,5 +1,6 @@
-"""Explicit, owner-planned compatible protected update; no daemon or payload actions."""
-import contextlib, errno, fcntl, hashlib, json, os, plistlib, re, runpy, stat, subprocess, sys, uuid
+"""Shared lock, output and read-only inspection helpers. No package switch authority."""
+import contextlib, errno, fcntl, hashlib, json, os, plistlib, re, resource, runpy, stat, subprocess, sys, tempfile, time, uuid
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,12 @@ GEN=r"[0-9a-f]{32}"
 REV=r"[0-9a-f]{40}"
 REQUEST=r"[A-Za-z0-9._-]{1,128}"
 TASK=r"(?:0|[1-9][0-9]{0,19})"
+# The exact historical slot/health locks must stay open together. In
+# addition to the worker set, allow the package/start/controller/output
+# descriptors plus a fixed cushion for read-only inventories, Popen pipes
+# and immutable publication. This is a process FD budget, not a task limit.
+MIGRATION_FD_RESERVE=64
+MIGRATION_FIXED_FDS=4
 
 
 def need(ok):
@@ -28,6 +35,10 @@ class FinalizationHeld(ValueError):
 
 class FinalizationUncertain(ValueError):
     """Activation state cannot be verified; operator fence must remain."""
+
+
+class MigrationDescriptorHeld(ValueError):
+    """Insufficient or unsupported process descriptor budget; no retry."""
 
 
 def matches(pattern,x):return type(x) is str and re.fullmatch(pattern,x,re.ASCII) is not None
@@ -54,34 +65,6 @@ def private_file(path,limit=65536,mode=0o600):
     return raw
 
 
-def load_plan(path,digest,login,home):
-    import resource_package as pkg
-    raw=private_file(path,1024*1024);need(sha(raw)==digest)
-    p=pkg.strict_json(raw)
-    need(type(p) is dict and set(p)=={"schema","old_generation","old_revision","old_artifact_sha256","new_revision",
-         "new_artifact_sha256","selector_sha256","manager_home","manager_config","activation_digest","legacy_digest",
-         "shim_dir","shims","timers","pending"} and type(p["schema"]) is int and p["schema"]==1
-         and p["manager_home"]==str(home) and matches(GEN,p["old_generation"])
-         and matches(REV,p["old_revision"]) and matches(REV,p["new_revision"])
-         and p["old_revision"]!=p["new_revision"]
-         and all(matches(HEX,p[k]) for k in ("old_artifact_sha256","new_artifact_sha256","selector_sha256",
-              "manager_config","activation_digest","legacy_digest")) and p["old_artifact_sha256"]!=p["new_artifact_sha256"])
-    q=p["pending"]
-    need(q is None or type(q) is dict and set(q)=={"request_id","task_id","journal_sha256"} and
-         matches(REQUEST,q["request_id"]) and matches(TASK,q["task_id"]) and matches(HEX,q["journal_sha256"]))
-    shim=Path(p["shim_dir"]);need(shim.resolve(strict=True)==shim and shim.is_relative_to(login/".local") and shim!=login/".local/bin")
-    pkg.private_dir(shim,0o700)
-    need(type(p["shims"]) is dict and set(p["shims"])==set(SHIMS))
-    for v in p["shims"].values():need(type(v) is dict and set(v)=={"sha256","mode"} and matches(HEX,v["sha256"])
-        and type(v["mode"]) is int and v["mode"] in (0o400,0o500,0o600,0o700))
-    need(type(p["timers"]) is dict and set(p["timers"])==set(TIMERS))
-    for role,v in p["timers"].items():
-        need(type(v) is dict and set(v)=={"label","sha256"} and matches(REQUEST,v["label"])
-             and v["label"].endswith("."+role) and matches(HEX,v["sha256"]))
-    prefixes={v["label"][:-(len(k)+1)] for k,v in p["timers"].items()}
-    need(len(prefixes)==1 and all(prefixes));return p
-
-
 def shim_bytes(generation,role):
     need(role in SHIMS.values() and "'" not in str(generation) and "\n" not in str(generation))
     return ("""#!/opt/homebrew/bin/python3 -I
@@ -98,68 +81,6 @@ elif role!="route":args=[role,*args]
 env={k:v for k,v in os.environ.items() if k in ("HOME","USER","LOGNAME","PATH","SHELL","TMPDIR","LANG","LC_ALL","LC_CTYPE","TERM")}
 os.execve('/opt/homebrew/bin/python3',['/opt/homebrew/bin/python3',"-B",'%s/resource-migration-route',*args],env)
 """%(role,generation)).encode()
-
-
-def actor_files(login,p,old,new,updated=False):
-    result={};links={}
-    directory=Path(p["shim_dir"]);need(set(os.listdir(directory))==set(SHIMS))
-    for name,role in SHIMS.items():
-        path=directory/name;m=p["shims"][name]["mode"]
-        prior=shim_bytes(old,role);replacement=shim_bytes(new,role)
-        need(sha(prior)==p["shims"][name]["sha256"])
-        raw=private_file(path,mode=m);need(raw==(replacement if updated else prior))
-        link=login/".local/bin"/name;st=link.lstat()
-        need(stat.S_ISLNK(st.st_mode) and st.st_uid==os.getuid() and link.resolve(strict=True)==path)
-        links[name]=(str(os.readlink(link)),pin(st));result[path]=(raw,replacement,m,pin(path.lstat()))
-    for role,(args,interval) in TIMERS.items():
-        item=p["timers"][role];path=login/"Library/LaunchAgents"/(item["label"]+".plist")
-        raw=private_file(path);v=plistlib.loads(raw)
-        source=str(old/"resource-migration-route");dest=str(new/"resource-migration-route")
-        need(v.get("Label")==item["label"] and v.get("RunAtLoad") is True and type(v.get("StartInterval")) is int
-             and v["StartInterval"]==interval and v.get("ProgramArguments")==[dest if updated else source,*args])
-        token=(dest if updated else source).encode();need(raw.count(token)==1)
-        prior=raw.replace(token,source.encode(),1);replacement=raw.replace(token,dest.encode(),1)
-        before=plistlib.loads(prior);after=plistlib.loads(replacement)
-        need(sha(prior)==item["sha256"] and before["ProgramArguments"]==[source,*args]
-             and after["ProgramArguments"]==[dest,*args] and {**before,"ProgramArguments":[dest,*args]}==after)
-        result[path]=(raw,replacement,0o600,pin(path.lstat()))
-    return result,sha(canonical(links))
-
-
-def actor_state(login,p,generation,loaded):
-    # Exact service observation only. Owner's separate reviewed helper
-    # disarms/reboots these services; this code never mutates launchd.
-    for role in TIMERS:
-        label=p["timers"][role]["label"]
-        result=subprocess.run(["/bin/launchctl","print","gui/"+str(os.getuid())+"/"+label],capture_output=True,timeout=5)
-        if not loaded:
-            need(result.returncode!=0 and b"Could not find service" in result.stderr and label.encode() in result.stderr)
-        else:
-            need(result.returncode==0 and not result.stderr)
-            lines={s.strip() for s in result.stdout.decode().splitlines()}
-            program=str(generation/"resource-migration-route")
-            need("path = "+str(login/"Library/LaunchAgents"/(label+".plist")) in lines and "program = "+program in lines)
-            args_block=re.findall(r"(?m)^\s*arguments = \{[ \t]*\n(.*?)^\s*\}",result.stdout.decode(),re.S|re.M)
-            need(len(args_block)==1 and [line.strip() for line in args_block[0].splitlines() if line.strip()]==[program,*TIMERS[role][0]])
-
-
-def replace_file(path,raw,mode):
-    import resource_package as pkg
-    temp=path.parent/(".compatible-"+uuid.uuid4().hex)
-    pkg.write_file(temp,raw,mode);temp.replace(path);pkg.sync_dir(path.parent)
-
-
-@contextlib.contextmanager
-def exclusive(route,login):
-    with route.select_lock(login) as (root,lock,stable,fd):
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);stable()
-        # Our authorized progress/completion entries change directory mtime
-        # and, on APFS, nlink. Pin directory dev/inode/owner/mode and the
-        # full existing lock-file identity, not mutable directory metadata.
-        rpin=pin(root.lstat())[:4];lpin=pin(lock)
-        def check():
-            need(pin(root.lstat())[:4]==rpin and pin(os.fstat(fd))==lpin and pin((root/"handoff.lock").lstat())==lpin)
-        check();yield root,lock,check,fd
 
 
 def lock_pin(path,fd,*,empty=True):
@@ -207,15 +128,22 @@ def lock_witness(root,home,host_fd,gate_fd,controller_fd):
             "pins":[list(lock_pin(path,fd)) for path,fd in zip(lock_paths(root,home),fds)]}
 
 
-def borrowed_locks(witness,home):
+def lock_proof_root(witness):
+    """Validate the existing full witness before any path is consumed."""
     need(type(witness) is dict and set(witness)=={"parent","root","fds","pins"}
          and type(witness["parent"]) is int and witness["parent"]==os.getppid()
          and type(witness["root"]) is str and type(witness["fds"]) is list
          and len(witness["fds"])==3 and all(type(fd) is int and fd>2 for fd in witness["fds"])
          and len(set(witness["fds"]))==3 and type(witness["pins"]) is list and len(witness["pins"])==3)
-    paths=lock_paths(Path(witness["root"]),home)
+    root=Path(witness["root"])
+    need(root.is_absolute() and root.name=="pueue-admission-route" and root.parent.name==".local"
+         and all(type(value) is list and len(value)==8 and all(type(x) is int for x in value) for value in witness["pins"]))
+    return root
+
+
+def borrowed_locks(witness,home):
+    paths=lock_paths(lock_proof_root(witness),home)
     fds=witness["fds"];pins=witness["pins"]
-    need(all(type(value) is list and len(value)==8 and all(type(x) is int for x in value) for value in pins))
     def check():
         for path,fd,expected in zip(paths,fds,pins):
             inherited_exclusive(path,fd,tuple(expected))
@@ -223,10 +151,260 @@ def borrowed_locks(witness,home):
     return SimpleNamespace(fd=fds[1]),fds[2],check
 
 
+# Output control is not a payload execution authority. Its existing EX lock
+# must nevertheless span compatible history adoption, including publication
+# of ACTIVE. Observations never create directories, lock files or grants.
+_OUTPUT_NAMES={"output-control","output-exports","diagnostics"}
+_OUTPUT_LIMIT=16384
+
+
+def output_snapshot(root):
+    def directory(path):
+        try:st=path.lstat()
+        except FileNotFoundError:return None
+        need(path.resolve(strict=True)==path and stat.S_ISDIR(st.st_mode)
+             and st.st_uid==os.getuid() and stat.S_IMODE(st.st_mode)==0o700)
+        return list(pin(st))
+    def listing(path,kind):
+        d=directory(path)
+        if d is None:return None
+        handle=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        try:
+            need(list(pin(os.fstat(handle)))==d)
+            entries=[];names=sorted(os.listdir(handle));need(len(names)<=_OUTPUT_LIMIT)
+            for name in names:
+                st=os.stat(name,dir_fd=handle,follow_symlinks=False)
+                need(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid()
+                     and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1)
+                if kind=="output-control":
+                    need(name in ("access.lock","clock.json") or re.fullmatch(
+                        r"[0-9a-f]{32}\.(grant|used|export-intent|export-file|exported|export-reconciled|prune-intent|pruned)",name))
+                    need(st.st_size==0 if name=="access.lock" else 0<st.st_size<=8192)
+                elif kind=="output-exports":
+                    need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}",name) and 0<=st.st_size<=16384)
+                else:
+                    need(re.fullmatch(r"[0-9a-f]{32}\.diagnostic-(stdout|stderr|index)",name) and 0<st.st_size<=32*1024)
+                entries.append([name,list(pin(st))])
+            need(list(pin(os.fstat(handle)))==d and directory(path)==d and sorted(os.listdir(handle))==names)
+        finally:os.close(handle)
+        return [d,entries]
+    parent=directory(root);need(parent is not None)
+    snap={kind:listing(root/kind,kind) for kind in sorted(_OUTPUT_NAMES)}
+    need(directory(root)[:4]==parent[:4] and snap["diagnostics"] is not None)
+    control,exports,diagnostics=snap["output-control"],snap["output-exports"],snap["diagnostics"]
+    # An interrupted capture before its index is not a complete diagnostic
+    # transaction. An exact completed prune has removed all three channels.
+    channels={}
+    for name,_ in diagnostics[1]:
+        token,channel=name.split(".diagnostic-",1)
+        channels.setdefault(token,set()).add(channel)
+    need(all(parts=={"stdout","stderr","index"} for parts in channels.values()))
+    need((control is None)==(exports is None))
+    if control is None:
+        need(not diagnostics[1])
+    else:
+        names={e[0] for e in control[1]}
+        if "access.lock" not in names or "clock.json" not in names:
+            # No actual grant/diagnostic can be present in an uninitialized
+            # namespace. Existing START/worker locks exclude capture; a
+            # direct read-only output client cannot initialize the clock.
+            need(names<= {"access.lock"} and not exports[1] and not diagnostics[1])
+        else:
+            for name in names:
+                if name.endswith(".export-intent"):
+                    prefix=name.removesuffix(".export-intent")
+                    need(sum(prefix+x in names for x in (".exported",".export-reconciled"))==1)
+                if name.endswith(".prune-intent"):
+                    need(name.removesuffix(".prune-intent")+".pruned" in names)
+    return {"root":str(root),"parent":parent[:4],"dirs":snap}
+
+
 @contextlib.contextmanager
-def manager_fence(home):
+def migration_output_fence(root):
+    snapshot=output_snapshot(root);fd=None;path=root/"output-control/access.lock"
+    try:
+        entries=snapshot["dirs"]["output-control"]
+        lock=next((p for n,p in entries[1] if n=="access.lock"),None) if entries is not None else None
+        if lock is not None:
+            fd=os.open(path,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK)
+            need(lock_pin(path,fd)==tuple(lock));fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        proof={"parent":os.getpid(),"fd":fd,"root":str(root),"digest":sha(canonical(snapshot)),"lock":lock}
+        completed=False
+        def check():
+            need(output_snapshot(root)==snapshot)
+            if fd is not None:inherited_exclusive(path,fd,tuple(lock))
+            return sha(canonical(snapshot))
+        def complete():
+            # Exact last check belongs inside the ACTIVE publication
+            # transaction. Keep the lock until scope exit, but do not turn
+            # an already committed activation into an unclassified failure
+            # with a redundant afterwards observation. Without a lock the
+            # fenced namespace has no clock/grant/diagnostic authority.
+            nonlocal completed
+            need(not completed);check();completed=True
+        check.complete=complete
+        check();yield check,proof
+        if not completed:check()
+    finally:
+        if fd is not None:os.close(fd)
+
+
+def borrowed_output_fence(proof,root):
+    need(type(proof) is dict and set(proof)=={"parent","fd","root","digest","lock"}
+         and type(proof["parent"]) is int and proof["parent"]==os.getppid()
+         and proof["root"]==str(root) and matches(HEX,proof["digest"]))
+    fd=proof["fd"];path=root/"output-control/access.lock"
+    def check():
+        snapshot=output_snapshot(root);digest=sha(canonical(snapshot));need(digest==proof["digest"])
+        entries=snapshot["dirs"]["output-control"]
+        lock=next((p for n,p in entries[1] if n=="access.lock"),None) if entries is not None else None
+        need(lock==proof["lock"])
+        if lock is None:need(fd is None)
+        else:inherited_exclusive(path,fd,tuple(lock))
+        return digest
+    check();return check
+
+
+def verify_output_quiescent(transport,check):
+    """Authenticate read-only existing controls; no clock update/reconcile."""
+    from resource_output import OutputService,OutputPolicy,strict_epoch,STREAMS,CHANNELS,MAX_GRANT,BASENAME,TASK,TOKEN,HASH
+    import resource_waiting as waiting
+    root=transport.endpoint.root;before=check();snapshot=output_snapshot(root)
+    control=snapshot["dirs"]["output-control"]
+    names={} if control is None else dict(control[1])
+    if "clock.json" not in names:
+        need(check()==before);return before
+    service=OutputService(transport,OutputPolicy(),root/"output-control",root/"output-exports")
+    ctl=service.control;lane=transport.lane()
+    from resource_payload import PrivateRecords,_json
+    def request(value):
+        need(type(value) is dict and set(value)=={"schema","scope","task","token","created","enqueue","start","binding","action","channel","name"}
+             and type(value["schema"]) is int and value["schema"]==5 and _json(value["scope"])==_json(transport.scope.record())
+             and type(value["task"]) is str and TASK.fullmatch(value["task"])
+             and type(value["token"]) is str and TOKEN.fullmatch(value["token"])
+             and type(value["binding"]) is str and HASH.fullmatch(value["binding"])
+             and all(waiting._timestamp(value[k]) for k in ("created","enqueue","start")))
+        need(value["action"]=="read" and value["channel"] in STREAMS and type(value["name"]) is str and BASENAME.fullmatch(value["name"])
+             or value["action"]=="prune" and value["channel"]==value["name"]=="")
+    with PrivateRecords(root/"output-control")._directory() as cfd,PrivateRecords(root/"output-exports")._directory() as efd:
+        # Existing signed receipt/link validator, without invoking execute,
+        # reconcile, output lock creation or the mutable clock function.
+        service.pending_exports(lane,cfd,efd)
+        clock=ctl.signed(lane,cfd,"clock.json")
+        need(type(clock) is dict and set(clock)=={"schema","epoch"} and type(clock["schema"]) is int and clock["schema"]==5)
+        epoch=strict_epoch(clock["epoch"]);seen={"access.lock","clock.json"}
+        for name in sorted(names):
+            if not name.endswith(".grant"):continue
+            grant=name.removesuffix(".grant");permit=ctl.signed(lane,cfd,name);seen.add(name)
+            need(type(permit) is dict and set(permit)=={"request","issued","expires","grant"} and permit["grant"]==grant)
+            req=permit["request"];request(req)
+            issued=strict_epoch(permit["issued"]);expires=strict_epoch(permit["expires"])
+            need(1<=expires-issued<=MAX_GRANT and issued<=epoch)
+            usedname=grant+".used"
+            if usedname not in names:
+                # With no consumed witness, only an irrevocably expired
+                # permit is inert. Wall clock alone cannot prove rollback safety.
+                need(expires<=epoch);continue
+            used=ctl.signed(lane,cfd,usedname);seen.add(usedname)
+            need(type(used) is dict and set(used)=={"schema","request","epoch"} and type(used["schema"]) is int and used["schema"]==5
+                 and _json(used["request"])==_json(req) and issued<=strict_epoch(used["epoch"])<expires and used["epoch"]<=epoch)
+            if req["action"]=="read":
+                intent=service.checked_intent(lane,cfd,grant);need(_json(intent["request"])==_json(req));seen.add(grant+".export-intent")
+                markers=[grant+x for x in (".exported",".export-reconciled") if grant+x in names];need(len(markers)==1);seen.update(markers)
+                file=grant+".export-file"
+                if file in names:
+                    ident=ctl.signed(lane,cfd,file);seen.add(file)
+                    need(type(ident) is dict and set(ident)=={"dev","ino","uid","mode"} and all(type(v) is int for v in ident.values())
+                         and ident["uid"]==os.getuid() and ident["mode"]==0o600)
+                else:need(markers==[grant+".export-reconciled"] and ctl.signed(lane,cfd,markers[0])["state"]=="ABORTED")
+            else:
+                token=req["token"];intentname=token+".prune-intent";donename=token+".pruned"
+                need(intentname not in seen and donename not in seen)
+                intent=ctl.signed(lane,cfd,intentname);done=ctl.signed(lane,cfd,donename)
+                need(type(intent) is dict and set(intent)=={"schema","request","epoch","hashes"} and type(intent["schema"]) is int and intent["schema"]==5
+                     and _json(intent)==_json(done) and _json(intent["request"])==_json(req) and type(intent["epoch"]) is int and intent["epoch"]==used["epoch"]
+                     and type(intent["hashes"]) is dict and set(intent["hashes"])==set(CHANNELS)
+                     and all(type(v) is str and HASH.fullmatch(v) for v in intent["hashes"].values()))
+                need(not any(os.path.lexists(root/"diagnostics"/(token+".diagnostic-"+ch)) for ch in CHANNELS));seen.update((intentname,donename))
+        need(seen==set(names))
+    need(check()==before);return before
+
+
+def migration_worker_locks(home):
+    from install import _worker_locks
+    state=home/".local/state"
+    before=state.lstat()
+    need(state.is_absolute() and state.resolve(strict=True)==state
+         and stat.S_ISDIR(before.st_mode) and before.st_uid==os.getuid()
+         and stat.S_IMODE(before.st_mode)==0o700)
+    fd=os.open(state,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        need(pin(os.fstat(fd))==pin(before))
+        locks=frozenset(_worker_locks(os.listdir(fd)))
+        need(pin(os.fstat(fd))==pin(state.lstat())==pin(before))
+        return locks
+    finally:os.close(fd)
+
+
+@contextlib.contextmanager
+def migration_fd_budget(home):
+    """One trusted installer process; no launchd/global limit mutation.
+
+    Call inside the original host EX and before package publication. The
+    reserved worker set must match each subsequent real manager fence.
+    Child observers inherit this soft limit, never a new lock or authority.
+    """
+    locks=migration_worker_locks(home)
+    # /dev/fd includes the temporary directory descriptor used to enumerate
+    # it; counting its highest number is a conservative upper bound even for
+    # sparse inherited descriptors. No caller-selected paths or FD names.
+    names=os.listdir("/dev/fd")
+    need(bool(names) and all(type(n) is str and re.fullmatch(r"[0-9]+",n,re.ASCII) for n in names))
+    high=max(map(int,names))
+    required=high+1+len(locks)+MIGRATION_FIXED_FDS+MIGRATION_FD_RESERVE
+    soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)
+    infinity=resource.RLIM_INFINITY
+    need(all(type(n) is int and (n>=0 or n==infinity) for n in (soft,hard))
+         and (hard==infinity or soft!=infinity and soft<=hard))
+    effective=soft if soft==infinity else max(soft,required)
+    def printable(n):return "unlimited" if n==infinity else str(n)
+    def held(stage):
+        return MigrationDescriptorHeld("compatible update descriptor budget held; stage="+stage+
+            " required="+str(required)+" soft="+printable(soft)+" hard="+printable(hard)+
+            " worker_locks="+str(len(locks)))
+    if hard!=infinity and required>hard:raise held("hard-limit")
+    changed=effective!=soft
+    def check():
+        if resource.getrlimit(resource.RLIMIT_NOFILE)!=(effective,hard):raise held("limit-drift")
+    try:
+        if changed:
+            try:resource.setrlimit(resource.RLIMIT_NOFILE,(effective,hard))
+            except (OSError,ValueError,OverflowError):raise held("raise-soft") from None
+        check()
+        yield SimpleNamespace(locks=locks,check=check,required=required,soft=soft,hard=hard,
+                              effective=effective,highest_fd=high)
+    finally:
+        if changed:
+            try:
+                now,current_hard=resource.getrlimit(resource.RLIMIT_NOFILE)
+                # Never change the hard limit, even on unexpected drift.
+                if current_hard!=hard:raise ValueError("descriptor hard limit drift")
+                if now!=soft:resource.setrlimit(resource.RLIMIT_NOFILE,(soft,hard))
+                if resource.getrlimit(resource.RLIMIT_NOFILE)!=(soft,hard):raise ValueError("descriptor restore unavailable")
+            except (OSError,ValueError,OverflowError):
+                # The CLI process is one-shot; its limit disappears on exit.
+                # Do not hide an earlier failure or falsely turn a completed
+                # ACTIVE publication into an activation HOLD.
+                try:print("WARN: compatible update process descriptor limit restoration unavailable",file=sys.stderr)
+                except (OSError,ValueError):pass
+
+
+@contextlib.contextmanager
+def manager_fence(home,*,history=False,budget=None):
     from install import _worker_locks
     state=home/".local/state";locks=_worker_locks(os.listdir(state));held=[]
+    if budget is not None:
+        budget.check();need(locks==budget.locks)
     try:
         for name in ("resource-park-controller.lock","resource-start.lock",*sorted(locks)):
             path=state/name;before=path.lstat();fd=os.open(path,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -234,12 +412,32 @@ def manager_fence(home):
             held.append((path,fd,pin(before),empty))
             need(lock_pin(path,fd,empty=empty)==pin(before))
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        def check():
-            need(_worker_locks(os.listdir(state))==locks)
-            for path,fd,expected,empty in held:need(lock_pin(path,fd,empty=empty)==expected)
-        check()
-        try:yield check,held[1][1],held[0][1]
-        finally:check()
+        scope=migration_output_fence(state/"resource-protected-v1") if history else contextlib.nullcontext((lambda:None,None))
+        with scope as (output_check,output_proof):
+            completed=False
+            def check_workers():
+                if budget is not None:budget.check()
+                need(_worker_locks(os.listdir(state))==locks)
+                for path,fd,expected,empty in held:need(lock_pin(path,fd,empty=empty)==expected)
+            def check():
+                check_workers();output_check()
+            def complete():
+                nonlocal completed
+                need(history and not completed)
+                check_workers();output_check.complete();completed=True
+            check.output_proof=output_proof;check.complete=complete
+            check()
+            try:yield check,held[1][1],held[0][1]
+            except (FinalizationHeld,FinalizationUncertain):
+                # Restoration was already attempted under these held
+                # descriptors. Preserve the explicit classified history outcome;
+                # schema1 retains its previous manager-fence final check.
+                if not history:check()
+                raise
+            except BaseException:
+                check();raise
+            else:
+                if not completed:check()
     finally:
         for _,fd,_,_ in reversed(held):os.close(fd)
 
@@ -258,10 +456,10 @@ def group_digest(ad,raw):
     return sha(canonical(groups))
 
 
-def probe(args):
+def probe(args,*,history=False):
     """Read-only child under outer EX/controller/start/worker fences."""
     generation=Path(args[0]);helper=Path(args[1]);pending=json.loads(args[2]);ignore=args[3] or None
-    lock_proof=json.loads(args[4])
+    lock_proof=json.loads(args[4]);output_proof=json.loads(args[5]) if history else None
     sys.path.insert(0,str(generation))
     import resource_runtime as rt
     import resource_park as park
@@ -270,9 +468,17 @@ def probe(args):
     from resource_payload import _strict_json,KeyRef
     from resource_delivery import _dispatch_digest
     need(rt.INSTALLED and Path(rt.__file__).resolve()==generation/"resource_runtime.py")
+    root=lock_proof_root(lock_proof)
     gate,controller,check=borrowed_locks(lock_proof,rt.H)
-    rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
+    if (generation/"resource_history_runtime.py").is_file():
+        from resource_history_runtime import closed_observation
+        with closed_observation(root,rt.H,generation,gate,controller,check):
+            rt.activate_protected_fixture_observer()
+    else:rt.activate_protected_fixture_observer()
+    t=rt.SOURCE_DELIVERY
     need(type(t) is InstalledTransport and t.ctx is None and t.payload is None)
+    output_check=borrowed_output_fence(output_proof,t.endpoint.root) if history else None
+    output_digest=verify_output_quiescent(t,output_check) if history else None
     rt.ensure_current_config();rt.check_emergency()
     need(not rt.lease_names() and not park.journal_exists() and os.path.lexists(park.REGISTRATION)==(pending is not None))
     records=park.read() # exact index; only a before-record pending journal may carry across
@@ -288,9 +494,22 @@ def probe(args):
              and intent["phase"]=="registering" and pending["task_id"] not in records)
         target,_,target_raw=witness["registration_recovery_proof"](t,intent,pending["request_id"],records)
         need(target==pending["task_id"] and _dispatch_digest(target_raw)==_dispatch_digest(raw["tasks"][target]))
+    maintenance_ids=set()
+    if history:
+        maintenance_ids,maintenance_digest=history_maintenance(t,raw)
     for i,row in s["tasks"].items():
-        need(row.get("_protected_delivery") is not None and set(row["status"]) in ({"Done"},{"Stashed"}))
+        need(set(row["status"]) in ({"Done"},{"Stashed"}))
         rec=records.get(i)
+        if row.get("_protected_delivery") is None:
+            need(history)
+            if i in maintenance_ids:need(rec is None and set(row["status"])=={"Done"})
+            elif rec is not None:
+                need(rec.get("task_created_at")==rt.identity(row) and rec.get("fingerprint")==obs.fingerprint(row)
+                     and rec.get("authorized") is True)
+                if "Stashed" in row["status"]:need(rec["phase"]=="parked" and dispatch.eligible_record(rec,row,digest=obs.fingerprint))
+                else:need(rec["phase"]=="dispatched")
+            else:need(set(row["status"])=={"Done"})
+            continue
         if row["_protected_route"]=="park":
             if i==target:continue
             need(rec is not None and rec.get("token")==row["_protected_delivery"] and rec.get("task_created_at")==rt.identity(row)
@@ -319,7 +538,8 @@ def probe(args):
         path=rt.S/kind
         histories[kind]=directory_digest(path,(0o400,0o600)) if os.path.lexists(path) else sha(b"absent")
     maintenance=rt.S/"resource-maintenance-v1"
-    if os.path.lexists(maintenance):
+    if history:histories["maintenance_policy"]=maintenance_digest
+    elif os.path.lexists(maintenance):
         # Raw maintenance history/partial receipts are outside this narrow
         # compatibility path. Preserve policy bytes, never load or run it.
         from resource_payload import PrivateRecords
@@ -331,6 +551,7 @@ def probe(args):
         if path.name=="resource-payload-delivery-identity.json" or path.name.startswith("resource-payload-token-"):
             witnesses.append((path.name,sha(private_file(path,4096))))
     histories["manager_witnesses"]=sha(canonical(witnesses))
+    if history:histories["output_quiescence"]=output_digest
     # Final independently fresh pins after all existing read-only checks.
     # The capture closed its lane already; reconfirm exact custody witness
     # in a new bounded key view without retaining any key or release permit.
@@ -348,203 +569,47 @@ def probe(args):
          and os.path.lexists(park.REGISTRATION)==(pending is not None))
     if pending is not None:need(sha(t.endpoint.private(park.REGISTRATION,4096))==pending["journal_sha256"])
     need([(i,r["created_at"],r["status"],obs.fingerprint(r)) for i,r in sorted(s["tasks"].items())]==native)
+    if history:need(verify_output_quiescent(t,output_check)==output_digest)
     obs.check();check()
     # Authenticated metadata and ciphertext digests only; no raw/secrets.
-    print(json.dumps({"native":sha(canonical(native)),"native_count":len(native),"manager":sha(canonical(authority)),"groups":topology,
+    value={"native":sha(canonical(native)),"native_count":len(native),"manager":sha(canonical(authority)),"groups":topology,
         "histories":histories,"registry":sha(canonical({i:r for i,r in records.items() if i!=ignore})),
-        "record_count":len(records),"pending":pending is not None,"target_registered":ignore in records},separators=(",",":")))
+        "record_count":len(records),"pending":pending is not None,"target_registered":ignore in records}
+    print(json.dumps(value,separators=(",",":")))
 
 
-def env_for(route,home):
-    env={k:v for k,v in os.environb.items() if k in route.ENV_NAMES};env[b"HOME"]=os.fsencode(home)
-    return env
-
-
-def observe(route,home,generation,helper,pending,ignore,root,fd,gate_fd,controller_fd):
-    proof=lock_witness(root,home,fd,gate_fd,controller_fd)
-    def check():
-        need(lock_witness(root,home,fd,gate_fd,controller_fd)==proof)
-        for path,borrowed,expected in zip(lock_paths(root,home),proof["fds"],proof["pins"]):
-            inherited_exclusive(path,borrowed,tuple(expected))
-    check()
-    try:
-        result=subprocess.run([str(route.fixed_python()),"-I","-B",str(helper.parent/"resource_compatible_upgrade.py"),
-            "--probe",str(generation),str(helper),json.dumps(pending,separators=(",",":")),ignore or "",json.dumps(proof,separators=(",",":"))],
-            env=env_for(route,home),stdin=subprocess.DEVNULL,capture_output=True,cwd=generation,
-            pass_fds=(fd,gate_fd,controller_fd),timeout=90)
-    finally:
-        # subprocess.run reaps even on timeout; the parent still owns the
-        # same lock descriptors until this proof and its outer fences finish.
-        check()
-    need(result.returncode==0 and not result.stderr)
-    value=json.loads(result.stdout)
-    need(type(value) is dict and set(value)=={"native","native_count","manager","groups","histories","registry","record_count","pending","target_registered"}
-         and all(matches(HEX,value[k]) for k in ("native","manager","registry","groups"))
-         and set(value["histories"])=={"envelopes","diagnostics","resource-outcomes","resource-waiting","manager_witnesses","maintenance_policy"} and all(matches(HEX,x) for x in value["histories"].values())
-         and all(type(value[k]) is int and value[k]>=0 for k in ("native_count","record_count"))
-         and all(type(value[k]) is bool for k in ("pending","target_registered")))
-    return value
-
-
-def old_pins(p,data):
-    need(all(data[k]==p["old_"+k] for k in ("generation","revision","artifact_sha256"))
-         and all(data[k]==p[k] for k in ("manager_config","activation_digest","legacy_digest","manager_home")))
-
-
-def closed_state(route,root,lock,stable,login,home,p,progress):
-    import resource_package as pkg
-    old=home/".local/admission-versions"/p["old_generation"]
-    new=home/".local/admission-versions"/progress["new_generation"]
-    original=bytes.fromhex(progress["old_selector_hex"]);need(sha(original)==p["selector_sha256"])
-    prior=pkg.strict_json(original);old_pins(p,prior)
-    closed={**prior,"state":"CLOSED"};need(prior["state"]=="PROTECTED_ACTIVE" and closed["lock"]==[lock.st_dev,lock.st_ino]
-        and private_file(root/"selector.json")==canonical(closed))
-    route.frozen_view(root,login,closed)
-    old_manifest=pkg.verify_generation(old);new_manifest=pkg.verify_generation(new)
-    need(old_manifest["version"]==pkg.PREVIOUS_VERSION and old_manifest["artifact_sha256"]==p["old_artifact_sha256"]
-         and old_manifest["revision"]==p["old_revision"] and "resource-migration-route" in old_manifest["files"]
-         and new_manifest["version"]==pkg.VERSION and new_manifest["artifact_sha256"]==p["new_artifact_sha256"]
-         and new_manifest["revision"]==p["new_revision"])
-    active={**closed,"state":"PROTECTED_ACTIVE","generation":new.name,"revision":p["new_revision"],"artifact_sha256":p["new_artifact_sha256"]}
-    route.verify_manager(home,new,active)
-    _,links=actor_files(login,p,old,new,updated=True);need(links==progress["shim_links"])
-    stable();return old,new,active
-
-
-def manage(home,artifact,artifact_sha256,revision,plan_path,plan_sha,phase,confirm_recover=False):
-    import resource_package as pkg
-    import resource_migration_route as route
-    need(matches(HEX,plan_sha) and phase in ("switch","recover","finalize"))
-    login=route.login_home();need(Path.home()==login and home.resolve()==home and home!=login)
-    p=load_plan(plan_path,plan_sha,login,home)
-    local=home/".local";packages=local/"admission-versions";pkg.private_dir(packages,0o700)
-    with exclusive(route,login) as (root,lock,stable,fd):
-        progress_path=root/PROGRESS
-        package_fd=os.open(packages,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-        try:
-            fcntl.flock(package_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            def record(progress):replace_file(progress_path,canonical(progress),0o600)
-            if phase=="switch":
-                need(not os.path.lexists(local/".package-switch-pending")
-                     and not any(n.startswith((".switch-",".compatible-link-")) for n in os.listdir(local))
-                     and not any(n.startswith(".pending-") for n in os.listdir(packages)))
-                need(not confirm_recover and not os.path.lexists(progress_path) and artifact is not None and
-                     artifact_sha256==p["new_artifact_sha256"] and revision==p["new_revision"])
-                raw,selected,manager,old=route.read_active(root,lock,login)
-                need(manager==home and sha(raw)==p["selector_sha256"]);old_pins(p,selected)
-                manifest=pkg.verify_generation(old)
-                need(manifest["version"]==pkg.PREVIOUS_VERSION and "resource-migration-route" in manifest["files"])
-                view,_=route.frozen_view(root,login,selected)
-                if p["pending"] is not None:need(not any(r.request_id==p["pending"]["request_id"] for r in view.registry.records))
-                # Only prepare the exact new immutable generation; the
-                # ordinary protected-state upgrade/rollback stays denied.
-                raw_artifact=private_file(artifact,pkg.MAX_ARCHIVE,0o400)
-                meta,_=pkg.parse_artifact(raw_artifact,artifact_sha256,revision);need(meta["version"]==pkg.VERSION)
-                new=packages/uuid.uuid4().hex;staging=packages/(".pending-"+new.name);staging.mkdir(mode=0o700)
-                pkg.populate(staging,raw_artifact,artifact_sha256,revision);pkg.package_selfcheck(staging,home)
-                pkg.publish_generation(package_fd,staging,new,artifact_sha256,revision)
-                verified=pkg.verify_generation(new)
-                need(verified["version"]==pkg.VERSION and verified["artifact_sha256"]==artifact_sha256 and verified["revision"]==revision)
-                helper=new/"resource_registration_recovery.py"
-                with manager_fence(home) as (check,gate_fd,controller_fd):
-                    actor_state(login,p,old,False);actors,links=actor_files(login,p,old,new)
-                    before=observe(route,home,old,helper,p["pending"],None,root,fd,gate_fd,controller_fd)
-                    check();stable();route.verify_manager(home,old,selected)
-                    need(private_file(root/"selector.json")==raw and load_plan(plan_path,plan_sha,login,home)==p)
-                    actor_state(login,p,old,False)
-                    closed={**selected,"state":"CLOSED"}
-                    # No changed link/actor before durable CLOSED.
-                    replace_file(root/"selector.json",canonical(closed),0o600)
-                    need(private_file(root/"selector.json")==canonical(closed))
-                    progress={"schema":1,"plan_sha256":plan_sha,"phase":"CLOSED","new_generation":new.name,
-                              "old_selector_hex":raw.hex(),"before":before,"shim_links":links}
-                    record(progress)
-                    temp=local/(".compatible-link-"+uuid.uuid4().hex)
-                    temp.symlink_to(new.relative_to(local));temp.replace(local/"bin");pkg.sync_dir(local)
-                    need((local/"bin").resolve()==new)
-                    progress["phase"]="BIN_SWITCHED";record(progress)
-                    for path,(original,replacement,mode,identity) in actors.items():
-                        need(private_file(path,mode=mode)==original and pin(path.lstat())==identity)
-                        replace_file(path,replacement,mode)
-                        need(private_file(path,mode=mode)==replacement)
-                    progress["phase"]="ACTORS_REPINNED";record(progress)
-                    _,verified,_=closed_state(route,root,lock,stable,login,home,p,progress)
-                    need(observe(route,home,verified,helper,p["pending"],None,root,fd,gate_fd,controller_fd)==before);check()
-                    progress["phase"]="READY_CLOSED";record(progress)
-                    print("READY_CLOSED; no daemon or payload action")
-                return
-            need(artifact is None and artifact_sha256 is None and revision is None)
-            progress=pkg.strict_json(private_file(progress_path,128*1024))
-            need(type(progress) is dict and set(progress) in ({"schema","plan_sha256","phase","new_generation","old_selector_hex","before","shim_links"},
-                 {"schema","plan_sha256","phase","new_generation","old_selector_hex","before","shim_links","recovered"})
-                 and progress.get("schema")==1 and progress.get("plan_sha256")==plan_sha
-                 and progress.get("phase") in ("READY_CLOSED","RECOVERED_CLOSED") and matches(GEN,progress.get("new_generation")))
-            old,new,active=closed_state(route,root,lock,stable,login,home,p,progress)
-            helper=new/"resource_registration_recovery.py";pending=p["pending"]
-            if phase=="recover":
-                need(pending is not None and confirm_recover and progress["phase"]=="READY_CLOSED")
-                actor_state(login,p,new,False)
-                with manager_fence(home) as (check,gate_fd,controller_fd):
-                    need(observe(route,home,new,helper,pending,None,root,fd,gate_fd,controller_fd)==progress["before"])
-                # Old start/controller fences released only while EX/CLOSED;
-                # the new normal reconciliation acquires its own Gate.
-                # Mark attempt first: a lost response never auto-retries.
-                progress["phase"]="RECOVERY_IN_PROGRESS";record(progress)
-                code="import sys,runpy; from pathlib import Path; g=Path(sys.argv.pop(1)); sys.path.insert(0,str(g)); sys.argv[0]=str(g/'resource_park.py'); runpy.run_path(sys.argv[0],run_name='__main__')"
-                result=subprocess.run([str(route.fixed_python()),"-I","-B","-c",code,str(new),
-                    "reconcile-registration",pending["request_id"]],env=env_for(route,home),stdin=subprocess.DEVNULL,
-                    cwd=new,capture_output=True,pass_fds=(fd,),timeout=90)
-                need(result.returncode==0 and result.stdout==pending["task_id"].encode()+b"\n" and not result.stderr)
-                with manager_fence(home) as (check,gate_fd,controller_fd):
-                    after=observe(route,home,new,helper,None,pending["task_id"],root,fd,gate_fd,controller_fd);before=progress["before"]
-                    need(all(after[k]==before[k] for k in ("native","native_count","manager","groups","histories","registry"))
-                         and after["record_count"]==before["record_count"]+1 and not after["pending"] and after["target_registered"])
-                    progress["phase"]="RECOVERED_CLOSED";progress["recovered"]=after;record(progress)
-                print("RECOVERED_CLOSED; dispatcher remains held");return
-            need(not confirm_recover and ((pending is None and progress["phase"]=="READY_CLOSED") or
-                 (pending is not None and progress["phase"]=="RECOVERED_CLOSED")))
-            actor_state(login,p,new,True)
-            with manager_fence(home) as (check,gate_fd,controller_fd):
-                expected=progress["recovered"] if pending is not None else progress["before"]
-                need(observe(route,home,new,helper,None,pending["task_id"] if pending else None,root,fd,gate_fd,controller_fd)==expected)
-                actor_state(login,p,new,True);check()
-                _,_,verified=closed_state(route,root,lock,stable,login,home,p,progress);need(verified==active)
-                # Preserve the proof and keep the intake blocker until ACTIVE
-                # itself has been durably published and independently read back.
-                # A process death before retirement leaves FINALIZING blocked;
-                # after retirement the ACTIVE selector was already verified.
-                pkg.write_file(root/("compatible-upgrade-complete-"+new.name+".json"),canonical(progress),0o600);pkg.sync_dir(root)
-                progress={**progress,"phase":"FINALIZING"}
-                record(progress);need(private_file(progress_path)==canonical(progress))
-                closed=canonical({**pkg.strict_json(bytes.fromhex(progress["old_selector_hex"])),"state":"CLOSED"})
-                active_bytes=canonical(active)
-                try:
-                    replace_file(root/"selector.json",active_bytes,0o600)
-                    need(private_file(root/"selector.json")==active_bytes);stable();check()
-                    progress_path.unlink();pkg.sync_dir(root)
-                    need(not os.path.lexists(progress_path) and private_file(root/"selector.json")==active_bytes)
-                    stable();check()
-                except (Exception,KeyboardInterrupt):
-                    # The rename or unlink may have succeeded before failure.
-                    # Under the still-held EX fence restore and verify CLOSED;
-                    # preserve a non-resumable progress marker even if the
-                    # original blocker was already unlinked. No blind retry.
-                    try:
-                        replace_file(root/"selector.json",closed,0o600)
-                        need(private_file(root/"selector.json")==closed)
-                        progress={**progress,"phase":"FINALIZATION_HELD"}
-                        record(progress)
-                        need(private_file(progress_path)==canonical(progress));stable();check()
-                    except (Exception,KeyboardInterrupt):
-                        raise FinalizationUncertain("activation state UNKNOWN; retain operator fence and complete proof") from None
-                    raise FinalizationHeld("activation interrupted; CLOSED verified, retain progress") from None
-                print("PROTECTED_ACTIVE")
-        finally:os.close(package_fd)
+def history_maintenance(t,raw):
+    """Read only exact existing fixed maintenance completed receipts."""
+    from resource_maintenance import FixedMaintenance,STEPS,LABEL,canonical as mc
+    from resource_waiting import native_attempt
+    from resource_payload import PrivateRecords
+    root=t.rt.S/"resource-maintenance-v1";ids=set();values=[]
+    candidates={i for i,r in raw["tasks"].items() if r.get("label")==LABEL}
+    if not os.path.lexists(root):
+        need(not candidates);return ids,sha(b"absent")
+    maintenance=FixedMaintenance(t.rt,t)
+    with PrivateRecords(root)._directory() as fd:names=set(os.listdir(fd))
+    need({"policy.py","policy.json"}<=names)
+    for name in ("policy.py","policy.json"):
+        values.append((name,sha(private_file(root/name,256*1024))))
+    for name in sorted(names-{"policy.py","policy.json"}):
+        need(name=="current" or re.fullmatch(r"completed-[0-9a-f]{32}",name))
+        maintenance.current=root/name
+        need(maintenance.stages()==len(STEPS))
+        token=maintenance.reserved();ident,created=maintenance.bound(token)
+        need(name in ("current","completed-"+token) and ident not in ids)
+        row=maintenance.row(raw["tasks"],token,ident,created)
+        claim,result=maintenance.read("claimed"),maintenance.read("result");code=result.get("code")
+        need(maintenance.read("returned")=={"queued":True} and type(claim) is dict and set(claim)=={"attempt"}
+             and result=={**claim,"code":code} and type(code) is int and 0<=code<=255
+             and tuple(claim["attempt"])==native_attempt(row["status"]) and set(row["status"])=={"Done"}
+             and row["status"]["Done"]["result"]==("Success" if code==0 else {"Failed":code}))
+        ids.add(ident)
+        values.extend((name+"/"+step,sha(private_file(root/name/step,4096))) for step in STEPS)
+    need(ids==candidates and maintenance.policy()==(maintenance.pin,maintenance.program))
+    return ids,sha(canonical(values))
 
 
 if __name__=="__main__":
-    try:
-        need(sys.argv[1:2]==["--probe"] and len(sys.argv)==7 and sys.flags.isolated and sys.dont_write_bytecode)
-        probe(sys.argv[2:])
-    except (Exception,KeyboardInterrupt):
-        print("HOLD: compatible update observation unavailable",file=sys.stderr);raise SystemExit(75)
+    print("HOLD: compatible update observation unavailable",file=sys.stderr)
+    raise SystemExit(75)

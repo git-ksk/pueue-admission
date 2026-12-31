@@ -85,6 +85,32 @@ def task_info(t):
 def task_slot(info):
  return 'extra' if info[0]=='parallel' else 'v2-'+info[1]
 
+def parked_registry_root():
+ # Legacy/source observers retain the original runtime-configured path.
+ # Active history observers must use the exact authenticated shadow writer
+ # path, never an import-time global alone or an old-directory fallback.
+ transport=rt.SOURCE_DELIVERY
+ history=getattr(transport,'history_runtime',None)
+ expected=getattr(transport,'_history_invocation',False)
+ if history is None:
+  if expected is not False:raise rt.Deferred('parked history observation unavailable')
+  return rt.S/'resource-parked'
+ if expected is not True or getattr(history,'transport',None) is not transport:
+  raise rt.Deferred('parked history observation unavailable')
+ import resource_park as park
+ root=history.registry
+ if not isinstance(root,pathlib.Path) or not root.is_absolute() or root!=park.ROOT:
+  raise rt.Deferred('parked history observation unavailable')
+ # Reauthenticate the bounded root and physical directory pins before
+ # reading any parked record; no HOT/cold payload traversal. The snapshot
+ # remains read-only/non-atomic, as before.
+ history.read_root()
+ if (rt.SOURCE_DELIVERY is not transport or transport.history_runtime is not history
+     or getattr(transport,'_history_invocation',False) is not True
+     or history.registry!=root or park.ROOT!=root):
+  raise rt.Deferred('parked history observation unavailable')
+ return root
+
 def observe(s,now,read=record,*,digest=None):
  rows=[];warnings=[];leases={};receipts={};parked={};infos={};running_names=set();running_ids=set()
  queue_observed=s is not None
@@ -95,6 +121,7 @@ def observe(s,now,read=record,*,digest=None):
   try:return read(p)
   except (OSError,ValueError,TypeError,RecursionError):warnings.append({'id':i,'code':'OBSERVATION_UNAVAILABLE'});return None
  tasks={str(i):t for i,t in s['tasks'].items()}
+ registry_root=parked_registry_root() if any('Stashed' in t['status'] for t in tasks.values()) else None
  for i,t in tasks.items():
   if not any(k in t['status'] for k in ('Running','Queued','Paused','Stashed')):continue
   info=task_info(t);infos[i]=info
@@ -107,7 +134,7 @@ def observe(s,now,read=record,*,digest=None):
      running_names.add(path.name);running_ids.add(i)
    if matches(w,i,t) and w.get('token')==info[1]:receipts[i]=w
   if 'Stashed' in t['status']:
-   p=get(rt.S/'resource-parked'/(i+'.json'),i)
+   p=get(registry_root/(i+'.json'),i)
    if p and p.get('id')==i and p.get('phase')=='parked' and info and p.get('token')==info[1]:
     from resource_dispatch import eligible_record
     if eligible_record(p,t,digest=digest):parked[i]=p
@@ -206,14 +233,16 @@ _StatusExpired=rt.ObservationExpired
 def _status_alarm_owner():return rt.observation_alarm_owner()
 def status_observation_budget(deadline):return rt.observation_budget(deadline,clock=time)
 
-def protected_status_snapshot(transport,*,pending_diagnostic=False):
+def protected_status_snapshot(transport,*,pending_diagnostic=False,requested=None):
  # Count the existing bounded SH wait toward the overall budget, but
  # arm only after lock ownership and disarm before the gate releases it.
  deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
  _status_alarm_owner()
  with task_observation_gate() as gate:
   with status_observation_budget(deadline):
-   captured=transport.capture_status(gate,deadline,pending_diagnostic=True) if pending_diagnostic else transport.capture_status(gate,deadline)
+   if requested is not None:
+    captured=transport.capture_status(gate,deadline,pending_diagnostic=pending_diagnostic,requested=requested)
+   else:captured=transport.capture_status(gate,deadline,pending_diagnostic=True) if pending_diagnostic else transport.capture_status(gate,deadline)
  if time.monotonic()>=deadline:raise _StatusExpired
  return captured
 
@@ -256,7 +285,9 @@ def batch_payload_observations(ids):
  from resource_delivery import NativeDelivery
  transport=rt.SOURCE_DELIVERY
  if not isinstance(transport,NativeDelivery):raise rt.Deferred('protected batch observation unavailable')
- snapshot,digest=protected_status_snapshot(transport)
+ if getattr(transport,'history_runtime',None) is not None:
+  snapshot,digest,cold=protected_status_snapshot(transport,requested=ids)
+ else:snapshot,digest=protected_status_snapshot(transport);cold={}
  # The shared gate and key/custody view have closed. Keep the one verified
  # queue projection, index the native identities once, and independently
  # read only each requested attempt's evidence. These records can change.
@@ -265,6 +296,8 @@ def batch_payload_observations(ids):
  if not callable(digest):raise ValueError('invalid protected batch snapshot')
  receipts=[]
  for ident in ids:
+  if ident in cold:
+   receipts.append(cold[ident]);continue
   row=tasks.get(ident);info=infos.get(ident)
   if (row is None or info is None or not row.get('_protected_delivery')
       or row.get('_protected_delivery')!=info[1] or row.get('_source_opaque')!=info[1]):
@@ -279,7 +312,30 @@ def batch_payload_observations(ids):
  return {'schema_version':1,'observed_at':observed_at,'consistency':BATCH_CONSISTENCY,
          'payload_observations':receipts}
 
+def request_observation(request):
+ if not rt.INSTALLED:raise ValueError("installed observer required")
+ rt.activate_protected_fixture_observer()
+ deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
+ _status_alarm_owner()
+ with task_observation_gate() as gate:
+  with status_observation_budget(deadline):
+   result,ident,state=rt.SOURCE_DELIVERY.observe_request(gate,deadline,request)
+   value={"lookup":result}
+   if ident is not None:
+    receipt=payload_observation(state,ident,index=payload_identity_index(state))
+    if receipt["pueue_state"] is None:raise ValueError("unverified receipt")
+    value["payload_observation"]=receipt
+ if time.monotonic()>=deadline:raise _StatusExpired
+ return value
+
 def main():
+ if sys.argv[1:3]==["--json","--request-id"]:
+  try:
+   if len(sys.argv)!=4:raise ValueError()
+   data=request_observation(sys.argv[3])
+  except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError,RecursionError,RuntimeError,OverflowError,subprocess.SubprocessError,rt.Deferred,_StatusExpired):
+   print("HOLD: request observation unavailable",file=sys.stderr);return 75
+  print(json.dumps(data,separators=(",",":")));return 0
  ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--json',action='store_true')
  choice=ap.add_mutually_exclusive_group();choice.add_argument('--task',help='observe one v2 task payload exit and cleanup fence')
  choice.add_argument('--tasks',nargs='+',action='append',help='observe 1 to 10 distinct protected native task IDs (JSON only)')
@@ -293,10 +349,18 @@ def main():
  if a.task is not None:
   import resource_waiting as outcome
   if not outcome.TASK.fullmatch(a.task):ap.error('expected a native numeric task ID')
- try:snapshot,digest=status_snapshot(a.task);data=observe(snapshot,now,digest=digest)
+ cold={}
+ try:
+  if a.task is not None:
+   rt.activate_protected_fixture_observer();transport=rt.SOURCE_DELIVERY
+   if getattr(transport,'history_runtime',None) is not None:
+    snapshot,digest,cold=protected_status_snapshot(transport,requested=[a.task],pending_diagnostic=True)
+   else:snapshot,digest=status_snapshot(a.task)
+  else:snapshot,digest=status_snapshot(a.task)
+  data=observe(snapshot,now,digest=digest)
  except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,RuntimeError,OverflowError,subprocess.SubprocessError,rt.Deferred,_StatusExpired):
-  snapshot=None;data=observe(None,now)
- if a.task is not None:data['payload_observation']=payload_observation(snapshot,a.task)
+  snapshot=None;cold={};data=observe(None,now)
+ if a.task is not None:data['payload_observation']=cold.get(a.task) or payload_observation(snapshot,a.task)
  recovery=data['recovery'];exit_code=int('unavailable' in (recovery['queue_observation'],recovery['state_observation']))
  if a.json:print(json.dumps(data,ensure_ascii=False,indent=2));return exit_code
  print('RESOURCE STATUS | '+data['observed_at']+' | read-only snapshot')

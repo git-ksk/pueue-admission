@@ -15,6 +15,22 @@ import test_dispatch
 
 
 class Release(unittest.TestCase):
+    def test_clean_install_is_bound_to_a_new_instance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            old=root/"old";new=root/"new"
+            install.manage("install",old)
+            before=tuple(sorted(old.rglob("*")))
+            for target,confirmation in ((old,old),(old/"child",old/"child"),(new,old),(new,None)):
+                with self.subTest(target=target,confirmation=confirmation), \
+                     patch.object(install.pkg,"target_ok",side_effect=AssertionError("read artifact")), \
+                     self.assertRaises((ValueError,FileExistsError)):
+                    install.manage("initialize",target,artifact=root/"unused",confirm_instance=confirmation)
+            with self.assertRaises(ValueError):
+                install.manage("upgrade-protected-compatible",old)
+            self.assertFalse(new.exists())
+            self.assertEqual(tuple(sorted(old.rglob("*"))),before)
+
     def test_offline_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve() / "private"
@@ -101,6 +117,112 @@ class Release(unittest.TestCase):
                 self.assertNotIn(key,[call.args[0] for call in read.call_args_list])
             key.chmod(0o640)
             self.assertEqual(install.custody_status(home),"FILE_METADATA_HELD")
+
+    def test_doctor_fresh_custody_metadata_and_denials(self):
+        import copy
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            home=Path(directory).resolve()/"private";install.manage("install",home)
+            state=home/".local/state";root=state/"resource-protected-v1"
+            root.mkdir(mode=0o700);cust=root/"custody";cust.mkdir(mode=0o700)
+            key=cust/"keys-v1.json";marker=state/"resource-protected-delivery-v1.json"
+            intent=state/"resource-history-fresh-required-v1.json"
+            mode=state/"resource-history-active-v1.json";required=home/".local/resource-history-required-v1.json"
+            active={"version":install.pkg.VERSION,"revision":"e"*40,"artifact_sha256":"f"*64}
+            base={"schema":3,"provider":"file","deployment":"a"*32,
+                  "manager_config":"b"*64,"queue_config":"c"*64,"key_file_sha256":"d"*64,
+                  "state":"PROTECTED_ACTIVE","mode":"fresh-private"}
+            closed={"schema":1,"mode":"fresh-private","state":"CLOSED",
+                    "revision":active["revision"],"artifact_sha256":active["artifact_sha256"],
+                    "manager_config":base["manager_config"],"deployment":base["deployment"],
+                    "queue_config":base["queue_config"],"enable_dispatch":False}
+            def put(path,value):
+                if os.path.lexists(path):path.unlink()
+                raw=json.dumps(value,sort_keys=True).encode();path.write_bytes(raw);path.chmod(0o600)
+                return hashlib.sha256(raw).hexdigest()
+            def fresh():
+                key.write_bytes(b"synthetic never read");key.chmod(0o600)
+                history={"epoch":"1"*32,"manifest":"2"*64};closed_sha=put(intent,closed)
+                mode_fields={**history,"origin":{"kind":"fresh-private","closed_sha256":closed_sha},
+                             "manager_config":base["manager_config"],"endpoint_config":base["queue_config"]}
+                history["marker_sha256"]=put(mode,{"data":mode_fields,"tag":"3"*64})
+                data={**base,"closed_sha256":closed_sha,"history":history}
+                activation_sha=put(marker,data)
+                put(required,{"data":{**history,"kind":"fresh-private","activation_sha256":activation_sha},"tag":"4"*64})
+                return data
+            def held():
+                self.assertTrue(install.custody_status(home,active).endswith("HELD"))
+            valid=fresh();paths=(key,marker,intent,mode,required)
+            before={path:(path.stat().st_mtime_ns,path.read_bytes()) for path in paths}
+            path_open=Path.open;os_open=os.open
+            def no_key_path(path,*args,**kwargs):
+                self.assertNotEqual(path,key);return path_open(path,*args,**kwargs)
+            def no_key_fd(path,*args,**kwargs):
+                self.assertNotEqual(path,key);self.assertNotEqual(path,str(key));return os_open(path,*args,**kwargs)
+            with patch.object(install.pkg,"private_file",wraps=install.pkg.private_file) as read, \
+                 patch.object(Path,"open",autospec=True,side_effect=no_key_path), \
+                 patch.object(os,"open",side_effect=no_key_fd):
+                self.assertEqual(install.custody_status(home,active),"FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED")
+                self.assertEqual({call.args[0] for call in read.call_args_list},{marker,intent,mode,required})
+            self.assertEqual(before,{path:(path.stat().st_mtime_ns,path.read_bytes()) for path in paths})
+            self.assertTrue(install.custody_status(home).endswith("HELD"))
+            self.assertTrue(install.custody_status(home,{**active,"revision":"8"*40}).endswith("HELD"))
+            self.assertTrue(install.custody_status(home,{**active,"version":"0.1.5"}).endswith("HELD"))
+            for name,change in (("unknown",lambda d:d.update(schema=4)),("bool",lambda d:d.update(schema=True)),
+                ("missing",lambda d:d.pop("history")),("extra",lambda d:d.update(extra=True)),
+                ("provider",lambda d:d.update(provider="other")),("zero",lambda d:d.update(deployment="0"*32)),
+                ("hash",lambda d:d.update(manager_config="G"*64)),("type",lambda d:d.update(queue_config=[])),
+                ("state",lambda d:d.update(state="CLOSED")),("mode",lambda d:d.update(mode="legacy")),
+                ("history-type",lambda d:d.update(history=[])),("history-missing",lambda d:d["history"].pop("manifest")),
+                ("history-drift",lambda d:d["history"].update(epoch="9"*32)),
+                ("history-hex",lambda d:d["history"].update(marker_sha256="x"*64))):
+                with self.subTest(marker=name):
+                    data=fresh();change(data);put(marker,data);held()
+            for name,change in (("schema",lambda d:d.update(schema=True)),("state",lambda d:d.update(state="PROTECTED_ACTIVE")),
+                ("type",lambda d:d.update(enable_dispatch=1)),("missing",lambda d:d.pop("enable_dispatch")),
+                ("extra",lambda d:d.update(extra=False)),("deployment",lambda d:d.update(deployment="8"*32)),
+                ("queue",lambda d:d.update(queue_config="8"*64)),("config",lambda d:d.update(manager_config="8"*64)),
+                ("revision",lambda d:d.update(revision="8"*40)),("artifact",lambda d:d.update(artifact_sha256="8"*64))):
+                with self.subTest(intent=name):
+                    data=fresh();changed=copy.deepcopy(closed);change(changed)
+                    data["closed_sha256"]=put(intent,changed);activation_sha=put(marker,data)
+                    put(required,{"data":{**data["history"],"kind":"fresh-private","activation_sha256":activation_sha},"tag":"4"*64});held()
+            for name,change in (("origin",lambda d:d.update(origin={"kind":"legacy"})),
+                ("manager",lambda d:d.update(manager_config="8"*64)),
+                ("endpoint",lambda d:d.update(endpoint_config="8"*64))):
+                with self.subTest(history_mode=name):
+                    data=fresh();v=json.loads(mode.read_bytes());change(v["data"])
+                    data["history"]["marker_sha256"]=put(mode,v);activation_sha=put(marker,data)
+                    put(required,{"data":{**data["history"],"kind":"fresh-private","activation_sha256":activation_sha},"tag":"4"*64});held()
+            for path in (marker,intent,mode,required,key):
+                for defect in ("missing","mode","symlink","hardlink","malformed"):
+                    if path==key and defect=="malformed":continue  # key bytes must not be read
+                    with self.subTest(path=path.name,defect=defect):
+                        fresh();peer=home/"peer"
+                        if defect=="missing":path.unlink()
+                        elif defect=="mode":path.chmod(0o640)
+                        elif defect=="malformed":path.write_bytes(b"not json")
+                        else:
+                            if defect=="symlink":path.rename(peer);path.symlink_to(peer)
+                            else:os.link(path,peer)
+                        try:held()
+                        finally:
+                            if os.path.lexists(path):path.unlink()
+                            if os.path.lexists(peer):peer.unlink()
+            for folder in (state,root,cust):
+                fresh();folder.chmod(0o750)
+                try:held()
+                finally:folder.chmod(0o700)
+                peer=folder.with_name(folder.name+"-peer");folder.rename(peer);folder.symlink_to(peer,target_is_directory=True)
+                try:held()
+                finally:folder.unlink();peer.rename(folder)
+            fresh()
+            with patch.object(install.os,"geteuid",return_value=-1):held()
+            marker.unlink();key.unlink()
+            self.assertEqual(install.custody_status(home,active),"PARTIAL_HELD")
+            for path in (intent,mode,required):path.unlink()
+            self.assertEqual(install.custody_status(home,active),"PREPARED_INACTIVE")
 
     def test_installed_runtime_requires_active_private_namespace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -219,7 +341,10 @@ class Release(unittest.TestCase):
         import resource_package as pkg
         required={"resource_file_custody.py","resource-protected-setup","resource_owned_helper.py","resource-owned-helper",
                   "disk-maintenance","resource_maintenance.py","resource-migration-route","resource_migration_route.py","resource_legacy_routing.py",
-                  "resource_compatible_upgrade.py","resource_registration_recovery.py"}
+                  "resource_compatible_upgrade.py","resource_registration_recovery.py",
+                  "resource_history_index.py","resource_history_lookup.py","resource_history_cold.py",
+                  "resource_history_runtime.py","resource_history_projection.py","resource_history_retirement.py",
+                  "resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py"}
         self.assertTrue(required<=set(pkg.SOURCE_FILES))
         self.assertFalse(any(n.startswith("native/") or n=="resource_keychain.py" for n in pkg.SOURCE_FILES))
         sources={n:("synthetic "+n).encode() for n in pkg.SOURCE_FILES}
@@ -261,7 +386,10 @@ class Release(unittest.TestCase):
             additions=set(pkg.SOURCE_FILES)-set(pkg.RELEASED_SOURCE_FILES)
             self.assertEqual(additions,{"disk-maintenance","resource_maintenance.py","resource-migration-route",
                                         "resource_migration_route.py","resource_legacy_routing.py",
-                                        "resource_compatible_upgrade.py","resource_registration_recovery.py"})
+                                        "resource_compatible_upgrade.py","resource_registration_recovery.py","resource_history_index.py",
+                                        "resource_history_lookup.py","resource_history_cold.py","resource_history_runtime.py",
+                                        "resource_history_projection.py","resource_history_retirement.py",
+                  "resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py"})
             self.assertFalse(additions.intersection(old_result))
             migrated={n:sources[n] for n in pkg.PREVIOUS_ROUTE_SOURCE_FILES}
             migrated_meta={**metadata,"version":pkg.LEGACY_VERSION,"source":pkg.source_record(migrated)}
@@ -274,26 +402,23 @@ class Release(unittest.TestCase):
             # The complete v0.1.2 through v0.1.5 inventories have the same
             # filenames, but each package retains its externally pinned
             # artifact digest, source revision and declared exact version.
-            full_previous={**metadata,"version":pkg.PREVIOUS_VERSION}
-            prev_full=archive({**entries,"package.json":pkg.canonical(full_previous)})
-            prev_meta,prev_files=pkg.parse_artifact(prev_full,pkg.digest(prev_full),revision)
-            self.assertEqual(prev_meta["version"],"0.1.4")
-            self.assertEqual(prev_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES}, "release.zip":prev_full})
-            historical=archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.HISTORICAL_FULL_VERSION})})
-            historic_meta,historic_files=pkg.parse_artifact(historical,pkg.digest(historical),revision)
-            self.assertEqual(historic_meta["version"],"0.1.2")
-            self.assertEqual(historic_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES},"release.zip":historical})
-            historical_previous=archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.HISTORICAL_PREVIOUS_VERSION})})
-            old_meta,old_files=pkg.parse_artifact(historical_previous,pkg.digest(historical_previous),revision)
-            self.assertEqual(old_meta["version"],"0.1.3")
-            self.assertEqual(old_files,{**{n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES},"release.zip":historical_previous})
+            previous_sources={n:sources[n] for n in pkg.PREVIOUS_SOURCE_FILES}
+            previous_full_entries={**{"source/"+n:v for n,v in previous_sources.items()},
+                                   **{"wheels/"+n:b"synthetic wheel" for n in pkg.WHEELS}}
+            for version in (pkg.PREVIOUS_VERSION,pkg.HISTORICAL_UPGRADE_VERSION,
+                            pkg.HISTORICAL_PREVIOUS_VERSION,pkg.HISTORICAL_FULL_VERSION):
+                previous_meta={**metadata,"version":version,"source":pkg.source_record(previous_sources)}
+                previous_archive=archive({**previous_full_entries,"package.json":pkg.canonical(previous_meta)})
+                result_meta,result_files=pkg.parse_artifact(previous_archive,pkg.digest(previous_archive),revision)
+                self.assertEqual(result_meta["version"],version)
+                self.assertEqual(result_files,{**previous_sources,"release.zip":previous_archive})
             # Legacy-only inventories cannot claim a modern version;
             # full modern inventory cannot claim the legacy version, nor
             # can any inventory authorize an unknown version.
             for wrong in (archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.VERSION})}),
                           archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.PREVIOUS_VERSION})}),
                           archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.LEGACY_VERSION})}),
-                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"0.1.6"})})):
+                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"0.1.7"})})):
                 with self.assertRaises(ValueError):pkg.parse_artifact(wrong,pkg.digest(wrong),revision)
             # Even a self-consistent manifest may not authorize a partially
             # shipped migration capability, including a maintenance-only or

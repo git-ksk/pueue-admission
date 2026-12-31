@@ -18,6 +18,10 @@ import resource_package as pkg
 SOURCE = Path(__file__).resolve().parent
 COMMANDS = ("resource-submit", "resource-status", "resource-guard",
             "resource-telemetry", "resource-parallel")
+FRESH_INTENT="resource-history-fresh-required-v1.json"
+_HEX32=re.compile(r"[0-9a-f]{32}",re.ASCII)
+_HEX40=re.compile(r"[0-9a-f]{40}",re.ASCII)
+_HEX64=re.compile(r"[0-9a-f]{64}",re.ASCII)
 
 
 LEGACY_MODULES = ("resource_admission.py", "resource_cloud_run.py", "resource_config.py",
@@ -223,21 +227,71 @@ def finish_package_switch(local,pending,expected):
         raise ValueError("switch marker durability uncertain; inspect offline") from None
 
 
-def custody_status(home):
+def custody_status(home, active=None):
     """Metadata-only doctor report. Never open key bytes or a native client."""
     state=home/".local/state";root=state/"resource-protected-v1"
-    marker=state/"resource-protected-delivery-v1.json"
-    if not os.path.lexists(marker) and not os.path.lexists(root):return "NOT_PREPARED"
+    marker=state/"resource-protected-delivery-v1.json";intent=state/FRESH_INTENT
+    mode=state/"resource-history-active-v1.json";required=home/".local/resource-history-required-v1.json"
+    if not any(os.path.lexists(p) for p in (marker,root,intent,mode,required)):return "NOT_PREPARED"
     try:
-        pkg.private_dir(root,0o700)
         key=root/"custody"/"keys-v1.json"
-        pkg.private_dir(key.parent,0o700)
+        for path in (home,home/".local",state,root,key.parent):
+            if path.resolve(strict=True)!=path:return "UNAVAILABLE_HELD"
+            pkg.private_dir(path,0o700)
         if not os.path.lexists(marker):
-            return "PREPARED_INACTIVE" if (not os.path.lexists(key) and not os.path.lexists(root/"worker-authority.json")) else "PARTIAL_HELD"
-        data=pkg.strict_json(pkg.private_file(marker,4096,0o600))
-        if (type(data) is not dict or type(data.get("schema")) is not int or data["schema"]!=2
-                or data.get("provider")!="file" or set(data)!={"schema","provider","deployment","manager_config","queue_config","key_file_sha256"}):
+            partial=any(os.path.lexists(p) for p in (key,root/"worker-authority.json",intent,mode,required))
+            return "PARTIAL_HELD" if partial else "PREPARED_INACTIVE"
+        marker_raw=pkg.private_file(marker,4096,0o600);data=pkg.strict_json(marker_raw)
+        base={"schema","provider","deployment","manager_config","queue_config","key_file_sha256"}
+        fresh={"state","mode","closed_sha256","history"}
+        if (type(data) is not dict or type(data.get("schema")) is not int
+                or data["schema"] not in (2,3) or data.get("provider")!="file"
+                or set(data)!=(base|fresh if data["schema"]==3 else base)
+                or any(type(data[k]) is not str or not pattern.fullmatch(data[k])
+                       for k,pattern in (("deployment",_HEX32),("manager_config",_HEX64),
+                                         ("queue_config",_HEX64),("key_file_sha256",_HEX64)))
+                or data["deployment"]=="0"*32):
             return "OLD_OR_UNKNOWN_PROVIDER_HELD"
+        if data["schema"]==3:
+            value=data["history"]
+            if (data["state"]!="PROTECTED_ACTIVE" or data["mode"]!="fresh-private"
+                    or type(data["closed_sha256"]) is not str or not _HEX64.fullmatch(data["closed_sha256"])
+                    or type(value) is not dict or set(value)!={"epoch","manifest","marker_sha256"}
+                    or not all(type(value[k]) is str and pattern.fullmatch(value[k])
+                               for k,pattern in (("epoch",_HEX32),("manifest",_HEX64),
+                                                 ("marker_sha256",_HEX64)))):
+                return "OLD_OR_UNKNOWN_PROVIDER_HELD"
+            raw=pkg.private_file(intent,4096,0o600);closed=pkg.strict_json(raw)
+            if (hashlib.sha256(raw).hexdigest()!=data["closed_sha256"]
+                    or type(closed) is not dict
+                    or set(closed)!={"schema","mode","state","revision","artifact_sha256","manager_config","deployment","queue_config","enable_dispatch"}
+                    or type(closed["schema"]) is not int or closed["schema"]!=1
+                    or closed["mode"]!="fresh-private" or closed["state"]!="CLOSED"
+                    or type(closed["revision"]) is not str or not _HEX40.fullmatch(closed["revision"])
+                    or type(closed["artifact_sha256"]) is not str or not _HEX64.fullmatch(closed["artifact_sha256"])
+                    or any(type(closed[k]) is not str or closed[k]!=data[k]
+                           for k in ("manager_config","deployment","queue_config"))
+                    or type(closed["enable_dispatch"]) is not bool
+                    or type(active) is not dict or active.get("version")!=pkg.VERSION
+                    or any(closed[k]!=active.get(k) for k in ("revision","artifact_sha256"))):
+                return "OLD_OR_UNKNOWN_PROVIDER_HELD"
+            # Read only the bounded metadata witnesses, not their authentication
+            # keys, history payloads or queue. Runtime validation is still required.
+            mode_raw=pkg.private_file(mode,4096,0o600);mode_data=pkg.strict_json(mode_raw)
+            witness=pkg.strict_json(pkg.private_file(required,4096,0o600))
+            if (hashlib.sha256(mode_raw).hexdigest()!=value["marker_sha256"]
+                    or type(mode_data) is not dict or set(mode_data)!={"data","tag"}
+                    or type(mode_data["tag"]) is not str or not _HEX64.fullmatch(mode_data["tag"])
+                    or type(mode_data["data"]) is not dict
+                    or any(mode_data["data"].get(k)!=value[k] for k in ("epoch","manifest"))
+                    or mode_data["data"].get("origin")!={"kind":"fresh-private","closed_sha256":data["closed_sha256"]}
+                    or mode_data["data"].get("manager_config")!=data["manager_config"]
+                    or mode_data["data"].get("endpoint_config")!=data["queue_config"]
+                    or type(witness) is not dict or set(witness)!={"data","tag"}
+                    or type(witness["tag"]) is not str or not _HEX64.fullmatch(witness["tag"])
+                    or witness["data"]!={**value,"kind":"fresh-private","activation_sha256":hashlib.sha256(marker_raw).hexdigest()}):
+                return "OLD_OR_UNKNOWN_PROVIDER_HELD"
+        elif any(os.path.lexists(p) for p in (intent,mode,required)):return "OLD_OR_UNKNOWN_PROVIDER_HELD"
         st=key.lstat()
         if (key.resolve()!=key or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1
                 or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o600):return "FILE_METADATA_HELD"
@@ -246,25 +300,33 @@ def custody_status(home):
 
 
 def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None,
-           compatible_plan=None,compatible_plan_sha=None,compatible_phase=None,confirm_recover=False):
-    if action=="upgrade-protected-compatible":
-        from resource_compatible_upgrade import manage as update, FinalizationHeld, FinalizationUncertain
-        if generation is not None or compatible_plan is None or compatible_plan_sha is None or compatible_phase is None:
-            raise ValueError("explicit compatible update plan, external checksum and phase required")
-        try:return update(home,artifact,artifact_sha256,revision,compatible_plan,compatible_plan_sha,compatible_phase,confirm_recover)
-        except (FinalizationHeld,FinalizationUncertain):raise
-        except (Exception,KeyboardInterrupt):raise ValueError("compatible protected update held; inspect selector and progress") from None
-    if any(x is not None for x in (compatible_plan,compatible_plan_sha,compatible_phase)) or confirm_recover:
-        raise ValueError("compatible update options require explicit compatible update")
+           confirm_instance=None):
+    if action not in ("initialize","install","doctor","upgrade","rollback","uninstall"):
+        raise ValueError("unsupported action; v0.1.6 requires a clean install")
+    if action=="initialize":
+        if confirm_instance!=home or generation is not None or artifact is None:
+            raise ValueError("confirm the exact new instance and supply the release artifact")
+        action="install"
+    elif confirm_instance is not None:
+        raise ValueError("instance confirmation only applies to initialize")
     if not home.is_absolute() or home.resolve() != home or home == Path.home().resolve():
         raise ValueError("use a separate absolute canonical HOME")
+    if action=="install":
+        if os.path.lexists(home):
+            raise FileExistsError("manager HOME exists; preserve it and choose a new instance")
+        for parent in home.parents:
+            if ((parent/".local/admission-versions").exists() or
+                    (parent/".local/state/resource-protected-v1").exists()):
+                raise ValueError("do not nest a new instance inside an existing manager")
     # Verify external provenance before creating any target namespace.
     if artifact is not None:
         if action not in ("install","upgrade") or artifact_sha256 is None or revision is None:
             raise ValueError("artifact, external checksum and exact revision required")
         pkg.target_ok()
         raw=pkg.private_file(artifact,pkg.MAX_ARCHIVE)
-        pkg.parse_artifact(raw,artifact_sha256,revision)
+        manifest,_=pkg.parse_artifact(raw,artifact_sha256,revision)
+        if manifest["version"]!=pkg.VERSION or action!="install":
+            raise ValueError("v0.1.6 requires its own artifact and a new, absent manager HOME")
     elif artifact_sha256 is not None or revision is not None:
         raise ValueError("artifact required with provenance")
     else:raw=None
@@ -307,7 +369,7 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
                     print("Version",active["version"],"revision",active["revision"],"artifact SHA256",active["artifact_sha256"])
                     print(pkg.package_selfcheck(local/target,home))
                 print("Private client executable:", os.access(home / "private-client", os.X_OK))
-                print("File custody:",custody_status(home))
+                print("File custody:",custody_status(home,active))
                 print("Required: macOS arm64, Python 3.14, Pueue 4.0.5")
                 print("Observed:", platform.system(), platform.machine(), platform.python_version())
                 return
@@ -323,6 +385,8 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
             version=packages/generation
             destination=verify(version)
         else:destination=None
+        if action in ("upgrade","rollback") and (active is not None or destination is not None):
+            raise ValueError("package state cannot be reused; initialize a new manager HOME")
         affected=raw is not None or active is not None or destination is not None
         with (offline_package_guard(home) if affected and action!="install" else contextlib.nullcontext(
                 lambda: require_unprotected_switch(home/".local/state") if action!="install" else None)) as recheck:
@@ -381,27 +445,20 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["doctor", "install", "upgrade", "rollback", "uninstall", "upgrade-protected-compatible"])
+    parser.add_argument("action", choices=["doctor", "install", "upgrade", "rollback", "uninstall", "initialize"])
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--generation")
     parser.add_argument("--artifact",type=Path)
     parser.add_argument("--artifact-sha256")
     parser.add_argument("--revision")
     parser.add_argument("--confirm-offline", action="store_true")
-    parser.add_argument("--compatible-plan",type=Path)
-    parser.add_argument("--compatible-plan-sha256")
-    parser.add_argument("--compatible-phase",choices=("switch","recover","finalize"))
-    parser.add_argument("--confirm-recover",action="store_true")
+    parser.add_argument("--confirm-instance",type=Path)
     args = parser.parse_args()
     if args.action != "doctor" and not args.confirm_offline:
-        if args.action=="upgrade-protected-compatible":
-            parser.error("quiesce the exact planned host actors, preserve the daemon and pass --confirm-offline")
         parser.error("freeze producers, drain, stop the private namespace and pass --confirm-offline")
     os.umask(0o077)
     try:
         manage(args.action,args.target,args.generation,artifact=args.artifact,
-               artifact_sha256=args.artifact_sha256,revision=args.revision,
-               compatible_plan=args.compatible_plan,compatible_plan_sha=args.compatible_plan_sha256,
-               compatible_phase=args.compatible_phase,confirm_recover=args.confirm_recover)
+               artifact_sha256=args.artifact_sha256,revision=args.revision,confirm_instance=args.confirm_instance)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"Installer stopped: {exc}\n")

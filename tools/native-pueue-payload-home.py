@@ -54,11 +54,37 @@ def entry(root,*args):
     import resource_delivery as delivery
     import resource_runtime as rt
     need(rt.INSTALLED and rt.H==manager)
+    if args[:1]==("activate",):
+        # Setup takes an exclusive handoff lock when the login account has
+        # a selector. Keep it on the same synthetic account as our workers.
+        sys.argv=[str(generation/"resource-protected-setup"),*args]
+        with patch.object(protected.pwd,"getpwuid",return_value=SimpleNamespace(pw_dir=str(normal))):
+            runpy.run_path(sys.argv[0],run_name="__main__")
+        return
     original=delivery.ConfiguredEndpoint.__init__
     def fixture_prefix(self,rt,ad,queue,prefix,worker_flags=()):
         need(isinstance(self,protected.InstalledEndpoint))
         return original(self,rt,ad,queue,(PY,"-I","-B",str(HERE),"--fixture-entry",str(root)),worker_flags)
-    sys.argv=[str(manager/".local/bin/resource-submit"),*args]
+    if args[:1]==("history",):
+        import resource_history_maintenance as maintenance
+        original_tick=maintenance.tick
+        def traced_tick(t):
+            try:return original_tick(t)
+            except Exception as exc:
+                import traceback
+                # Only source locations, never native output or exception data.
+                frames=[(Path(x.filename).name,x.lineno) for x in traceback.extract_tb(exc.__traceback__)]
+                print("fixture-frames "+json.dumps(frames),file=sys.stderr)
+                raise
+        maintenance.tick=traced_tick
+        sys.argv=[str(generation/"resource-history-maintenance"),*args[1:]]
+    elif args[:1]==("lookup",):
+        sys.argv=[str(generation/"resource-status"),"--json","--request-id",args[1]]
+    elif args[:1]==("receipt",):
+        sys.argv=[str(generation/"resource-status"),"--json","--task",args[1]]
+    elif args[:1]==("revoke",):
+        sys.argv=[str(generation/"resource_park.py"),*args]
+    else:sys.argv=[str(manager/".local/bin/resource-submit"),*args]
     with patch.object(protected.pwd,"getpwuid",return_value=SimpleNamespace(pw_dir=str(normal))), \
          patch.object(delivery.ConfiguredEndpoint,"__init__",fixture_prefix):
         runpy.run_path(sys.argv[0],run_name="__main__")
@@ -98,6 +124,12 @@ class Fixture:
     def run(self,argv,*,cwd=None,env=None,expected=0,check_canaries=True):
         r=subprocess.run(argv,cwd=self.root if cwd is None else cwd,env=self.runtime if env is None else env,
                          stdin=subprocess.DEVNULL,capture_output=True,timeout=35)
+        if r.returncode!=expected and r.stderr.startswith(b"fixture-frames "):
+            import re
+            frames=json.loads(r.stderr.splitlines()[0].split(b" ",1)[1])
+            need(all(re.fullmatch(r"resource_[a-z_]+\.py|native-pueue-payload-home\.py",name)
+                     and type(n) is int for name,n in frames))
+            print(json.dumps({"fixture_frames":frames}),flush=True)
         need(r.returncode==expected)
         if check_canaries:self.absent(r.stdout+r.stderr)
         return r.stdout
@@ -194,19 +226,91 @@ class Fixture:
             path.mkdir(mode=0o700)
         self.normal.chmod(0o755);(self.normal/".config").mkdir(mode=0o700)
         (self.normal/".config/dummy-credential").write_bytes(self.secret)
-        self.run([PY,"-B",str(REPO/"install.py"),"install","--target",str(self.manager),"--artifact",artifact,
+        self.run([PY,"-B",str(REPO/"install.py"),"initialize","--target",str(self.manager),"--confirm-instance",str(self.manager),"--artifact",artifact,
                   "--artifact-sha256",sha,"--revision",revision,"--confirm-offline"],env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
         setup=str(self.manager/".local/bin/resource-protected-setup")
-        self.run([setup,"prepare","--confirm-private"]);self.start()
+        def doctor(expected):
+            result=self.run([PY,"-B",str(REPO/"install.py"),"doctor","--target",str(self.manager)],
+                            env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
+            lines=result.splitlines()
+            need(b"File custody: "+expected.encode("ascii") in lines)
+            need(b"Version 0.1.6 revision "+revision.encode("ascii")+b" artifact SHA256 "+sha.encode("ascii") in lines)
+        self.stage="doctor-before-prepare"
+        doctor("NOT_PREPARED")
+        self.run([setup,"prepare","--confirm-private"])
+        self.stage="doctor-prepared-inactive"
+        doctor("PREPARED_INACTIVE")
+        self.start()
         for group,cap in (("unit",4),("cloud-review",4),("build",2),("heavy",1),("opportunistic",1)):
             self.cli("group","add",group,"--parallel",str(cap))
         self.cli("parallel","1")
-        self.run([setup,"activate","--confirm-private","--client",self.client,"--daemon-pid",str(self.child.pid),"--enable-dispatch"])
+        self.stage="fresh-activation"
+        self.run([PY,"-I","-B",str(HERE),"--fixture-entry",str(self.root),
+                  "activate","--confirm-private","--client",self.client,"--daemon-pid",str(self.child.pid),"--enable-dispatch"])
+        self.stage="fresh-history-native-genesis"
+        generation=(self.manager/".local/bin").resolve()
+        code="""import os,sys
+from pathlib import Path
+g=Path(sys.argv[1]);sys.path.insert(0,str(g))
+import resource_package as pkg
+if pkg.verify_generation(g)["version"]=="0.1.6":
+    import resource_runtime as rt,resource_history_index as hi,resource_migration_route as route
+    normal=rt.H.parent/"synthetic-login-home-canary"
+    assert rt.H==Path.home() and rt.H.parent.name.startswith("pahome-") and normal.is_dir()
+    route.login_home=lambda:normal
+    rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY;h=t.history_runtime
+    assert t.endpoint.activation["schema"]==3 and h is not None
+    w,r=h.read_root();assert w.seq==0 and h.index.audit()==0 and t.raw()["tasks"]=={}
+    with h.index._dirs() as (fd,afd):
+        snapshot=h.index._load(fd,afd)
+        raw,_=hi._read(fd,hi.MANIFEST,hi.MANIFEST_LIMIT)
+        manifest=h.index._decode(hi.MANIFEST,w.epoch,raw)
+        assert hi._sha(raw)==r["manifest_sha256"] and manifest["schema"]==2 and manifest["kind"]=="fresh"
+        assert manifest["source_version"]=="0.1.6" and manifest["pairs"]==0 and manifest["native_tail"] is None
+    assert (rt.S/"resource-history-fresh-required-v1.json").is_file()
+    # Bind the already verified empty manager to a disposable host selector.
+    # The rest of this lifecycle uses the pinned route, including restart,
+    # retirement and revoke. No previous queue is consulted.
+    root=normal/".local"/route.ROOT_NAME
+    root.mkdir(mode=0o700,parents=True)
+    pkg.write_file(root/"handoff.lock",b"",0o600)
+    with route.select_lock(normal) as (_,lock,stable,fd):
+        import fcntl
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        meta=pkg.verify_generation(g)
+        selected={"schema":3,"state":"PROTECTED_ACTIVE","lock":[lock.st_dev,lock.st_ino],
+                  "manager_home":str(rt.H),"generation":g.name,"revision":meta["revision"],
+                  "artifact_sha256":meta["artifact_sha256"],"manager_config":rt.CONFIG.identity_digest,
+                  "activation_digest":route.digest(t.endpoint.activation_raw),"history":t.endpoint.activation["history"],
+                  "legacy_digest":"1"*64,"quarantine_digest":None,"legacy_fenced":True}
+        raw=pkg.canonical(selected)
+        pkg.write_file(rt.H/".local"/route.FRESH_SELECTION,
+                       pkg.canonical({"root":str(root),"selector_sha256":route.digest(raw)}),0o600)
+        pkg.write_file(root/"selector.json",raw,0o600)
+        assert route.read_active(root,lock,normal)==(raw,selected,rt.H,g)
+    print("FRESH_HISTORY_GENESIS_OK")
+else:print("LEGACY_FIXTURE")
+"""
+        proof=self.run([PY,"-I","-B","-c",code,str(generation)],cwd=generation)
+        need(proof.strip() in (b"FRESH_HISTORY_GENESIS_OK",b"LEGACY_FIXTURE"))
+        fresh_history=proof.strip()==b"FRESH_HISTORY_GENESIS_OK"
+        if fresh_history:
+            self.stage="doctor-fresh-active"
+            doctor("FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED")
         authority=self.q/"worker-authority.json";old=authority.read_bytes()
         stable={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.state/"resource-protected-delivery-v1.json",self.q/"queue.yml",self.manager/".config/pueue-admission/config.json",self.q/"custody/keys-v1.json")}
+        def lookup(key="payload-home-fixture-stable"):
+            raw=self.installed("lookup",key,cwd=self.root/"work-private")
+            need(key.encode() not in raw)
+            return json.loads(raw)
         self.stage="keyed-intake"
         ident=self.submit("normal");initial=self.rows();need(set(initial)=={ident} and "Stashed" in initial[ident]["status"])
         need(self.submit("normal")==ident and self.rows()==initial)
+        if fresh_history:
+            result=lookup()
+            need(result["lookup"]=="MATCH" and result["payload_observation"]["task_id"]==ident
+                 and result["payload_observation"]["pueue_state"]=="Stashed")
+            need(lookup("unknown-fixture-key")=={"lookup":"NOT_FOUND"} and self.rows()==initial)
         self.submit("normal",explicit=False,expected=75);need(self.rows()==initial)
         self.normal.chmod(0o775);self.submit("normal",expected=75);self.normal.chmod(0o755);need(self.rows()==initial)
         self.stage="restart"
@@ -218,6 +322,34 @@ class Fixture:
         self.stage="dispatch"
         need(self.installed("audit","--protected").strip()==ident.encode());complete=self.terminal(ident,"normal")
         need(self.submit("normal")==ident and len(self.rows())==1 and self.rows()[ident]==complete)
+        if fresh_history:
+            result=lookup()
+            need(result["lookup"]=="MATCH" and result["payload_observation"]["task_id"]==ident
+                 and result["payload_observation"]["payload_exit_code"]==0)
+            self.stage="fresh-revoke"
+            parked=self.installed("unit","--request-id","fresh-revoke","--label","fresh-revoke",
+                                  "--","/usr/bin/true",cwd=self.root/"work-normal").strip().decode("ascii")
+            need(parked.isdigit())
+            before=self.rows()
+            need("Stashed" in before[parked]["status"])
+            self.installed("revoke",parked)
+            saved=json.loads((self.q/"history-v6/hot-registry"/(parked+".json")).read_bytes())
+            need(saved["phase"]=="revoked" and saved["authorized"] is False and self.rows()==before)
+            need(not (self.state/"resource-parked"/(parked+".json")).exists())
+            self.stage="fresh-archive"
+            self.installed("history","enable","--confirm-retirement")
+            need(self.installed("history","tick").strip()==b"HISTORY ARCHIVED")
+            need(self.rows()==before)
+            self.stage="fresh-remove"
+            need(self.installed("history","tick").strip()==b"HISTORY REMOVED")
+            need(self.rows()=={parked:before[parked]})
+            status=json.loads(self.installed("history","status"))
+            need(status["removed"]==1 and status["hot"]==1 and status["native"]==1)
+            need(lookup()=={"lookup":"ARCHIVED"})
+            self.submit("normal",expected=75)
+            need(self.rows()=={parked:before[parked]} and (self.root/"work-normal/executions").read_bytes()==b"run\n")
+            self.installed("history","disable","--confirm-retirement")
+            need(self.installed("history","tick").strip()==b"HISTORY DISABLED")
         self.stage="private-default"
         direct=self.submit("private",explicit=False,keyed=False);self.terminal(direct,"private")
         self.stage="deploy-submission-denials"
@@ -259,8 +391,11 @@ class Fixture:
         self.replay(deploy,"deploy-success",b"run\n")
         need(outcome.read_bytes()==proof)
         need(all(hashlib.sha256(p.read_bytes()).hexdigest()==v for p,v in stable.items()))
+        if fresh_history:
+            self.stage="doctor-after-lifecycle"
+            doctor("FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED")
         self.stage="scan";self.stop();self.scan()
-        return {"installed_synthetic_account_fixture":True,"manager_identity_unchanged":True,"normal_home_child_exit":0,
+        return {"installed_synthetic_account_fixture":True,"fresh_authenticated_genesis":fresh_history,"fresh_doctor_metadata_verified":fresh_history,"manager_identity_unchanged":True,"normal_home_child_exit":0,
                 "private_default_child_exit":0,"same_id_once_after_restart":True,"changed_home_hold":True,
                 "unsafe_mode_hold":True,"ordinary_deploy_child_exit":0,"deploy_invalid_submission_no_add":True,
                 "deploy_guard_hold":True,"deploy_exclusivity_hold":True,"deploy_worker_home_drift_hold":True,

@@ -20,8 +20,9 @@ import sys
 import sysconfig
 import zipfile
 
-VERSION="0.1.5"
-PREVIOUS_VERSION="0.1.4"
+VERSION="0.1.6"
+PREVIOUS_VERSION="0.1.5"
+HISTORICAL_UPGRADE_VERSION="0.1.4"
 HISTORICAL_PREVIOUS_VERSION="0.1.3"
 HISTORICAL_FULL_VERSION="0.1.2"
 LEGACY_VERSION="0.1.1"
@@ -40,7 +41,8 @@ COMMANDS=COMMANDS+("disk-maintenance","resource-migration-route")
 PREVIOUS_ROUTE_SOURCE_FILES=RELEASED_SOURCE_FILES+("disk-maintenance","resource_maintenance.py",
                                   "resource-migration-route","resource_migration_route.py","resource_legacy_routing.py")
 PREVIOUS_SOURCE_FILES=PREVIOUS_ROUTE_SOURCE_FILES+("resource_compatible_upgrade.py","resource_registration_recovery.py")
-SOURCE_FILES=PREVIOUS_SOURCE_FILES
+COMMANDS=COMMANDS+("resource-history-maintenance",)
+SOURCE_FILES=PREVIOUS_SOURCE_FILES+("resource_history_index.py","resource_history_lookup.py","resource_history_cold.py","resource_history_runtime.py","resource_history_projection.py","resource_history_retirement.py","resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py")
 WHEELS={
     "cryptography-51.0.1-cp39-abi3-macosx_11_0_arm64.whl":{
         "name":"cryptography","version":"51.0.1","size":4064259,
@@ -241,7 +243,7 @@ def parse_artifact(raw,expected_sha,revision):
     # Exact historical inventory/version pairs only. Never infer a version
     # from a subset or allow an unknown provider/metadata schema.
     inventories=((SOURCE_FILES,) if version==VERSION else
-                 (PREVIOUS_SOURCE_FILES,) if version in (PREVIOUS_VERSION,HISTORICAL_PREVIOUS_VERSION,HISTORICAL_FULL_VERSION) else
+                 (PREVIOUS_SOURCE_FILES,) if version in (PREVIOUS_VERSION,HISTORICAL_UPGRADE_VERSION,HISTORICAL_PREVIOUS_VERSION,HISTORICAL_FULL_VERSION) else
                  (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==LEGACY_VERSION else ())
     for inventory in inventories:
         expected={"package.json",*("source/"+n for n in inventory),*("wheels/"+n for n in WHEELS)}
