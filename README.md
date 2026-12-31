@@ -2,9 +2,9 @@
 
 Resource-aware admission control for local development and coding agents, built on [Pueue](https://github.com/Nukesor/pueue).
 
-**v0.1.6 candidate · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
+**v0.1.6 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
-The v0.1.6 candidate addresses growing authenticated history (#45, #53). **It is a breaking change that requires a clean install**; history from v0.1.5 or earlier is not migrated. Automatic retention and fresh history-mode initialization are not yet accepted. See the [release criteria](docs/ACCEPTANCE_MATRIX.md); candidate source does not establish publication, native acceptance or a live update. Earlier release notes remain in the [changelog](CHANGELOG.md).
+v0.1.6 bounds active authenticated history reads and adds automatic terminal archive and pruning for eligible records (#45, #53). **It is a breaking change that requires a clean install**; history from v0.1.5 or earlier is not migrated. Use the [clean installation procedure](docs/protected-setup.md) and see the [release evidence](docs/releasing.md#v016-clean-install-release-evidence). Isolated acceptance and publication do not update an existing Mac installation.
 
 ## Architecture
 
@@ -18,7 +18,7 @@ The verified native CI target is macOS on Apple Silicon with Pueue 4.0.5 and Pyt
 
 Use positional submission with `--request-id` for durable non-deploy work. A periodic dispatcher releases eligible stashes after conflict and recovery checks. Unkeyed compatibility submissions and separately authorized deploys use direct registration. Post-enqueue resource changes can still cause worker-slot waiting. Uncertain execution requires reconciliation. Actual payload exit is observed separately from native wrapper and cleanup results. A protected v2 request can explicitly opt into a directly owned sidecar using the [owned helper contract](docs/supervision-recovery.md#explicit-owned-helper); only its directly owned child is automatically terminated and reaped. Arbitrary detached grandchildren remain HOLD.
 
-See the [release roadmap](docs/roadmap.md), [v0.1.1 verification and publication gates](docs/releasing.md#v011-acceptance-and-publication-boundary), [releases](https://github.com/git-ksk/pueue-admission/releases), and [milestones](https://github.com/git-ksk/pueue-admission/milestones).
+See the [release roadmap](docs/roadmap.md), [v0.1.6 release evidence](docs/releasing.md#v016-clean-install-release-evidence), [releases](https://github.com/git-ksk/pueue-admission/releases), and [milestones](https://github.com/git-ksk/pueue-admission/milestones).
 
 ## Development and CI
 

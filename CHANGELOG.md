@@ -2,17 +2,17 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
-## [0.1.6] — Candidate: bounded authenticated history
+## [0.1.6] — Bounded authenticated history
 
 - **Breaking:** v0.1.6 requires a clean install. History and state from v0.1.5 or earlier are not carried over; drain the queue and move old state aside first.
 - #45: Authenticated alias/token index, retained terminal history proofs and bounded hot payload/registry reads for history created by v0.1.6.
 - #53: Skip terminal rows before pending-group token parsing; preserve existing active-group validation and scheduler semantics.
 - Reuse a single verified HOT history view per Stashed observation and within an exact keyed-ID lookup; keep independent release and enqueue fences.
 - Scope each independent dispatch target recheck to a pure authenticated history view; preserve full native/registry/key/metadata verification and the existing release fences.
-- Required before release, not yet accepted: automatic authenticated terminal archive/prune and fresh history-mode initialization with replay protection.
+- Add fresh authenticated history initialization and automatic terminal archive/prune for eligible records, with preserved replay protection.
 - Reuse macOS ACL function signatures while querying every descriptor and checking the fresh result as before.
 - Protected intake uses a 20-second internal budget; dispatcher remains at 8 seconds. Report the 15-second outer CLI intake performance target separately from the 20-second internal hard budget. Native R6 intake observation is capped at 30 seconds with no uncertain replay.
-- Clean-install, upgrade-refusal, automatic archive and intake/dispatch budget acceptance are required before publication. See docs/ACCEPTANCE_MATRIX.md.
+- Isolated clean-install, prior-state refusal, rollback, retirement and 128-row performance evidence is recorded in [release verification](docs/releasing.md#v016-clean-install-release-evidence). The 15-second outer intake target passed; the stricter operational margin target did not.
 
 ## [0.1.5] — Candidate: bounded protected intake reliability
 

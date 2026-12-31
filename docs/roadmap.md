@@ -12,13 +12,16 @@ The public v0.1.1 tag and assets do not contain or claim a general migration of 
 
 [v0.1.2](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.2) — protected registration reliability — and [v0.1.3](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.3) — cooperative lifecycle, recovery and operational reliability — are publicly released. Their separate acceptance records document exact package and source evidence; neither public release establishes that a particular existing installation is updated.
 
-[v0.1.4](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.4) — bounded observations and registration reliability — and [v0.1.5](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.5) — protected intake reliability — are publicly released. Their acceptance and compatibility scopes remain separate from the v0.1.6 development work.
+[v0.1.4](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.4) — bounded observations and registration reliability — and [v0.1.5](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.5) — protected intake reliability — are publicly released. Their acceptance and compatibility scopes remain separate from v0.1.6.
+
+## v0.1.6 release scope
+
+[v0.1.6 — Authenticated history scalability](https://github.com/git-ksk/pueue-admission/milestone/12) (#45, #53) covers bounded authenticated reads, eligible terminal archival and safe native pruning, and fresh isolated history initialization with replay protection. Old v0.1.5 history is not migrated. See the [release evidence](releasing.md#v016-clean-install-release-evidence) and [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status. Stricter latency headroom, N200 coverage and broader operational acceptance remain follow-up work; the 128-row result does not establish those outcomes.
 
 ## Upcoming milestones
 
 | Milestone | Issues | Exit criteria |
 | --- | --- | --- |
-| [v0.1.6 — Authenticated history scalability](https://github.com/git-ksk/pueue-admission/milestone/12) | #45, #53 | Bounded authenticated history reads, ongoing terminal archival and safe native retention/pruning, compact scheduler/telemetry parity, fresh isolated installation with explicit epoch and retired-ID/replay protections, and supported v0.1.5 compatibility. Review and complete applicable native, failure/recovery, capacity and performance gates before release. Ongoing retention and fresh history-mode initialization are planned, not complete. |
 | [v0.2.0 — Admission and operational improvements](https://github.com/git-ksk/pueue-admission/milestone/6) | #37, #38, #39, #43, #44 | Durable pre-launch deferral across workload classes, verifiable installation and upgrades, structured outcomes, measured fairness, dispatcher health diagnostics, and broader operational acceptance. Arbitrary third-party detached helpers remain unsupported without verified lifecycle integration. |
 
 Build on the completed #40/#42 and #41 acceptance boundaries while continuing #37/#39 and #38. Keep #61 separate from the explicitly owned direct helper already accepted in #42; never terminate an arbitrary detached process without positive ownership evidence. Keep deploy authorization and resource exclusivity intact; credential patterns must not determine execution eligibility. Each milestone requires its issue acceptance criteria, regression evidence, review and controlled rollout where applicable. Select additional native upgrade scenarios using the [risk-based release testing policy](risk-based-release-testing.md); it does not waive current v0.1.6 gates. Never automatically replay a started or ambiguous payload.
