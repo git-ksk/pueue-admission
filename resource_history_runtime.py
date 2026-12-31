@@ -630,24 +630,30 @@ class RuntimeHistory:
                 return lane.request_digest(chosen[0])
             def read_hot(alias,contract,authority):
                 fresh=t.lane()
-                witness,root,pairs=self.verify_hot(fresh)
+                pin=t._snapshot_metadata_pin()
+                verified=self.verify_hot(fresh)
+                witness,_,pairs=verified
                 _need(witness==expected.root)
                 matches=[(token,r) for token,r in pairs if r["alias"]==alias]
                 records=park.read()
                 rm=[(i,r) for i,r in records.items() if r.get("request_id")==alias]
                 if not matches:
-                    _need(not rm)
+                    _need(not rm and t._snapshot_metadata_pin()==pin)
                     return hl.HotWitness(hl.HotState.ABSENT,authority,alias,contract,None,None)
                 _need(len(matches)==1 and len(rm)==1)
                 token,pair=matches[0];i,r=rm[0];binding=hl.Binding(**pair["binding"])
                 _need(pair["contract"]==contract and i==binding.task_id and r["token"]==token
                       and r["request_hash"]==contract and r["task_created_at"]==binding.created_at)
-                filtered,_,_,_=self.partition(t.raw(),fresh)
+                # Keep the initial pre-resolution verification independent.
+                # This callback is one pure, metadata-pinned observation;
+                # its exact pair and native complement use the same witness.
+                filtered,_,_,_=self._partition(t.raw(),verified)
                 row=filtered["tasks"][i];bound,payload=t._inspect_row(i,row,fresh)
                 projected={**row,"command":shlex.join(t.virtual(token,bound.context,payload)),"path":os.fsdecode(payload.cwd)}
                 fingerprint=fresh.fingerprint(projected)
                 _need(bound.context.request_alias==alias and fresh.request_digest(bound.context)==contract
-                      and bound.native==ManagedBinding(**binding.fields()) and r["fingerprint"]==fingerprint)
+                      and bound.native==ManagedBinding(**binding.fields()) and r["fingerprint"]==fingerprint
+                      and t._snapshot_metadata_pin()==pin and self.index.current()==witness)
                 return hl.HotWitness(hl.HotState.EXACT,authority,alias,contract,
                     hl.RegistryWitness(alias,contract,token,i,binding.created_at,fingerprint,r["phase"],r["version"],r["authorized"]),
                     hl.NativeWitness(alias,contract,binding,fingerprint,next(iter(row["status"]))))
@@ -796,19 +802,26 @@ class RuntimeHistory:
         _need(self.index.lookup_token(token) is None)
         return self.index.insert_pair(witness,token,record,root["generation"],hot_pairs=pairs)
 
-    def pending_binding(self,raw,lane,token,ctx):
-        witness,root,pairs=self.verify_hot(lane,allow_pending=True)
-        if root["runtime"]["pending_token"] is None:return None
-        record=_record(lane,ctx)
-        _need(root["runtime"]["pending_token"]==token
-              and [(t,r) for t,r in pairs if r["binding"] is None]==[(token,record)]
-              and self.index.resolve_alias(record["alias"],record["contract"]).record==record)
-        ident=max(raw["tasks"],key=int);row=raw["tasks"][ident]
-        native,words=self.transport.binding(ident,row)
-        _need(native.token==token and words==self.transport.wire(token,ctx)
-              and row["status"]=={"Stashed":{"enqueue_at":None}})
-        self._partition(raw,(witness,root,pairs),native_pending=native)
-        return native
+    def stashed_partition(self,raw,lane,token,ctx):
+        """Verify the pending binding or bound HOT rows in one pinned read."""
+        pin=self.transport._snapshot_metadata_pin()
+        verified=self.verify_hot(lane,allow_pending=True)
+        _,root,pairs=verified
+        native=None
+        if root["runtime"]["pending_token"] is not None:
+            record=_record(lane,ctx)
+            _need(root["runtime"]["pending_token"]==token
+                  and [(t,r) for t,r in pairs if r["binding"] is None]==[(token,record)]
+                  and self.index.resolve_alias(record["alias"],record["contract"]).record==record)
+            ident=max(raw["tasks"],key=int);row=raw["tasks"][ident]
+            native,words=self.transport.binding(ident,row)
+            _need(native.token==token and words==self.transport.wire(token,ctx)
+                  and row["status"]=={"Stashed":{"enqueue_at":None}})
+        # Check the complete native complement and the same root again. The
+        # proof is local to this read, never shared across release or enqueue.
+        filtered,_,_,_=self._partition(raw,verified,native_pending=native)
+        _need(self.transport._snapshot_metadata_pin()==pin)
+        return native,filtered
 
     def finish_bind(self,prior,native,ctx,payload):
         """Fresh old sealed/bound proof before the one-way index publication."""

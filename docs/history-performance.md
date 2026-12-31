@@ -36,3 +36,21 @@ Investigate the failure before creating a separate dataset. Regenerate on
 format, executable, package or identity mismatch. Never repair evidence or
 substitute production history. Report measured intake and dispatch durations,
 headroom and the exact starting row count independently of smoke results.
+
+The v0.1.6 protected producer budget is 20 seconds. It does not include
+CLI startup or gate acquisition. R6 requires the installed CLI to complete
+successfully with an exact receipt, within a separate 30-second outer intake
+observation ceiling. Measure the dispatcher wall strictly below 8 seconds.
+Report whether the outer CLI intake also met the 15-second performance
+target (strictly below) and the stricter headroom targets separately.
+A timeout, HOLD, or missing receipt fails R6 and does not authorize replay.
+
+For a separate diagnostic run on a fresh or otherwise independently valid
+dataset receipt, add `--profile-stages` to `--reuse`. It measures fixed intake
+stages and selected method call counts and durations inside the test's
+installed-manager subprocess only, including the actual timed producer
+scope after gate acquisition. Operation totals overlap (for example,
+a HOT read includes its envelope scan) and are not to be added to one
+another or to the outer CLI wall. The profile excludes identifiers, native
+rows and payloads; it does not change release, receipt or retry semantics.
+Use uninstrumented runs for a release timing claim or before/after comparison.

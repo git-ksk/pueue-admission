@@ -1,6 +1,6 @@
 # Protected producer read-scope coverage
 
-This is a verification plan, not a claim of native timing or deployment acceptance. The producer budget stays 15 seconds and protected dispatcher budget stays 8 seconds. All acceptance payloads are local synthetic marker writes in a disposable queue; none deploys software, executes an external SDK, starts a real simulator or emulator, or edits another installation.
+This is a verification plan, not a claim of native timing or deployment acceptance. The v0.1.6 protected producer budget is 20 seconds; the protected dispatcher budget stays 8 seconds. The R6 intake performance target is still below 15 seconds; the test harness observes at most 30 seconds and never retries an uncertain intake. All acceptance payloads are local synthetic marker writes in a disposable queue; none deploys software, executes an external SDK, starts a real simulator or emulator, or edits another installation.
 
 | Entrypoint | Existing writer route and native group | Scope / acceptance boundary |
 | --- | --- | --- |

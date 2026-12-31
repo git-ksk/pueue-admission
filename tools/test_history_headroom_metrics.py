@@ -35,6 +35,16 @@ class HistoryHeadroomMetrics(unittest.TestCase):
         # Classification is against unrounded measurement, not a rounded
         # display value that could mask a tiny threshold crossing.
         self.assertFalse(stats([8,9,12.00000001])["max_target_met"])
+        self.assertTrue(stats([14.99999999])["performance_target_met"])
+        for duration in (15, 15.25, 20, 25, 29.99999999):
+            with self.subTest(duration=duration):
+                s=route_timing(duration,None,keyed=False)["intake"]
+                self.assertTrue(s["hard_deadline_met"])
+                self.assertEqual(s["hard_deadline_seconds"],30)
+                self.assertEqual(s["protected_producer_budget_seconds"],20)
+                self.assertEqual(s["performance_target_seconds"],15)
+                self.assertFalse(s["performance_target_met"])
+                self.assertFalse(s["headroom_target_met"])
 
     def test_dispatcher_targets_and_bounds(self):
         self.assertTrue(stats([3,4,6],dispatch=True)["headroom_target_met"])
@@ -45,7 +55,7 @@ class HistoryHeadroomMetrics(unittest.TestCase):
                 stats(invalid,dispatch=True)
 
     def test_invalid_intake_and_direct_metric_shape(self):
-        for invalid in ([15],[-1],[math.nan],[math.inf],[False],["8"],[10**1000],[]):
+        for invalid in ([30],[30.001],[40],[-1],[math.nan],[math.inf],[False],["8"],[10**1000],[]):
             with self.subTest(invalid=str(invalid)[:50]),self.assertRaises(RuntimeError):
                 stats(invalid)
         direct=route_timing(9.1,None,keyed=False)
@@ -58,6 +68,25 @@ class HistoryHeadroomMetrics(unittest.TestCase):
         with self.assertRaises(RuntimeError):route_timing(9.1,0,keyed=False)
         with self.assertRaises(RuntimeError):route_timing(9.1,None,keyed=True)
         json.dumps(keyed,allow_nan=False)
+
+    def test_optional_stage_profile_only_accepts_fixed_safe_fields(self):
+        compile(M["PROFILE_ENTRY"],"<profile-fixture-entry>","exec")
+        take=M["take_profile"]; marker=M["PROFILE_TAG"]
+        valid={"stages":{"intake-start":[1,0.01],"native-bind":[1,3.2]},
+               "operations":{"native":[2,1.41],"verify_hot":[4,2.65],"producer_budget":[1,7.5]}}
+        parsed, rest=take(marker+json.dumps(valid).encode()+b"\n")
+        self.assertEqual(parsed,valid);self.assertEqual(rest,b"")
+        hold=b"INTAKE HOLD stage=native-bind\n"
+        _,rest=take(hold+marker+json.dumps(valid).encode()+b"\n")
+        self.assertEqual(rest,hold)
+        for section,key,measurement in (("stages","private-path",[1,1]),
+                ("operations","hot_pairs",[True,1]),("operations","release",[1,math.nan]),
+                ("operations","_partition",[1,10000]),("operations","native",[1,-0.1])):
+            invalid=json.loads(json.dumps(valid));invalid[section][key]=measurement
+            with self.subTest(section=section,key=key),self.assertRaises(RuntimeError):
+                take(marker+json.dumps(invalid).encode()+b"\n")
+        with self.assertRaises(RuntimeError):
+            take(marker+json.dumps(valid).encode()+b"\nprivate-stderr\n")
 
     def test_fixed_guard_proof_and_unexpected_output_denial(self):
         self.assertEqual(guard(GOOD_GUARD,b""),
@@ -92,8 +121,18 @@ class HistoryHeadroomMetrics(unittest.TestCase):
         self.assertIsNone(M["finite_wall"](math.nan))
         self.assertIsNone(M["finite_wall"](10**1000))
 
+    def test_outer_intake_observation_ceiling_does_not_retry_subprocess(self):
+        with tempfile.TemporaryDirectory() as folder:
+            f=object.__new__(Fixture)
+            f.root=f.manager=f.normal=Path(folder);f.runtime={}
+            observed=subprocess.TimeoutExpired("synthetic private argv",30)
+            with patch("subprocess.run",side_effect=observed) as run,self.assertRaises(subprocess.TimeoutExpired):
+                f.local("resource-submit",["deploy"])
+            self.assertEqual(run.call_count,1)
+            self.assertEqual(run.call_args.kwargs["timeout"],30)
+
     def test_intake_local_exception_preserves_actual_wall_without_success_or_retry(self):
-        for exc in (RuntimeError("synthetic private error"),subprocess.TimeoutExpired("synthetic private argv",15)):
+        for exc in (RuntimeError("synthetic private error"),subprocess.TimeoutExpired("synthetic private argv",30)):
             with self.subTest(kind=type(exc).__name__),tempfile.TemporaryDirectory() as folder:
                 f=object.__new__(Fixture);f.root=Path(folder)
                 f.rows=lambda:{"0":{"status":{"Done":{"result":"Success"}}}}

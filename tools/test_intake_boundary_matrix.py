@@ -274,6 +274,47 @@ class IntakeBoundaryMatrix(unittest.TestCase):
     def test_keyed_root_bind_after_publication_exact_reconcile(self):
         self.keyed_fault(self.call_fault(self.b3.index,'bind_pair',True),'native-bind',native_added=True,root_bound=True,artifacts=('reserved','intent','sealed','bound'),recover=True)
 
+    def test_direct_stash_observations_authenticate_once_each_and_reread_across_release(self):
+        t=self.transport;h=self.b3;original=t.native;observations=[]
+        def native(raw,token,ctx,phase,**kwargs):
+            staged=h.index.runtime_root()[1]["runtime"]["pending_token"]
+            release=(t.history/(token+".release")).exists()
+            with patch.object(h,"verify_hot",wraps=h.verify_hot) as hot, \
+                 patch.object(h,"hot_pairs",wraps=h.hot_pairs) as pairs:
+                result=original(raw,token,ctx,phase,**kwargs)
+            self.assertEqual((hot.call_count,pairs.call_count),(1,1))
+            observations.append((staged==token,release,kwargs.get("lane"),t._dispatch_custody))
+            return result
+        with patch.object(t,"native",side_effect=native), \
+             patch.object(park,"tick_budget",wraps=park.tick_budget) as alarm:
+            self.assertEqual(self.submit(None,kind="deploy",disk=1024),(0,'17\n',''))
+        alarm.assert_called_once_with(seconds=20)
+        self.assertEqual([(pending,released) for pending,released,_,_ in observations],
+                         [(True,False),(False,False),(False,True)])
+        self.assertEqual(len({id(lane) for _,_,lane,_ in observations}),3)
+        self.assertEqual(len({id(view) for _,_,_,view in observations}),3)
+        self.assertTrue(all(lane is not None and view is not None and not view.active
+                            for _,_,lane,view in observations))
+        self.assert_prior_unchanged()
+        self.assertEqual(self.calls.count('add'),2)
+        self.assertEqual(self.calls.count('enqueue'),1)
+
+    def test_stashed_observation_rejects_root_or_metadata_change_inside_read(self):
+        t=self.transport;h=self.b3;raw=t.raw();row=raw["tasks"]["16"]
+        lane=t.lane();target,_=t.binding("16",row)
+        ctx=lane.bound_attempt(target).context;partition=h._partition
+        with patch.object(h.index,"current",wraps=h.index.current) as root:
+            def root_drift(*args,**kwargs):
+                root.side_effect=lambda:object()
+                return partition(*args,**kwargs)
+            with patch.object(h,"_partition",side_effect=root_drift),self.assertRaises(hi.HistoryHeld):
+                t.native(raw,target.token,ctx,"Stashed",lane=lane)
+        original_pin=t._snapshot_metadata_pin
+        with patch.object(t,"_snapshot_metadata_pin",side_effect=[original_pin(),("changed",)]), \
+             self.assertRaises(hi.HistoryHeld):
+            t.native(raw,target.token,ctx,"Stashed",lane=lane)
+        self.unchanged(self.before)
+
     def test_direct_normal_exact_bound_release_ack(self):
         self.assertEqual(self.submit(None),(0,'17\n',''))
         self.assert_prior_unchanged();self.assertEqual(self.calls.count('add'),2);self.assertEqual(self.calls.count('enqueue'),1)

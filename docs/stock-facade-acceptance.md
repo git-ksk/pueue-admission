@@ -2,8 +2,10 @@
 
 This is a **test-only proposal**, not an enabled workflow or a native test
 result. Keep the existing private manager and compatible-package native gates
-unchanged. This additional gate is motivated by the distinction between a
-manager CLI fixture and the stock public HOME facade.
+unchanged. Its historical 15-second stock-facade wall target does not set
+the current v0.1.6 R6 protected producer budget. This additional gate is
+motivated by the distinction between a manager CLI fixture and the stock
+public HOME facade.
 
 ## Required dedicated runner
 

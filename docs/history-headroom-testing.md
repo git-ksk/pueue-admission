@@ -21,7 +21,7 @@ even if the CLI raises before returning, without a successful sample, retry
 or raw exception data in the timing record. A completed
 hard-deadline pass can separately fail the performance headroom goal.
 
-- Existing hard bounds: intake <15 s, dispatcher <8 s. No expansion or retry.
+- v0.1.6 R6 hard bounds: protected producer budget 20 s, dispatcher <8 s. Observe the outer CLI intake for at most 30 s; the <15 s outer performance target and headroom remain separate. Do not replay a timed-out intake.
 - Intake headroom: median ≤10 s (≤8 s preferred), observed max ≤12 s.
 - Dispatcher headroom: median ≤4 s, observed max ≤6 s.
 - 13–14 s intake is not adequate headroom even though it may satisfy the hard

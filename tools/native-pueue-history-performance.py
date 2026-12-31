@@ -19,6 +19,15 @@ import time
 HERE=Path(__file__).resolve();REPO=HERE.parents[1]
 base=runpy.run_path(str(HERE.with_name("native-pueue-payload-home.py")))
 Fixture=base["Fixture"];need=base["need"];PY=sys.executable
+PROTECTED_INTAKE_BUDGET_SECONDS=20
+INTAKE_PERFORMANCE_TARGET_SECONDS=15
+INTAKE_OBSERVATION_SECONDS=30
+DISPATCH_DEADLINE_SECONDS=8
+PROFILE_STAGES=("intake-start","initial-snapshot","context","registration-journal","pre-add-snapshot",
+                "reservation","native-add","native-bind","post-bind-snapshot","registry-commit",
+                "index-commit","commit-confirmation","journal-retire")
+PROFILE_OPERATIONS=("producer_budget","unfinished_direct","release","native","verify_hot","hot_pairs","_partition")
+PROFILE_TAG=b"R6_PROFILE "
 maintenance_fixture=runpy.run_path(str(HERE.with_name("native-pueue-fixed-maintenance.py")))
 def require_disk_floor_denial(stdout,stderr):
     # The normal Guard check passed just before this negative. Require its
@@ -42,16 +51,15 @@ def finite_wall(value):
 
 
 def elapsed_seconds(value, deadline):
-    # Gate on the unrounded measured monotonic duration; also keep the old
-    # conservative millisecond-rounded intake check in run_current_route.
-    need(deadline in (8,15) and type(value) in (int, float) and 0 <= value < deadline and math.isfinite(value))
+    # Use unrounded monotonic duration for hard deadlines. Round only for proof output.
+    need(deadline in (DISPATCH_DEADLINE_SECONDS,INTAKE_OBSERVATION_SECONDS) and type(value) in (int, float) and 0 <= value < deadline and math.isfinite(value))
     return float(value)
 
 
 def timing_headroom(values, *, dispatch=False):
     """Bounded, exact threshold decisions before display rounding."""
     need(type(values) in (tuple, list) and 1 <= len(values) <= 5)
-    deadline, median_target, max_target = (8, 4, 6) if dispatch else (15, 10, 12)
+    deadline, median_target, max_target = (DISPATCH_DEADLINE_SECONDS, 4, 6) if dispatch else (INTAKE_OBSERVATION_SECONDS, 10, 12)
     samples = [elapsed_seconds(v, deadline) for v in values]
     median, maximum = statistics.median(samples), max(samples)
     return {"samples": len(samples), "median_seconds": round(median, 6),
@@ -60,16 +68,36 @@ def timing_headroom(values, *, dispatch=False):
             "max_target_seconds": max_target, "median_target_met": median <= median_target,
             "max_target_met": maximum <= max_target,
             "headroom_target_met": median <= median_target and maximum <= max_target,
-            **({} if dispatch else {"preferred_median_8_seconds_met": median <= 8})}
+            **({} if dispatch else {"preferred_median_8_seconds_met": median <= 8,
+                                    "protected_producer_budget_seconds": PROTECTED_INTAKE_BUDGET_SECONDS,
+                                    "outer_observation_seconds": INTAKE_OBSERVATION_SECONDS,
+                                    "performance_target_seconds": INTAKE_PERFORMANCE_TARGET_SECONDS,
+                                    "performance_target_met": maximum < INTAKE_PERFORMANCE_TARGET_SECONDS})}
 
 
 def route_timing(intake, dispatcher, *, keyed):
     need(type(keyed) is bool and (dispatcher is not None) == keyed)
-    intake = elapsed_seconds(intake, 15)
-    dispatch = None if dispatcher is None else elapsed_seconds(dispatcher, 8)
+    intake = elapsed_seconds(intake, INTAKE_OBSERVATION_SECONDS)
+    dispatch = None if dispatcher is None else elapsed_seconds(dispatcher, DISPATCH_DEADLINE_SECONDS)
     return {"intake": timing_headroom([intake]),
             "dispatcher": timing_headroom([dispatch], dispatch=True) if keyed else None,
             "scope": "installed_manager_cli_wall", "single_trial_only": True}
+
+
+def take_profile(stderr):
+    # Permit one bounded fixed-shape footer only. Never include arbitrary
+    # stderr, paths, argv, keys, run IDs or exception messages in proof output.
+    prefix, marker, tail = stderr.rpartition(PROFILE_TAG)
+    need(marker==PROFILE_TAG and PROFILE_TAG not in prefix and len(tail)<=2048 and tail.endswith(b"\n") and b"\n" not in tail[:-1])
+    parsed=json.loads(tail)
+    need(type(parsed) is dict and set(parsed)=={"stages","operations"})
+    for section,names in (("stages",PROFILE_STAGES),("operations",PROFILE_OPERATIONS)):
+        rows=parsed[section]
+        need(type(rows) is dict and rows.keys()<=set(names))
+        for count, seconds in rows.values():
+            need(type(count) is int and 1<=count<=10000 and finite_wall(seconds) is not None)
+    need("intake-start" in parsed["stages"])
+    return parsed,prefix
 
 
 def guard_sample(stdout, stderr):
@@ -99,13 +127,22 @@ def repeat_capacity(count, prior_rows):
     return 2*count
 
 class HistoryFixture(Fixture):
-    def local(self,program,args,*,cwd=None,expected=0):
+    def local(self,program,args,*,cwd=None,expected=0,profile=False):
         need(program in ("resource-submit","resource_park.py","resource-status","resource-guard","resource-history-maintenance"))
-        result=subprocess.run([PY,"-I","-B","-c",ENTRY,str((self.manager/".local/bin").resolve()),str(self.normal),program,*args],
-            env=self.runtime,cwd=cwd or self.root,stdin=subprocess.DEVNULL,capture_output=True,timeout=60)
+        # The test subprocess has a separate observation ceiling, not a
+        # product retry window. Timeout is failure and must not replay intake.
+        timeout=INTAKE_OBSERVATION_SECONDS if program=="resource-submit" else 60
+        need(not profile or program=="resource-submit")
+        result=subprocess.run([PY,"-I","-B","-c",PROFILE_ENTRY if profile else ENTRY,str((self.manager/".local/bin").resolve()),str(self.normal),program,*args],
+            env=self.runtime,cwd=cwd or self.root,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
         self.absent(result.stdout+result.stderr)
+        stderr=result.stderr
+        if profile and PROFILE_TAG in stderr:
+            self.last_route_wall["intake_profile"],stderr=take_profile(stderr)
         need(result.returncode==expected)
-        return result.stdout,result.stderr
+        if profile:need(self.last_route_wall.get("intake_profile",{}).get("operations",{})
+                        .get("producer_budget",[0])[0]==1)
+        return result.stdout,stderr
 
     def current_route_matrix(self,*,extended=False):
         # Real manager CLI, real native rows and receipts, no SDK/production
@@ -147,15 +184,16 @@ class HistoryFixture(Fixture):
         self.last_route_wall={"route":route,"prior_rows":len(before),"intake_seconds":None,"dispatch_seconds":None}
         start=time.monotonic()
         try:
-            out,err=self.local('resource-submit',args,cwd=work)
+            options={"profile":True} if getattr(self,"profile_stages",False) else {}
+            out,err=self.local('resource-submit',args,cwd=work,**options)
         finally:
             # A child rc/HOLD/timeout is not a completed sample, but its
             # real outer elapsed time is useful for diagnosing the gate.
             raw=time.monotonic()-start
             self.last_route_wall["intake_seconds"]=finite_wall(raw)
-        intake=elapsed_seconds(raw,15)
+        intake=elapsed_seconds(raw,INTAKE_OBSERVATION_SECONDS)
         seconds=round(intake,3);ident=out.strip().decode()
-        need(not err and ident.isdigit() and seconds<15
+        need(not err and ident.isdigit()
              and set(self.rows())==set(before)|{ident})
         dispatcher=None
         if keyed:
@@ -182,7 +220,9 @@ class HistoryFixture(Fixture):
         need(set(after)==set(before)|{ident} and (work/'executions').read_bytes()==b'run\n')
         return ({"prior_rows":len(before),"seconds":seconds,"group":group,"keyed":keyed,
                  "dispatch_seconds":None if dispatcher is None else round(dispatcher,6),
-                 "headroom":route_timing(intake,dispatcher,keyed=keyed)},intake,dispatcher)
+                 "headroom":route_timing(intake,dispatcher,keyed=keyed),
+                 **({"intake_profile":self.last_route_wall["intake_profile"]}
+                    if "intake_profile" in self.last_route_wall else {})},intake,dispatcher)
 
     def repeat_headroom(self,count):
         # Optional extra actual jobs only: alternate direct deploy and keyed
@@ -338,6 +378,68 @@ import resource_migration_route as route
 route.login_home=lambda:h
 sys.argv[0]=str(g/sys.argv.pop(1));runpy.run_path(sys.argv[0],run_name='__main__')
 """
+PROFILE_ENTRY=ENTRY.split("sys.argv[0]=")[0]+"""
+import contextlib,functools,json,time
+from resource_delivery import NativeDelivery,PROTECTED_INTAKE_BUDGET_SECONDS
+from resource_history_runtime import RuntimeHistory
+import resource_park as park
+stages={};operations={};started=None
+def accumulate(result,name,start,end):
+    count,seconds=result.get(name,(0,0.0))
+    result[name]=(count+1,seconds+end-start)
+def emit():
+    proof={"stages":stages,"operations":operations}
+    for rows in proof.values():
+        for name,(count,seconds) in rows.items():rows[name]=(count,round(seconds,6))
+    print("R6_PROFILE "+json.dumps(proof,separators=(",",":"),allow_nan=False),file=sys.stderr,flush=True)
+original_diagnostics=NativeDelivery.intake_diagnostics
+@contextlib.contextmanager
+def diagnostics(self):
+    global started
+    try:
+        with original_diagnostics(self):
+            started=("intake-start",time.perf_counter())
+            try:yield
+            finally:
+                if started is not None:
+                    accumulate(stages,*started,time.perf_counter())
+                    started=None
+    finally:
+        # The real fixed HOLD (if any) precedes this isolated fixture footer.
+        emit()
+NativeDelivery.intake_diagnostics=diagnostics
+original_stage=NativeDelivery.intake_stage
+def stage(self,name):
+    global started
+    original_stage(self,name)
+    if started is not None:
+        now=time.perf_counter()
+        accumulate(stages,*started,now)
+        started=(name,now)
+NativeDelivery.intake_stage=stage
+original_budget=park.tick_budget
+@contextlib.contextmanager
+def budget(*args,**kwargs):
+    with original_budget(*args,**kwargs):
+        if started is None or kwargs.get("seconds")!=PROTECTED_INTAKE_BUDGET_SECONDS:
+            yield
+        else:
+            start=time.perf_counter()
+            try:yield
+            finally:accumulate(operations,"producer_budget",start,time.perf_counter())
+park.tick_budget=budget
+def observe(cls,name):
+    original=getattr(cls,name)
+    @functools.wraps(original)
+    def timed(*args,**kwargs):
+        if started is None:return original(*args,**kwargs)
+        start=time.perf_counter()
+        try:return original(*args,**kwargs)
+        finally:accumulate(operations,name,start,time.perf_counter())
+    setattr(cls,name,timed)
+for name in ("unfinished_direct","release","native"):observe(NativeDelivery,name)
+for name in ("verify_hot","hot_pairs","_partition"):observe(RuntimeHistory,name)
+"""+ENTRY[ENTRY.index("sys.argv[0]="):]
 AUDIT=ENTRY.split("sys.argv[0]=")[0]+"""import resource_runtime as rt,resource_package as pkg
 import resource_park as park
 assert rt.H==h.parent/'h' and rt.B.resolve()==g
@@ -419,9 +521,10 @@ def history_args(argv=None):
     choice.add_argument("--reuse",type=Path)
     p.add_argument("--dataset-sha256")
     p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
+    p.add_argument("--profile-stages",action="store_true")
     a=p.parse_args(argv)
     if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
-    if not a.reuse and a.repeat_headroom:p.error("measure only a verified dataset")
+    if not a.reuse and (a.repeat_headroom or a.profile_stages):p.error("measure only a verified dataset")
     return a
 
 def main():
@@ -429,6 +532,7 @@ def main():
     root=a.reuse or Path(tempfile.mkdtemp(prefix="pahome-",dir="/tmp")).resolve()
     f=HistoryFixture(root,str(Path(a.pueue).resolve(strict=True)),str(Path(a.pueued).resolve(strict=True)))
     identity(f,a)
+    f.profile_stages=a.profile_stages
     fd=os.open(root,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -448,7 +552,8 @@ def main():
         f.round_prefix="round-"+str(count)+"-"
         if a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)
         else:result=f.run_current_route("unit","unit","keyed",expected_prior=count)[0]
-        print(json.dumps({"prior_rows":count,"scale_gate":count>=128,"result":result}),flush=True)
+        print(json.dumps({"prior_rows":count,"scale_gate":count>=128 and not a.profile_stages,
+                          "instrumented":a.profile_stages,"result":result}),flush=True)
         f.seal(a,len(f.rows()))
     except BaseException:
         print(json.dumps({"stage":f.stage,"last_route_wall":getattr(f,"last_route_wall",None)}),flush=True)

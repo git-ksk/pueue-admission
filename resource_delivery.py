@@ -27,6 +27,7 @@ from resource_diagnostics import ProtectedCapture
 
 NATIVE_LABEL="protected-resource-task-v4"
 _ROUTES=frozenset(("direct","park","readonly","deploy","cloud-run","parallel"))
+PROTECTED_INTAKE_BUDGET_SECONDS=20
 # Equivalent protected producer reads only. Parallel and special profile/SDK
 # routes keep their existing path. No request-ID support added.
 _SCOPED_INTAKE_ROUTES=frozenset(("park","direct","deploy"))
@@ -998,11 +999,10 @@ class NativeDelivery:
         # keep a fresh binding/context/endpoint check for the selected row.
         if self.history_runtime is not None and phase=="Stashed":
             lane=lane or self.lane()
-            pending=self.history_runtime.pending_binding(raw,lane,token,ctx)
+            pending,filtered=self.history_runtime.stashed_partition(raw,lane,token,ctx)
             if pending is not None:
                 matches=[(pending.task_id,pending.created_at,True)]
             else:
-                filtered,_,_,_=self.history_runtime.partition(raw,lane)
                 matches=self._hot_token_inventory(filtered).get(token,[])
         else:
             matches=self.token_inventory(raw).get(token,[])
@@ -1469,7 +1469,7 @@ class NativeDelivery:
         self.spec(token,route,kind,disk,floor)
         self.endpoint.preflight_payload(payload,route,review_profile,cloud_refs)
         ref=self.reference_digest(payload) if cloud_refs else ""
-        with self.intake_diagnostics(),self.rt.Gate(wait=30) as gate,park.tick_budget(seconds=15),self.intake_observation_scope(gate):
+        with self.intake_diagnostics(),self.rt.Gate(wait=30) as gate,park.tick_budget(seconds=PROTECTED_INTAKE_BUDGET_SECONDS),self.intake_observation_scope(gate):
             self.intake_stage("initial-snapshot")
             self.rt.ensure_current_config()
             if (route in _SCOPED_INTAKE_ROUTES and (os.path.lexists(self.history/".identity-v4")
