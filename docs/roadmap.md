@@ -16,9 +16,10 @@ The public v0.1.1 tag and assets do not contain or claim a general migration of 
 
 ## v0.1.6 release scope
 
-Finish [v0.1.6 — Authenticated history scalability](https://github.com/git-ksk/pueue-admission/milestone/12)
-before changing how submissions are acknowledged. This release requires a
-clean isolated installation. History from v0.1.5 is not migrated.
+[v0.1.6](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.6)
+was published from `6b1f299`. The [milestone](https://github.com/git-ksk/pueue-admission/milestone/12)
+is closed. This release requires a clean isolated installation. History
+from v0.1.5 is not migrated.
 
 ### Implemented in [PR #88](https://github.com/git-ksk/pueue-admission/pull/88)
 
@@ -32,17 +33,23 @@ clean isolated installation. History from v0.1.5 is not migrated.
   by request ID without resubmitting (#81). Distinguish a verified match,
   archived history, a verified miss and an inconclusive read.
 
-### Candidate verification and remaining publication steps
+### Candidate and final verification
 
 The runtime at `7192f0e` passed the isolated [R1–R7 criteria](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change).
 With 128 starting rows, the slowest intake was 12.211 seconds and the
 slowest dispatch was 5.648 seconds. The stricter N10 targets remain open.
 
-Before publication, complete independent review, verify CI and rebuild
-the package on the exact release commit. Follow the [evidence transfer rules](releasing.md#publication-commit-verification)
-and obtain maintainer approval for the tag and release.
+After independent review fixes, [main CI](https://github.com/git-ksk/pueue-admission/actions/runs/52961217376)
+passed all three jobs. The Mac and CI builds matched. R6 was waived for
+v0.1.6 only. The final artifact has no 128-row latency measurement.
 
 ## v0.1.7 — Intake and recovery architecture
+
+Start with the [proposed caller contract, state machine and acceptance tests](design/intake-recovery-v017.md).
+First pin existing behavior and benchmark it, then prove durable acceptance
+without native writes. Enable asynchronous registration only in an isolated
+prototype after the store survives interruption. Maintain numeric IDs for
+existing clients. Do not change the default route in this phase.
 
 Keep submissions responsive as history grows and other agents compete for
 resources. Pueue remains the authoritative queue. Start with keyed work and
@@ -84,13 +91,30 @@ Both columns are goals for repeated measurements on an idle host.
 | Read-only lookup by request ID, CLI invocation to verified response | ≤500 ms | ≤100 ms |
 | Keyed intake with 10,000 history records | ≤3 s | ≤1 s |
 
-Compare small, 128-row, 200-row and 10,000-row histories. Record active,
-archived and native row counts separately. Label synthetic fixtures and
-report sample counts, median, maximum, failures and holds for each route.
-Use existing telemetry (#48) to track time from submission to payload start
-alongside acknowledgement and dispatch. Repeat under contention to detect
-delays shifted to the dispatcher. Report [N10 headroom](ACCEPTANCE_MATRIX.md)
-separately.
+Compare small, 128, 200 and 10,000 total identities with the same active
+work and fixed HOT and native populations. Grow authenticated archived
+history after native removal. Count identities once across transitions.
+The current native driver supports 3, 128 and 200 rows. Add a separate
+verified fixture for 10,000 identities. Never raise production limits to
+make a benchmark pass. Test increasing native counts and rejection at
+capacity separately, including a stalled dispatcher.
+
+Compare the synchronous baseline and prototype on equivalent workloads.
+Measure CLI start, durable commit, reply, native binding, eligibility,
+release and actual payload start. Existing telemetry (#48) starts too
+late to measure acceptance. Correlate events privately, use a common
+monotonic clock within a boot and count missing observations separately.
+Report end-to-end latency including timer waits, lock wait and hold time,
+and idle CPU and disk activity. Measure lookup hits, misses, pending and
+archived requests separately. Repeat with concurrent producers, resource
+contention and sustained arrivals. Report completed archive/remove pairs
+per hour, backlog growth and recovery after load subsides.
+
+For each route and workload report fixture type, sample count, median,
+p95, maximum, failures, holds and missing samples. Keep the earlier
+[N10 headroom](ACCEPTANCE_MATRIX.md) comparison separate. Do not compare
+a pending acknowledgement directly with a synchronous numeric ID as a
+claim of faster execution.
 
 ## Upcoming milestones
 
@@ -98,7 +122,7 @@ separately.
 | --- | --- | --- |
 | [v0.2.0 — Admission and operational improvements](https://github.com/git-ksk/pueue-admission/milestone/6) | #37, #38, #39, #43, #44 | Durable pre-launch deferral across workload classes, verifiable installation and upgrades, structured outcomes, measured fairness, dispatcher health diagnostics, and broader operational acceptance. Arbitrary third-party detached helpers remain unsupported without verified lifecycle integration. |
 
-Build on the completed #40/#42 and #41 acceptance boundaries while continuing #37/#39 and #38. Keep #61 separate from the explicitly owned direct helper already accepted in #42; never terminate an arbitrary detached process without positive ownership evidence. Keep deploy authorization and resource exclusivity intact; credential patterns must not determine execution eligibility. Each milestone requires its issue acceptance criteria, regression evidence, review and controlled rollout where applicable. Select additional native upgrade scenarios using the [risk-based release testing policy](risk-based-release-testing.md); it does not waive current v0.1.6 gates. Never automatically replay a started or ambiguous payload.
+Build on the completed #40/#42 and #41 acceptance boundaries while continuing #37/#39 and #38. Keep #61 separate from the explicitly owned direct helper already accepted in #42; never terminate an arbitrary detached process without positive ownership evidence. Keep deploy authorization and resource exclusivity intact; credential patterns must not determine execution eligibility. Each milestone requires its issue acceptance criteria, regression evidence, review and controlled rollout where applicable. Select additional native upgrade scenarios using the [risk-based release testing policy](risk-based-release-testing.md). Never automatically replay a started or ambiguous payload.
 
 ## Historical v0.1.0 plan
 
