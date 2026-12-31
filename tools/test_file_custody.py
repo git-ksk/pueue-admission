@@ -1,5 +1,6 @@
 """Real disposable owner-only files, no production state or credential access."""
 from pathlib import Path
+import ctypes
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from resource_file_custody import FileCustody, KEY_FILE, initialize
+from resource_file_custody import FileCustody, KEY_FILE, _acl_api, _no_acl, initialize
 from resource_payload import CustodyScope, KeyRef, PayloadUnavailable
 
 
@@ -66,6 +67,31 @@ class FileCustodyTests(unittest.TestCase):
             with self.assertRaises(PayloadUnavailable):p.identity(self.scope)
         finally:self.root.chmod(0o700)
         self.assertEqual(self.key.read_bytes(),raw)
+    def test_cached_acl_signatures_never_cache_results_or_errno(self):
+        _acl_api.cache_clear()
+        self.addCleanup(_acl_api.cache_clear)
+        # Use synthetic empty data. Change the ACL without touching the
+        # mode, path or opened descriptor; the next call must still deny.
+        first=self.root/"first"
+        second=self.root/"second"
+        for path in (first,second):path.touch(mode=0o600)
+        with patch.object(ctypes,"CDLL",wraps=ctypes.CDLL) as load:
+            with first.open("rb") as checked,second.open("rb") as clean:
+                fd=checked.fileno()
+                _no_acl(fd)
+                subprocess.run(["/bin/chmod","+a","everyone deny execute",str(first)],check=True,capture_output=True)
+                try:
+                    self.assertEqual(first.stat().st_mode&0o777,0o600)
+                    with self.assertRaises(PayloadUnavailable):_no_acl(fd)
+                    _no_acl(clean.fileno())
+                    with self.assertRaises(PayloadUnavailable):_no_acl(-1)
+                    _no_acl(clean.fileno())  # do not carry EBADF elsewhere
+                finally:
+                    subprocess.run(["/bin/chmod","-N",str(first)],check=True,capture_output=True)
+                _no_acl(fd)  # after removing the synthetic ACL only
+            with self.assertRaises(PayloadUnavailable):_no_acl(fd)
+        load.assert_called_once_with(None,use_errno=True)
+
     def test_acl_and_partial_initialization_hold(self):
         p=self.init();before=self.key.read_bytes()
         # An ACL entry is denied even when mode 0600 remains unchanged.

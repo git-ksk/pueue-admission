@@ -10,6 +10,7 @@ Notable user-facing changes will be recorded here. The project follows [Semantic
 - Reuse a single verified HOT history view per Stashed observation and within an exact keyed-ID lookup; keep independent release and enqueue fences.
 - Scope each independent dispatch target recheck to a pure authenticated history view; preserve full native/registry/key/metadata verification and the existing release fences.
 - Required before release, not yet accepted: automatic authenticated terminal archive/prune and fresh history-mode initialization with replay protection.
+- Reuse macOS ACL function signatures while querying every descriptor and checking the fresh result as before.
 - Protected intake uses a 20-second internal budget; dispatcher remains at 8 seconds. Report the 15-second outer CLI intake performance target separately from the 20-second internal hard budget. Native R6 intake observation is capped at 30 seconds with no uncertain replay.
 - Clean-install, upgrade-refusal, automatic archive and intake/dispatch budget acceptance are required before publication. See docs/ACCEPTANCE_MATRIX.md.
 
