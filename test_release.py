@@ -118,6 +118,112 @@ class Release(unittest.TestCase):
             key.chmod(0o640)
             self.assertEqual(install.custody_status(home),"FILE_METADATA_HELD")
 
+    def test_doctor_fresh_custody_metadata_and_denials(self):
+        import copy
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            home=Path(directory).resolve()/"private";install.manage("install",home)
+            state=home/".local/state";root=state/"resource-protected-v1"
+            root.mkdir(mode=0o700);cust=root/"custody";cust.mkdir(mode=0o700)
+            key=cust/"keys-v1.json";marker=state/"resource-protected-delivery-v1.json"
+            intent=state/"resource-history-fresh-required-v1.json"
+            mode=state/"resource-history-active-v1.json";required=home/".local/resource-history-required-v1.json"
+            active={"version":install.pkg.VERSION,"revision":"e"*40,"artifact_sha256":"f"*64}
+            base={"schema":3,"provider":"file","deployment":"a"*32,
+                  "manager_config":"b"*64,"queue_config":"c"*64,"key_file_sha256":"d"*64,
+                  "state":"PROTECTED_ACTIVE","mode":"fresh-private"}
+            closed={"schema":1,"mode":"fresh-private","state":"CLOSED",
+                    "revision":active["revision"],"artifact_sha256":active["artifact_sha256"],
+                    "manager_config":base["manager_config"],"deployment":base["deployment"],
+                    "queue_config":base["queue_config"],"enable_dispatch":False}
+            def put(path,value):
+                if os.path.lexists(path):path.unlink()
+                raw=json.dumps(value,sort_keys=True).encode();path.write_bytes(raw);path.chmod(0o600)
+                return hashlib.sha256(raw).hexdigest()
+            def fresh():
+                key.write_bytes(b"synthetic never read");key.chmod(0o600)
+                history={"epoch":"1"*32,"manifest":"2"*64};closed_sha=put(intent,closed)
+                mode_fields={**history,"origin":{"kind":"fresh-private","closed_sha256":closed_sha},
+                             "manager_config":base["manager_config"],"endpoint_config":base["queue_config"]}
+                history["marker_sha256"]=put(mode,{"data":mode_fields,"tag":"3"*64})
+                data={**base,"closed_sha256":closed_sha,"history":history}
+                activation_sha=put(marker,data)
+                put(required,{"data":{**history,"kind":"fresh-private","activation_sha256":activation_sha},"tag":"4"*64})
+                return data
+            def held():
+                self.assertTrue(install.custody_status(home,active).endswith("HELD"))
+            valid=fresh();paths=(key,marker,intent,mode,required)
+            before={path:(path.stat().st_mtime_ns,path.read_bytes()) for path in paths}
+            path_open=Path.open;os_open=os.open
+            def no_key_path(path,*args,**kwargs):
+                self.assertNotEqual(path,key);return path_open(path,*args,**kwargs)
+            def no_key_fd(path,*args,**kwargs):
+                self.assertNotEqual(path,key);self.assertNotEqual(path,str(key));return os_open(path,*args,**kwargs)
+            with patch.object(install.pkg,"private_file",wraps=install.pkg.private_file) as read, \
+                 patch.object(Path,"open",autospec=True,side_effect=no_key_path), \
+                 patch.object(os,"open",side_effect=no_key_fd):
+                self.assertEqual(install.custody_status(home,active),"FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED")
+                self.assertEqual({call.args[0] for call in read.call_args_list},{marker,intent,mode,required})
+            self.assertEqual(before,{path:(path.stat().st_mtime_ns,path.read_bytes()) for path in paths})
+            self.assertTrue(install.custody_status(home).endswith("HELD"))
+            self.assertTrue(install.custody_status(home,{**active,"revision":"8"*40}).endswith("HELD"))
+            self.assertTrue(install.custody_status(home,{**active,"version":"0.1.5"}).endswith("HELD"))
+            for name,change in (("unknown",lambda d:d.update(schema=4)),("bool",lambda d:d.update(schema=True)),
+                ("missing",lambda d:d.pop("history")),("extra",lambda d:d.update(extra=True)),
+                ("provider",lambda d:d.update(provider="other")),("zero",lambda d:d.update(deployment="0"*32)),
+                ("hash",lambda d:d.update(manager_config="G"*64)),("type",lambda d:d.update(queue_config=[])),
+                ("state",lambda d:d.update(state="CLOSED")),("mode",lambda d:d.update(mode="legacy")),
+                ("history-type",lambda d:d.update(history=[])),("history-missing",lambda d:d["history"].pop("manifest")),
+                ("history-drift",lambda d:d["history"].update(epoch="9"*32)),
+                ("history-hex",lambda d:d["history"].update(marker_sha256="x"*64))):
+                with self.subTest(marker=name):
+                    data=fresh();change(data);put(marker,data);held()
+            for name,change in (("schema",lambda d:d.update(schema=True)),("state",lambda d:d.update(state="PROTECTED_ACTIVE")),
+                ("type",lambda d:d.update(enable_dispatch=1)),("missing",lambda d:d.pop("enable_dispatch")),
+                ("extra",lambda d:d.update(extra=False)),("deployment",lambda d:d.update(deployment="8"*32)),
+                ("queue",lambda d:d.update(queue_config="8"*64)),("config",lambda d:d.update(manager_config="8"*64)),
+                ("revision",lambda d:d.update(revision="8"*40)),("artifact",lambda d:d.update(artifact_sha256="8"*64))):
+                with self.subTest(intent=name):
+                    data=fresh();changed=copy.deepcopy(closed);change(changed)
+                    data["closed_sha256"]=put(intent,changed);activation_sha=put(marker,data)
+                    put(required,{"data":{**data["history"],"kind":"fresh-private","activation_sha256":activation_sha},"tag":"4"*64});held()
+            for name,change in (("origin",lambda d:d.update(origin={"kind":"legacy"})),
+                ("manager",lambda d:d.update(manager_config="8"*64)),
+                ("endpoint",lambda d:d.update(endpoint_config="8"*64))):
+                with self.subTest(history_mode=name):
+                    data=fresh();v=json.loads(mode.read_bytes());change(v["data"])
+                    data["history"]["marker_sha256"]=put(mode,v);activation_sha=put(marker,data)
+                    put(required,{"data":{**data["history"],"kind":"fresh-private","activation_sha256":activation_sha},"tag":"4"*64});held()
+            for path in (marker,intent,mode,required,key):
+                for defect in ("missing","mode","symlink","hardlink","malformed"):
+                    if path==key and defect=="malformed":continue  # key bytes must not be read
+                    with self.subTest(path=path.name,defect=defect):
+                        fresh();peer=home/"peer"
+                        if defect=="missing":path.unlink()
+                        elif defect=="mode":path.chmod(0o640)
+                        elif defect=="malformed":path.write_bytes(b"not json")
+                        else:
+                            if defect=="symlink":path.rename(peer);path.symlink_to(peer)
+                            else:os.link(path,peer)
+                        try:held()
+                        finally:
+                            if os.path.lexists(path):path.unlink()
+                            if os.path.lexists(peer):peer.unlink()
+            for folder in (state,root,cust):
+                fresh();folder.chmod(0o750)
+                try:held()
+                finally:folder.chmod(0o700)
+                peer=folder.with_name(folder.name+"-peer");folder.rename(peer);folder.symlink_to(peer,target_is_directory=True)
+                try:held()
+                finally:folder.unlink();peer.rename(folder)
+            fresh()
+            with patch.object(install.os,"geteuid",return_value=-1):held()
+            marker.unlink();key.unlink()
+            self.assertEqual(install.custody_status(home,active),"PARTIAL_HELD")
+            for path in (intent,mode,required):path.unlink()
+            self.assertEqual(install.custody_status(home,active),"PREPARED_INACTIVE")
+
     def test_installed_runtime_requires_active_private_namespace(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

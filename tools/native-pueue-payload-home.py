@@ -225,7 +225,18 @@ class Fixture:
         self.run([PY,"-B",str(REPO/"install.py"),"initialize","--target",str(self.manager),"--confirm-instance",str(self.manager),"--artifact",artifact,
                   "--artifact-sha256",sha,"--revision",revision,"--confirm-offline"],env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
         setup=str(self.manager/".local/bin/resource-protected-setup")
-        self.run([setup,"prepare","--confirm-private"]);self.start()
+        def doctor(expected):
+            result=self.run([PY,"-B",str(REPO/"install.py"),"doctor","--target",str(self.manager)],
+                            env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
+            lines=result.splitlines()
+            need(b"File custody: "+expected.encode("ascii") in lines)
+            need(b"Version 0.1.6 revision "+revision.encode("ascii")+b" artifact SHA256 "+sha.encode("ascii") in lines)
+        self.stage="doctor-before-prepare"
+        doctor("NOT_PREPARED")
+        self.run([setup,"prepare","--confirm-private"])
+        self.stage="doctor-prepared-inactive"
+        doctor("PREPARED_INACTIVE")
+        self.start()
         for group,cap in (("unit",4),("cloud-review",4),("build",2),("heavy",1),("opportunistic",1)):
             self.cli("group","add",group,"--parallel",str(cap))
         self.cli("parallel","1")
@@ -279,6 +290,9 @@ else:print("LEGACY_FIXTURE")
         proof=self.run([PY,"-I","-B","-c",code,str(generation)],cwd=generation)
         need(proof.strip() in (b"FRESH_HISTORY_GENESIS_OK",b"LEGACY_FIXTURE"))
         fresh_history=proof.strip()==b"FRESH_HISTORY_GENESIS_OK"
+        if fresh_history:
+            self.stage="doctor-fresh-active"
+            doctor("FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED")
         authority=self.q/"worker-authority.json";old=authority.read_bytes()
         stable={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.state/"resource-protected-delivery-v1.json",self.q/"queue.yml",self.manager/".config/pueue-admission/config.json",self.q/"custody/keys-v1.json")}
         self.stage="keyed-intake"
@@ -360,8 +374,11 @@ else:print("LEGACY_FIXTURE")
         self.replay(deploy,"deploy-success",b"run\n")
         need(outcome.read_bytes()==proof)
         need(all(hashlib.sha256(p.read_bytes()).hexdigest()==v for p,v in stable.items()))
+        if fresh_history:
+            self.stage="doctor-after-lifecycle"
+            doctor("FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED")
         self.stage="scan";self.stop();self.scan()
-        return {"installed_synthetic_account_fixture":True,"fresh_authenticated_genesis":fresh_history,"manager_identity_unchanged":True,"normal_home_child_exit":0,
+        return {"installed_synthetic_account_fixture":True,"fresh_authenticated_genesis":fresh_history,"fresh_doctor_metadata_verified":fresh_history,"manager_identity_unchanged":True,"normal_home_child_exit":0,
                 "private_default_child_exit":0,"same_id_once_after_restart":True,"changed_home_hold":True,
                 "unsafe_mode_hold":True,"ordinary_deploy_child_exit":0,"deploy_invalid_submission_no_add":True,
                 "deploy_guard_hold":True,"deploy_exclusivity_hold":True,"deploy_worker_home_drift_hold":True,
