@@ -6,17 +6,42 @@ on:
 permissions:
   contents: read
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_base: ${{ steps.diff.outputs.docs_base }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 -I -B tools/ci_scope.py >> "$GITHUB_OUTPUT"
   regression:
-    runs-on: macos-15
+    needs: scope
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.scope.result == 'success' && needs.scope.outputs.docs_base && 'ubuntu-latest' || 'macos-15' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Check documentation whitespace and conflict markers
+        if: runner.os == 'Linux'
+        env:
+          BASE: ${{ needs.scope.outputs.docs_base }}
+        run: git diff --check "$BASE" HEAD --
+      - if: runner.os == 'macOS'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
       - name: Regression and custody source tests (isolated HOME, hash-pinned binary wheels)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
@@ -54,6 +79,8 @@ jobs:
           PATH="$lab/venv/bin:$PATH" ./run-tests.sh
           PATH="$lab/venv/bin:$PATH" RECOVERY_BASELINE_MEASURE=1 ./run-custody-tests.sh
   native-pueue:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || !needs.scope.outputs.docs_base) }}
     runs-on: macos-15
     timeout-minutes: 5
     steps:
@@ -95,6 +122,8 @@ jobs:
           python3 -B tools/native-pueue-custody-contract.py --pueue "$bin_dir/pueue" \
             --pueued "$bin_dir/pueued" --birth-probe "$bin_dir/custody-fixture-birth"
   compatible-package:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || !needs.scope.outputs.docs_base) }}
     runs-on: macos-15
     timeout-minutes: 50
     steps:
