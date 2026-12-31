@@ -95,8 +95,8 @@ def read_active(root, lock, login):
     need(not _present(root/"compatible-upgrade-pending.json"))
     raw=package.private_file(root/"selector.json",16384,0o600)
     data=package.strict_json(raw)
-    need(type(data) is dict and type(data.get("schema")) is int and data["schema"] in (1,2)
-         and data.get("state") == "PROTECTED_ACTIVE" and set(data)==(FIXED|({"history"} if data["schema"]==2 else set()))
+    need(type(data) is dict and type(data.get("schema")) is int and data["schema"] in (1,2,3)
+         and data.get("state") == "PROTECTED_ACTIVE" and set(data)==(FIXED|({"history"} if data["schema"] in (2,3) else set()))
          and data["lock"]==[lock.st_dev,lock.st_ino] and all(type(v) is int for v in data["lock"])
          and data["legacy_fenced"] is True
          and all(legacy.matches(regex,data[key]) for key,regex in
@@ -114,19 +114,44 @@ def read_active(root, lock, login):
     manifest=package.verify_generation(generation)
     need(manifest["artifact_sha256"]==data["artifact_sha256"] and manifest["revision"]==data["revision"])
     verify_manager(manager,generation,data)
-    if data["schema"]==2:
+    if data["schema"]!=3:need(not _present(local/FRESH_SELECTION))
+    if data["schema"] in (2,3):
         history=data["history"]
         need(type(history) is dict and set(history)=={"epoch","manifest","marker_sha256"}
              and legacy.matches(GEN,history["epoch"]) and all(legacy.matches(legacy.HEX,history[k]) for k in ("manifest","marker_sha256")))
         marker=package.private_file(config.load_config(manager).paths.state_dir/"resource-history-active-v1.json",4096,0o600)
         adoption=package.strict_json(package.private_file(manager/".local/resource-history-required-v1.json",4096,0o600))
+        expected={**history,"host_root":str(root)}
+        if data["schema"]==3:
+            verify_fresh_selection(root,manager,generation,raw,data)
+            expected={**history,"kind":"fresh-private","activation_sha256":data["activation_digest"]}
         need(digest(marker)==history["marker_sha256"] and type(adoption) is dict and set(adoption)=={"data","tag"}
-             and adoption["data"]=={**history,"host_root":str(root)} and legacy.matches(legacy.HEX,adoption["tag"]))
+             and adoption["data"]==expected and legacy.matches(legacy.HEX,adoption["tag"]))
     else:
         # A history-adopted manager cannot be silently routed using the
         # pre-adoption schema even if an old selector is reintroduced.
         need(not _present(manager/".local/resource-history-required-v1.json"))
     return raw,data,manager,generation
+
+
+FRESH_SELECTION="resource-fresh-selection-v1.json"
+
+
+def verify_fresh_selection(root,manager,generation,raw,data):
+    """An offline owner pins the exact ACTIVE selector after empty genesis."""
+    need(data["schema"]==3 and data["state"]=="PROTECTED_ACTIVE"
+         and data["manager_home"]==str(manager) and data["generation"]==generation.name
+         and generation==manager/".local/admission-versions"/data["generation"]
+         and (manager/".local/bin").resolve(strict=True)==generation
+         and not _present(root/"compatible-upgrade-pending.json"))
+    pin=package.strict_json(package.private_file(manager/".local"/FRESH_SELECTION,4096,0o600))
+    need(pin=={"root":str(root),"selector_sha256":digest(raw)})
+    path=manager/".local/state/resource-protected-delivery-v1.json"
+    activation=package.private_file(path,4096,0o600)
+    value=package.strict_json(activation)
+    need(digest(activation)==data["activation_digest"] and value["schema"]==3
+         and value["mode"]=="fresh-private" and value["state"]=="PROTECTED_ACTIVE"
+         and value["history"]==data["history"])
 
 
 def verify_manager(manager,generation,data):

@@ -253,6 +253,26 @@ if pkg.verify_generation(g)["version"]=="0.1.6":
         assert hi._sha(raw)==r["manifest_sha256"] and manifest["schema"]==2 and manifest["kind"]=="fresh"
         assert manifest["source_version"]=="0.1.6" and manifest["pairs"]==0 and manifest["native_tail"] is None
     assert (rt.S/"resource-history-fresh-required-v1.json").is_file()
+    # Bind the already verified empty manager to a disposable host selector.
+    # The rest of this lifecycle uses the pinned route, including restart,
+    # retirement and revoke. No previous queue is consulted.
+    root=normal/".local"/route.ROOT_NAME
+    root.mkdir(mode=0o700,parents=True)
+    pkg.write_file(root/"handoff.lock",b"",0o600)
+    with route.select_lock(normal) as (_,lock,stable,fd):
+        import fcntl
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        meta=pkg.verify_generation(g)
+        selected={"schema":3,"state":"PROTECTED_ACTIVE","lock":[lock.st_dev,lock.st_ino],
+                  "manager_home":str(rt.H),"generation":g.name,"revision":meta["revision"],
+                  "artifact_sha256":meta["artifact_sha256"],"manager_config":rt.CONFIG.identity_digest,
+                  "activation_digest":route.digest(t.endpoint.activation_raw),"history":t.endpoint.activation["history"],
+                  "legacy_digest":"1"*64,"quarantine_digest":None,"legacy_fenced":True}
+        raw=pkg.canonical(selected)
+        pkg.write_file(rt.H/".local"/route.FRESH_SELECTION,
+                       pkg.canonical({"root":str(root),"selector_sha256":route.digest(raw)}),0o600)
+        pkg.write_file(root/"selector.json",raw,0o600)
+        assert route.read_active(root,lock,normal)==(raw,selected,rt.H,g)
     print("FRESH_HISTORY_GENESIS_OK")
 else:print("LEGACY_FIXTURE")
 """

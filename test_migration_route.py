@@ -106,6 +106,30 @@ elif sys.argv[1:2]==["deploy"]:
     def read(self):
         return json.loads(self.log.read_bytes())
 
+    def test_clean_selection_binds_exact_generation_and_empty_genesis(self):
+        import resource_history_runtime as hr
+        marker=self.activation.parent/hr.MARKER
+        self.put(marker,b"genesis")
+        history={"epoch":"1"*32,"manifest":"2"*64,"marker_sha256":route.digest(marker.read_bytes())}
+        self.put(self.activation,{"schema":3,"mode":"fresh-private","state":"PROTECTED_ACTIVE","history":history})
+        sha=route.digest(self.activation.read_bytes())
+        self.put(self.mlocal/hr.REQUIRED,{"data":{**history,"kind":"fresh-private","activation_sha256":sha},"tag":"3"*64})
+        selected={**self.selection,"schema":3,"history":history,"activation_digest":sha}
+        self.put(self.selector,selected)
+        self.assertEqual(self.call("guard","check")[0],75)
+        pin=self.mlocal/route.FRESH_SELECTION
+        self.put(pin,{"root":str(self.routes),"selector_sha256":route.digest(self.selector.read_bytes())})
+        with patch.object(route,"login_home",return_value=self.login),patch.object(hr,"__file__",str(self.generation/"resource_history_runtime.py")):
+            self.assertEqual(self.call("guard","check")[0],0)
+            self.assertEqual(hr.fresh_host_exclusion(self.manager),self.routes)
+            for bad in ({**selected,"state":"CLOSED"},{**selected,"revision":"e"*40},self.selection):
+                self.put(self.selector,bad)
+                self.assertEqual(self.call("guard","check")[0],75)
+                with self.assertRaises((ValueError,RuntimeError)):hr.fresh_host_exclusion(self.manager)
+            self.put(self.selector,selected)
+            self.put(marker,b"drift")
+            self.assertEqual(self.call("guard","check")[0],75)
+
     def test_actual_submission_preserves_parameters_and_no_replay(self):
         prefix=["submit","unit","--label","fixture label","--request-id","new-key","--disk-mib","512"]
         cmd=["--","/bin/echo","a b","--payload-home","--","nonascii-雪"]

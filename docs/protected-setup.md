@@ -203,3 +203,17 @@ therefore require a deliberate idle window. An enabled policy holds new work at
 112 hot or 128 native rows by default. Review status and the oldest eligible
 jobs before intervening. Never repeat an uncertain removal, delete the journal
 or clear evidence by hand.
+
+## Existing host facade
+
+A host operator may bind a verified fresh instance to the existing handoff
+lock after drain. Keep the original selector CLOSED while preparing shims.
+Selector schema 3 binds the exact generation, activation digest and the
+fresh history tuple. An independent owner-only
+`.local/resource-fresh-selection-v1.json` in the new manager pins the
+canonical host route directory and the SHA-256 of the exact ACTIVE selector
+bytes. Publish ACTIVE last under the exclusive handoff lock. Changing the
+selection or removing the selector holds the pinned instance. Never replace
+its pin to resolve a mismatch. Schema 1 and 2 cannot select a fresh instance.
+The old legacy quarantine fence still applies to the facade. No protected
+history or payload keys are imported. Standalone installs need no selector.

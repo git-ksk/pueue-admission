@@ -212,14 +212,14 @@ def _host_selection(root,home):
     raw=private_file(selector,16384,0o600)
     data=strict_json(raw)
     schema=data.get("schema") if type(data) is dict else None
-    _need(type(schema) is int and schema in (1,2)
-          and set(data)==(route.FIXED|({"history"} if schema==2 else set()))
+    _need(type(schema) is int and schema in (1,2,3)
+          and set(data)==(route.FIXED|({"history"} if schema in (2,3) else set()))
           and data["state"] in ("PROTECTED_ACTIVE","CLOSED") and data["legacy_fenced"] is True
           and type(data["manager_home"]) is str and Path(data["manager_home"]).is_absolute()
           and hi._hex(data["generation"],hi._HEX32) and hi._hex(data["revision"],hi._REV)
           and all(hi._hex(data[k],hi._HEX64) for k in ("artifact_sha256","manager_config","activation_digest","legacy_digest"))
           and (data["quarantine_digest"] is None or hi._hex(data["quarantine_digest"],hi._HEX64)))
-    if schema==2:
+    if schema in (2,3):
         mode=data["history"]
         _need(hi._shape(mode,("epoch","manifest","marker_sha256")) and hi._hex(mode["epoch"],hi._HEX32)
               and all(hi._hex(mode[k],hi._HEX64) for k in ("manifest","marker_sha256")))
@@ -256,7 +256,13 @@ def fresh_host_exclusion(home):
     import resource_migration_route as route
     root=route.login_home()/".local"/route.ROOT_NAME
     selected=_host_selection(root,home)
-    _need(selected is None or selected[1]!=home)
+    if _present(home/".local"/route.FRESH_SELECTION):
+        from resource_package import strict_json
+        _need(selected is not None and selected[1]==home)
+        raw=selected[0]
+        route.verify_fresh_selection(root,home,Path(__file__).resolve().parent,raw,strict_json(raw))
+    else:
+        _need(selected is None or selected[1]!=home)
     return root
 
 
@@ -271,6 +277,7 @@ def preselect(transport):
     from resource_package import private_file,strict_json
     t=transport;required=RuntimeHistory.expected(t);local=RuntimeHistory.present(t)
     fresh=fresh_activation(t)
+    if not fresh:_need(not _present(t.rt.H/".local"/route.FRESH_SELECTION))
     _need(_present(t.rt.S/FRESH_INTENT)==fresh and
           (required is None or (required["data"].get("kind")=="fresh-private")==fresh))
     if fresh:_need(required is not None and local and _CLOSED_OBSERVATION is None)
@@ -290,8 +297,10 @@ def preselect(transport):
         root=Path(required["data"]["host_root"]) if required and not fresh else route.login_home()/".local"/route.ROOT_NAME
         selected=None
         selector=root/"selector.json"
-        found=_host_selection(root,t.rt.H)
-        if found is not None and found[1]==t.rt.H:
+        found=None if fresh else _host_selection(root,t.rt.H)
+        if fresh:
+            fresh_host_exclusion(t.rt.H)
+        elif found is not None and found[1]==t.rt.H:
             raw,_=found
             _need(not fresh and not _present(root/"compatible-upgrade-pending.json"))
             login=root.parent.parent
