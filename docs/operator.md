@@ -149,8 +149,9 @@ unknown evidence, changed authority or raw legacy dispatch intent remains
 HOLD, even if the native task looks stashed. Do not manually replay it.
 
 Use a new non-secret stable ID per logical operation. Save it before
-calling. A numeric response identifies the accepted native task. Retry
-only an identical keyed call after timeout or lost acknowledgement.
+calling. A numeric response identifies the accepted native task. After a
+timeout or lost acknowledgement, [look up the request](#recovering-a-lost-task-id)
+first. If a retry is independently authorized, use the identical keyed call.
 No new ID, unkeyed fallback, native restart of a task or automatic replay.
 A changed fingerprint, missing history or journal requires investigation.
 The v0.1.2 candidate adds a fixed `INTAKE HOLD stage=...` diagnostic to
@@ -380,6 +381,8 @@ Explicit protected task reads use a short, shared lock on the existing
 start-gate inode and one verified snapshot; they never create a lock or
 grant admission authority. Ordinary global status is unchanged.
 
+### Recovering a lost task ID
+
 If the numeric ID was lost after a keyed submission, use its original
 non-secret request ID from the owner login shell. This reads the selected
 protected deployment without reconstructing the command or working directory.
@@ -405,6 +408,8 @@ in the 20-second producer budget, `INTAKE HOLD stage=precommit-budget`
 means this attempt did not start a new registration. An existing keyed
 receipt can still be returned. A later timeout can leave partial state.
 Preserve it and inspect the original request before taking recovery action.
+
+### Observing multiple task IDs
 
 For 1 to 10 already accepted protected native task IDs, use a single explicit
 batch query in the protected epoch instead of repeating status calls. Run

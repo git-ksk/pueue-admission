@@ -16,6 +16,10 @@ The verified native CI target is macOS on Apple Silicon with Pueue 4.0.5 and Pyt
 
 ## Project status and roadmap
 
+Lost a protected submission's numeric task ID? Use
+[`observe protected request <request-id>`](docs/operator.md#recovering-a-lost-task-id)
+to check the original request without submitting work again.
+
 Use positional submission with `--request-id` for durable non-deploy work. A periodic dispatcher releases eligible stashes after conflict and recovery checks. Unkeyed compatibility submissions and separately authorized deploys use direct registration. Post-enqueue resource changes can still cause worker-slot waiting. Uncertain execution requires reconciliation. Actual payload exit is observed separately from native wrapper and cleanup results. A protected v2 request can explicitly opt into a directly owned sidecar using the [owned helper contract](docs/supervision-recovery.md#explicit-owned-helper); only its directly owned child is automatically terminated and reaped. Arbitrary detached grandchildren remain HOLD.
 
 See the [release roadmap](docs/roadmap.md), [v0.1.6 release evidence](docs/releasing.md#v016-clean-install-release-evidence), [releases](https://github.com/git-ksk/pueue-admission/releases), and [milestones](https://github.com/git-ksk/pueue-admission/milestones).
