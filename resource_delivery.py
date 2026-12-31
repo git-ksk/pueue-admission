@@ -870,7 +870,10 @@ class NativeDelivery:
                 record=h.index.resolve_alias(alias,entry["contract"]).record
                 if record is None:raise reject()
                 if record["state"]=="ARCHIVED":
-                    if matches or targets:raise reject()
+                    # Unkeyed routes use a token-derived alias. Only a
+                    # verified park registration had a registry timestamp.
+                    if (matches or targets or
+                            record["terminal_facts"]["telemetry"]["registry_created"] is None):raise reject()
                     result="ARCHIVED"
                 else:
                     if len(matches)!=1 or len(targets)!=1:raise reject()

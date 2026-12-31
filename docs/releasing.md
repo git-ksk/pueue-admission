@@ -16,7 +16,17 @@ This is a planned process; no release or production deployment is authorized by 
 
 v0.1.6 requires a [clean isolated installation](protected-setup.md), not a compatible upgrade from v0.1.5. The prior instance is preserved or retired separately; do not import its history. See [R1–R7](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change). Publication and an actual Mac cutover are separate actions.
 
-### Candidate with intake and observation changes
+### Independent review follow-up
+
+The review fixes change runtime code. Earlier timing and CI evidence below
+applies only to the identified commits. Repeat the candidate checks before
+publication. The updated package fixture checks malformed ZIPs and actual
+wheel tampering. Rollback now requires an active v0.1.5 task to finish,
+then verifies the original daemon's queue, receipt, cleanup fence and
+execution count after restart. The earlier fixture checked only the offline
+installation and doctor output.
+
+### Earlier candidate with intake and observation changes
 
 The tested commit is `7192f0ea46b71694a04b03c43c9d4b6e6099eee0`, tree
 `a60020011efd5ce09fab952603eb8980af6fd8e1`. Two independent builds from

@@ -384,15 +384,27 @@ grant admission authority. Ordinary global status is unchanged.
 ### Recovering a lost task ID
 
 If the numeric ID was lost after a keyed submission, use its original
-non-secret request ID from the owner login shell. This reads the selected
-protected deployment without reconstructing the command or working directory.
+non-secret request ID in the **same installation**. You do not need the
+original command or working directory. Request IDs are local to an instance.
+
+For a standalone installation, set `private_target` to the canonical absolute
+path of the original private HOME. Run the installed observer as the owner.
+
+```sh
+HOME="$private_target" "$private_target/.local/bin/resource-status" --json --request-id smoke-001
+```
+
+For a host with a configured migration facade, use the owner login shell
+with the normal login HOME. This command reads only the currently selected
+protected deployment. Confirm it still selects the original instance first.
 
 ```sh
 "$HOME/.local/bin/resource-migration-route" observe protected request smoke-001
 ```
 
-* `MATCH` includes a `receipt` with the native task ID and protected status
-  fields. Check the payload exit and cleanup fence separately.
+* `MATCH` includes the native task ID and protected status fields under
+  `payload_observation` (standalone) or `receipt` (facade). Check the payload
+  exit and cleanup fence separately.
 * `ARCHIVED` means the request is retained in history. No live task ID is returned.
 * `NOT_FOUND` means no match in this verified snapshot of this deployment.
 * Exit 75 means the observation is uncertain. Pending registration, conflicting

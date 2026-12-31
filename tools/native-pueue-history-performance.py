@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import stat
 import statistics
 import subprocess
@@ -289,14 +290,19 @@ class HistoryFixture(Fixture):
         self.installed("activate","--confirm-private","--client",self.client,"--daemon-pid",
                        str(self.child.pid),"--enable-dispatch")
 
-    def populate(self,count,*,start=0):
+    def populate(self,count,*,start=0,helpers=False):
         # Use the ordinary private CLI. Every successful seed has a real
         # started worker, exit receipt and unique marker, no imported rows.
         for n in range(start,start+count):
             mode="seed-"+str(n)
             work=self.root/("work-"+mode);work.mkdir(mode=0o700)
+            prefix=[]
+            if helpers and n in (0,1):
+                marker=str(self.manager/".local/bin/resource-owned-helper")
+                prefix=([marker,"--helper","/bin/sleep","25","--"] if n==0 else
+                        [marker,"--cooperative-helper",PY,"-I","-B","-c",COOPERATIVE,"--"])
             out,err=self.local("resource-submit",["unit","--label","performance-seed",
-                 "--disk-mib","128","--min-free-gib","10","--","/bin/sh","-c","printf 'run\\n' >> executions"],cwd=work)
+                 "--disk-mib","128","--min-free-gib","10","--",*prefix,"/bin/sh","-c","printf 'run\\n' >> executions"],cwd=work)
             ident=out.strip().decode()
             need(not err and ident.isdigit())
             self.terminal(ident,mode)
@@ -310,7 +316,20 @@ class HistoryFixture(Fixture):
             return self.local("resource-history-maintenance",list(args))[0]
         self.stage="retirement-enable"
         history("enable","--confirm-retirement","--hot-high","8","--hot-hard","9")
-        self.populate(9)
+        self.populate(9,helpers=True)
+        ids=sorted(self.rows(),key=int)
+        def token_of(row):
+            words=shlex.split(row["command"])
+            return words[words.index("--token")+1]
+        outcomes=self.state/"resource-outcomes"
+        first=token_of(self.rows()[ids[0]])
+        second=token_of(self.rows()[ids[1]])
+        done=outcomes/(first+"-helper-done.json")
+        need(done.is_file() and (outcomes/(second+"-helper-armed.json")).is_file())
+        # Incomplete evidence must hold only this candidate. Preserve and
+        # restore the exact original file inside this disposable fixture.
+        saved=self.root/"held-helper-proof"
+        done.rename(saved)
         for cycle in range(3):
             self.stage="retirement-capacity"
             before=self.rows()
@@ -319,12 +338,23 @@ class HistoryFixture(Fixture):
                  and status["removed"]==cycle)
             self.local("resource-submit",["unit","--label","capacity-denial","--","/usr/bin/true"],expected=75)
             need(self.rows()==before)
+            target=[ids[1],ids[0],ids[2]][cycle]
+            token=token_of(before[target])
+            def unkeyed_lookup():
+                out,err=self.local("resource-status",["--json","--request-id",token],expected=75)
+                need(not out and token.encode() not in err)
+            unkeyed_lookup()
             self.stage="retirement-archive"
             need(history("tick").strip()==b"HISTORY ARCHIVED" and self.rows()==before)
+            need(not list(outcomes.glob(token+"-*")))
+            unkeyed_lookup()
             self.stage="retirement-remove"
             need(history("tick").strip()==b"HISTORY REMOVED")
-            oldest=min(before,key=int)
-            need(self.rows()=={k:v for k,v in before.items() if k!=oldest})
+            need(self.rows()=={k:v for k,v in before.items() if k!=target})
+            unkeyed_lookup()
+            if cycle==0:
+                need((outcomes/(first+"-helper-intent.json")).is_file())
+                saved.rename(done)
             self.stage="retirement-refill"
             self.populate(1,start=9+cycle)
         status=json.loads(history("status"))
@@ -369,6 +399,22 @@ class HistoryFixture(Fixture):
         print(json.dumps({"dataset":str(self.root),"dataset_sha256":digest(data),"rows":count,
                           "candidate":a.revision,"artifact_sha256":a.sha256}),flush=True)
 
+
+COOPERATIVE="""import os,sys,subprocess,select,struct
+fds=tuple(int(os.environ['RESOURCE_COOPERATIVE_'+key+'_FD']) for key in ('STOP','READY','ACK'))
+worker='''
+import os,select,struct
+stop,ready,ack=(int(os.environ['RESOURCE_COOPERATIVE_'+k+'_FD']) for k in ('STOP','READY','ACK'))
+os.write(ready,struct.pack('>I',os.getpid()))
+os.close(ready)
+assert select.select([ack],[],[],8)[0] and os.read(ack,1)==b'A'
+os.close(ack)
+assert select.select([stop],[],[],25)[0] and os.read(stop,1)==b''
+'''
+child=subprocess.Popen([sys.executable,'-I','-B','-c',worker],pass_fds=fds,start_new_session=True)
+for fd in fds:os.close(fd)
+sys.exit(child.wait(timeout=35))
+"""
 
 ENTRY="""import sys,runpy
 from pathlib import Path
@@ -551,7 +597,18 @@ def main():
         f.restore(manifest);need(f.audit(a,count)==manifest["rows"])
         f.round_prefix="round-"+str(count)+"-"
         if a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)
-        else:result=f.run_current_route("unit","unit","keyed",expected_prior=count)[0]
+        else:
+            result=f.run_current_route("unit","unit","keyed",expected_prior=count)[0]
+            if count==3:
+                # Standalone owner lookup, without the host selector or the
+                # original submit directory. Keep it outside measured intake.
+                prior=f.rows()
+                key=f.round_prefix+"keyed"
+                out,err=f.local("resource-status",["--json","--request-id",key])
+                observed=json.loads(out)
+                need(not err and key.encode() not in out and observed["lookup"]=="MATCH"
+                     and observed["payload_observation"]==f.receipt(max(prior,key=int))
+                     and f.rows()==prior)
         print(json.dumps({"prior_rows":count,"scale_gate":count>=128 and not a.profile_stages,
                           "instrumented":a.profile_stages,"result":result}),flush=True)
         f.seal(a,len(f.rows()))

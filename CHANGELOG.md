@@ -13,6 +13,8 @@ Notable user-facing changes will be recorded here. The project follows [Semantic
 - Hold new protected history registrations before the first durable write when 12 seconds or less remain in the producer budget. The `precommit-budget` diagnostic identifies this condition. Later interruptions can still require reconciliation.
 - Scope each independent dispatch target recheck to a pure authenticated history view; preserve full native/registry/key/metadata verification and the existing release fences.
 - Add fresh authenticated history initialization and automatic terminal archive/prune for eligible records, with preserved replay protection.
+- Archive verified owned helper records with their job. Defer incomplete helper records without blocking later eligible jobs. Report selection timeouts and stale maintenance status.
+- Restrict archived request lookup to proven keyed registrations. Document the standalone observer separately from the selected host route.
 - Reuse macOS ACL function signatures while querying every descriptor and checking the fresh result as before.
 - Protected intake uses a 20-second internal budget; dispatcher remains at 8 seconds. Report the 15-second outer CLI intake performance target separately from the 20-second internal hard budget. Native R6 intake observation is capped at 30 seconds with no uncertain replay.
 - Isolated clean-install, prior-state refusal, rollback, retirement and 128-row performance evidence is recorded in [release verification](docs/releasing.md#v016-clean-install-release-evidence). The 15-second outer intake target passed; the stricter operational margin target did not.

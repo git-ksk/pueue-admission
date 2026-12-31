@@ -1,12 +1,15 @@
 """Retirement selection must be conservative without starving other candidates."""
 from datetime import datetime,timezone
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import resource_history_maintenance as actor
 import resource_history_remove as removal
+import resource_history_retirement as retirement
 import resource_history_index as hi
 import resource_waiting as waiting
 
@@ -34,6 +37,35 @@ class RetirementSelection(unittest.TestCase):
             for _ in range(3):self.assertEqual(self.choose(),(None,"BUSY"))
         self.tasks["4"]["status"]={"Stashed":{"enqueue_at":None}}
         self.assertEqual(self.choose()[0].ident,"1")
+
+    def test_selection_timeout_replaces_old_success_and_preserves_authority(self):
+        class Expired(BaseException):pass
+        with tempfile.TemporaryDirectory() as name:
+            root={"epoch":"a"*32,"runtime":{}}
+            h=SimpleNamespace(root=Path(name),keys={"mode":b"x"*32},read_root=lambda:(None,root))
+            t=SimpleNamespace(history_runtime=h,rt=SimpleNamespace(
+                ObservationExpired=Expired,observation_budget=lambda deadline:nullcontext(),
+                Gate=lambda wait:nullcontext()))
+            policy={"enabled":True,"limits":actor.DEFAULT}
+            with patch.object(actor,"_actor_lock",return_value=nullcontext(lambda:True)), \
+                 patch.object(actor,"_manager_selection",side_effect=Expired), \
+                 patch.object(retirement,"_retirement_host_scope",return_value=nullcontext(lambda:True)) as scope, \
+                 patch.object(actor,"_read_policy",return_value=(policy,None)), \
+                 patch.object(actor,"pressure",return_value={}), \
+                 patch.object(actor.time,"time",return_value=self.now) as clock:
+                self.assertTrue(actor.status(t)["stale"])
+                actor._health(h,root,"REMOVED",0,self.now-1)
+                for count in (1,2):
+                    self.assertEqual(actor.tick(t),"BUDGET")
+                    status=actor.status(t)
+                    self.assertFalse(status["stale"])
+                    self.assertEqual(status["last"]["reason"],"BUDGET")
+                    self.assertEqual(status["last"]["consecutive_deferred"],count)
+                clock.return_value+=2*actor.INTERVAL+1
+                self.assertTrue(actor.status(t)["stale"])
+                scope.return_value=nullcontext(lambda:False)
+                with self.assertRaises(hi.HistoryHeld):actor.tick(t)
+                self.assertEqual(actor.status(t)["last"],status["last"])
 
     def test_any_outcome_excludes_only_its_no_start_token(self):
         with tempfile.TemporaryDirectory() as name:

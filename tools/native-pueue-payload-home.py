@@ -80,6 +80,8 @@ def entry(root,*args):
         sys.argv=[str(generation/"resource-history-maintenance"),*args[1:]]
     elif args[:1]==("lookup",):
         sys.argv=[str(generation/"resource-status"),"--json","--request-id",args[1]]
+    elif args[:1]==("receipt",):
+        sys.argv=[str(generation/"resource-status"),"--json","--task",args[1]]
     elif args[:1]==("revoke",):
         sys.argv=[str(generation/"resource_park.py"),*args]
     else:sys.argv=[str(manager/".local/bin/resource-submit"),*args]

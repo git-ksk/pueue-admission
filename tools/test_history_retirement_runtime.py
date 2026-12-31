@@ -74,6 +74,20 @@ class RetirementRuntimeTests(unittest.TestCase):
         self.assertEqual(self.native_log.read_bytes(),b"private-synthetic-native-output")
         self.assertEqual(self.native,self.queue);self.assertEqual(set(self.calls[self.before_calls:]),{"status"})
         self.assertEqual(self.old,{name:__import__("pathlib").Path(name).read_bytes() for name in self.old})
+    def test_unexpected_helper_evidence_holds_before_archive_or_journal(self):
+        token=self.bound.token
+        before=self.h.index.current()
+        for suffix in ("-helper-intent.json","-helper-armed.json","-unknown.json"):
+            path=self.state/"resource-outcomes"/(token+suffix)
+            path.write_bytes(b"{}");path.chmod(0o600)
+            with self.subTest(suffix=suffix),self.assertRaises(hi.HistoryHeld):
+                self.archive()
+            self.assertEqual(path.read_bytes(),b"{}")
+            self.assertEqual(self.h.index.current(),before)
+            self.assertFalse(list(self.h.archive.iterdir()))
+            self.assertTrue((self.h.envelopes/(token+".bound")).exists())
+            path.unlink()
+
     def test_inbound_peer_blocks_before_archive_or_journal(self):
         self.queue["tasks"]["17"]["dependencies"]=[16]
         # The native raw peer drift also contradicts existing root authority.

@@ -204,6 +204,14 @@ therefore require a deliberate idle window. An enabled policy holds new work at
 jobs before intervening. Never repeat an uncertain removal, delete the journal
 or clear evidence by hand.
 
+The actor verifies and archives owned helper records with the matching
+launch and exit records. Incomplete helper evidence holds that candidate
+while other eligible jobs can still be retired. A selection timeout records
+`BUDGET` when the actor can revalidate its authority. For enabled policies,
+`status` reports `stale: true` if there is no health sample, its timestamp
+is in the future or it is older than two configured intervals. Check the
+actor and its access to the manager before relying on an older success.
+
 ## Existing host facade
 
 A host operator may bind a verified fresh instance to the existing handoff

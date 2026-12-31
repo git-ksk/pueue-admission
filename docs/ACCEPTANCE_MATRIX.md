@@ -6,6 +6,13 @@ The release-gate table records isolated evidence for the tested runtime source a
 
 ## v0.1.6 release criteria: clean install (breaking change)
 
+The results in this table predate the independent review fixes. R2 now
+requires restoration of the prior daemon and verification of its original
+task and receipt. R4 also exercises both owned helper protocols and an
+incomplete helper record. The nine-job fixture drives ticks explicitly.
+It does not establish scheduled launchd operation or throughput at the
+default 112-job limit. Recheck R1–R7 for the revised runtime.
+
 This section takes precedence over any later row, priority or backlog item that requires v0.1.5 history migration. Carrying old history forward is not supported in v0.1.6.
 
 Follow the [clean installation and rollback procedure](protected-setup.md).

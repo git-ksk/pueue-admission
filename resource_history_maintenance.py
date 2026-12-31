@@ -10,6 +10,7 @@ from datetime import datetime
 import hashlib
 import hmac
 import os
+import shlex
 import time
 
 from resource_payload import PrivateRecords
@@ -191,8 +192,19 @@ def _manager_selection(t,now):
                                 if name.endswith(".grant"):blocked.add(service.control.signed(lane,fd,name)["request"]["token"])
                     status=runpy.run_path(str(Path(t.rt.__file__).resolve().parent/"resource-status"))
                     identity_index=status["payload_identity_index"](obs.state)
+                    # One listing per selection. The writer independently
+                    # pins and verifies the exact files before retiring any.
+                    outcomes={}
+                    outcome_root=t.rt.S/"resource-outcomes"
+                    if t.rt.exists_strict(outcome_root):
+                        with PrivateRecords(outcome_root)._directory() as fd:
+                            names=os.listdir(fd)
+                            hi._need(len(names)<=retirement._MAX_DIRECTORY_ENTRIES)
+                            for name in names:
+                                outcomes.setdefault(name.partition("-")[0],set()).add(name)
                     def eligible(operation,ident,token,row):
                         if operation=="remove":
+                            if outcomes.get(token):return False
                             record=h.index.lookup_token(token)
                             return (record is not None and record["state"]=="ARCHIVED" and record["native_presence"]=="RETAINED"
                                     and record["binding"]["task_id"]==ident and "terminal_facts" in record)
@@ -205,9 +217,16 @@ def _manager_selection(t,now):
                             binding=dict(verified[2])[token]["binding"]
                             hc.no_start_terminal(row,binding)
                             if receipt["payload_state"]!="UNKNOWN" or receipt["wrapper_result"] is not None:return False
-                            return no_start_clear(t,h,token)
+                            return not outcomes.get(token) and no_start_clear(t,h,token)
                         if recovery._terminal(row["status"]) is None:return False
-                        return receipt["payload_state"]=="EXIT_OBSERVED"
+                        if receipt["payload_state"]!="EXIT_OBSERVED":return False
+                        projected=obs.state["tasks"][ident]
+                        words=shlex.split(projected["command"])
+                        try:
+                            expected=retirement.started_outcomes(t,token,ident,projected,words[words.index("--")+1:])
+                        except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError):
+                            return False
+                        return outcomes.get(token)==expected
                     choice,reason=choose(raw["tasks"],hot,cold_ids,root["native_tail"]["task_id"] if root["native_tail"] else None,
                                          blocked,eligible,now)
                 t._reconfirm_dispatch()
@@ -248,6 +267,11 @@ def status(t):
                      and raw==_signed(h,b"history-retirement-health-v1",value["data"]))
             result["last"]={k:v for k,v in value["data"].items() if k!="epoch"}
             hi._same_file(fd,HEALTH,pin)
+    # A busy gate or unavailable authority can prevent even the advisory
+    # timeout write. Never present an old sample as proof of a live actor.
+    last=result["last"]
+    result["stale"]=bool(result["enabled"] and (last is None or
+        not 0<=time.time()-last["time"]<=2*policy["limits"]["interval"]))
     return result
 
 def actor_identity(t,values):
@@ -319,6 +343,13 @@ def tick(t):
             with t.rt.observation_budget(deadline-CLEANUP_RESERVE_SECONDS):
                 choice,reason,root,policy=_manager_selection(t,now)
         except t.rt.ObservationExpired:
+            # Selection may have timed out before establishing authority.
+            # Reacquire it before writing health. Never start retirement here.
+            with archive._retirement_host_scope(t) as check,t.rt.Gate(wait=0):
+                hi._need(verify_actor() and check())
+                _,root=h.read_root()
+                policy,_=_read_policy(h,root)
+                if policy and policy["enabled"]:_health(h,root,"BUDGET",None,time.time())
             return "BUDGET"
         if choice is None:
             _health(h,root,reason,None,time.time())

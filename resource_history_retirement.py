@@ -253,9 +253,26 @@ def _source_proof(key,raw,hot,records,source,index_bytes,retired):
     return hmac.new(key,b"history-retirement-source-v1\0"+hi._canonical([
         raw.hex(),hot,records,_source_identity(source,retired),hi._sha(index_bytes),retired]),hashlib.sha256).hexdigest()
 
-def _source_specs(t,history,token,record,ident,*,no_start=False):
+def started_outcomes(t,token,ident,row,argv):
+    """Only retire helper files bound to the verified payload launch."""
+    import resource_owned_helper as helper
+    import resource_waiting as waiting
+    names={token+"-launch.json",token+"-exit.json"}
+    split=helper.split(argv,t.rt.B/"resource-owned-helper")
+    if split is not None:
+        protocol=split[2]
+        state=t.rt.S
+        launch=waiting.verified_launch(state,waiting.read_waiting_for_outcome(state,token),
+            task=ident,created=row["created_at"],token=token,kind=row["_protected_info"][0],
+            native=waiting.native_attempt(row["status"]))
+        helper.terminal(state,launch,protocol)
+        names.update(token+"-helper-"+part+".json" for part in ("intent","start","done"))
+        if protocol==helper.COOPERATIVE_PROTOCOL:names.add(token+"-helper-armed.json")
+    return names
+
+def _source_specs(t,history,token,record,ident):
     from resource_waiting import OUTCOME_SUFFIXES
-    outcomes={token+s for s in (OUTCOME_SUFFIXES if no_start else ("-launch.json","-exit.json"))}
+    outcomes={token+s for s in OUTCOME_SUFFIXES}
     return (("envelope",history.envelopes,lambda n:n.startswith(token+".") or n==record["alias"]+".intent"),
             ("diagnostic",history.diagnostics,lambda n:n.startswith(token+".")),
             ("manager",history.manager,lambda n:n=="resource-payload-token-"+token+".json"),
@@ -416,7 +433,13 @@ def _archive_locked(t,token,gate,controller,check_host,check_worker,output_check
             t._reconfirm_dispatch()
     # No read-only custody view survives any journal, ciphertext, registry,
     # index or source mutation. The exact captured private bytes are bounded.
-    source=_capture_sources(_source_specs(t,history,token,pair,ident,no_start=no_start))
+    source=_capture_sources(_source_specs(t,history,token,pair,ident))
+    # Bind helper proof to this attempt. The pre-journal _check_sources
+    # below revalidates the captured bytes and identities after this read.
+    outcomes=next(d for d in source.directories if d.category=="outcome")
+    expected_outcomes=set() if no_start else started_outcomes(t,token,ident,row,payload.argv)
+    hi._need({n for n in outcomes.entries if n.startswith(token+"-")}==expected_outcomes
+             and set(outcomes.selected)==expected_outcomes)
     envelope={k.split("/",1)[1] for k in source.items if k.startswith("envelope/")}
     expected={pair["alias"]+".intent",*(token+s for s in (".reserved",".sealed",".bound",".release"))}
     if bound.context.route!="park":expected.add(token+".direct-returned")
