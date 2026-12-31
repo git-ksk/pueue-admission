@@ -339,7 +339,36 @@ def observe_batch(ids,manager,generation,verify,lock_fd):
     return 0
 
 
+def observe_request(request,manager,generation,verify,lock_fd):
+    need(legacy.matches(legacy.REQUEST,request))
+    verify()
+    try:
+        result=run(manager,generation,"resource-status",["--json","--request-id",request],lock_fd,
+                   capture=True,timeout=10)
+    except subprocess.TimeoutExpired:raise ObservationHeld("OBSERVER_TIMEOUT") from None
+    if result.returncode!=0:raise ObservationHeld("OBSERVER_UNAVAILABLE")
+    try:
+        need(type(result.stdout) is bytes and len(result.stdout)<=4096)
+        obj=package.strict_json(result.stdout)
+        need(type(obj) is dict and obj["lookup"] in ("MATCH","NOT_FOUND","ARCHIVED"))
+        output={"lookup":obj["lookup"]}
+        if obj["lookup"]=="MATCH":
+            need(set(obj)=={"lookup","payload_observation"})
+            receipt=obj["payload_observation"]
+            ident=receipt["task_id"]
+            need(legacy.matches(legacy.ID,ident))
+            output["receipt"]=normalize_protected_receipt(receipt,ident)
+        else:need(set(obj)=={"lookup"})
+    except (TypeError,KeyError,ValueError,RuntimeError,OverflowError,RecursionError):
+        raise ObservationHeld("INVALID_RECEIPT") from None
+    verify()
+    print(json.dumps(output,separators=(",",":")))
+    return 0
+
+
 def observe(args, view, manager, generation, verify,lock_fd):
+    if len(args)==3 and args[:2]==["protected","request"]:
+        return observe_request(args[2],manager,generation,verify,lock_fd)
     if len(args)>=2 and args[0]=="protected" and args[1]=="status-batch":
         return observe_batch(args[2:],manager,generation,verify,lock_fd)
     need(len(args)==3 and args[0] in ("legacy","protected") and legacy.matches(legacy.ID,args[2]))

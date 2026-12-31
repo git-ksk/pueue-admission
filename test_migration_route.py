@@ -106,6 +106,22 @@ elif sys.argv[1:2]==["deploy"]:
     def read(self):
         return json.loads(self.log.read_bytes())
 
+    def test_protected_request_observation_filters_child_response(self):
+        key="key-never-echoed"
+        receipt=dict(task_id="16",pueue_state="Stashed",wrapper_result=None,payload_state="UNKNOWN",
+                     payload_exit_code=None,cleanup_fence="NO_FENCE_OBSERVED")
+        for value,expected in (({"lookup":"MATCH","payload_observation":receipt},0),
+                               ({"lookup":"NOT_FOUND"},0),({"lookup":"ARCHIVED"},0),
+                               ({"lookup":"MATCH","payload_observation":dict(receipt,task_id="bad")},75),
+                               ({"lookup":"NOT_FOUND","raw":key},75)):
+            child=subprocess.CompletedProcess([],0,json.dumps(value).encode(),b"")
+            with patch.object(route,"run",return_value=child) as call:
+                code,out,err=self.call("observe","protected","request",key)
+                self.assertEqual(code,expected)
+                self.assertNotIn(key,out+err)
+                self.assertEqual(call.call_args.args[2:4],("resource-status",["--json","--request-id",key]))
+                if expected==0:self.assertEqual(json.loads(out)["lookup"],value["lookup"])
+
     def test_clean_selection_binds_exact_generation_and_empty_genesis(self):
         import resource_history_runtime as hr
         marker=self.activation.parent/hr.MARKER

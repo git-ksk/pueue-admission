@@ -480,8 +480,12 @@ class RuntimeHistory:
         # registry/index selection changes inside this exact process.
         park.ROOT=self.registry;park.INDEX=self.registration_index
 
-    def hot_pairs(self, lane, *, migration=False):
+    def hot_pairs(self, lane, *, migration=False, verify_generation=False):
         """Read only bounded HOT envelopes; old manager+generation checks remain."""
+        if verify_generation:
+            entries=lane.current_projection()
+            _need(len(entries)<=hi.HOT_LIMIT)
+            return [(token,_record(lane,ctx,native)) for token,ctx,native in entries]
         with lane.store._directory() as fd:
             names=os.listdir(fd)
         intents=[n for n in names if re.fullmatch(r"[0-9a-f]{64}\.intent",n)]
@@ -500,7 +504,7 @@ class RuntimeHistory:
         return result
 
     def verify_hot(self,lane,*,allow_pending=False,allow_raw_pending=False):
-        witness,root=self.read_root();lane._current();pairs=self.hot_pairs(lane)
+        witness,root=self.read_root();pairs=self.hot_pairs(lane,verify_generation=True)
         _need(root["runtime"]["hot"]==hi.runtime_projection(pairs))
         pending=[t for t,r in pairs if r["binding"] is None]
         _need(pending==([] if root["runtime"]["pending_token"] is None else [root["runtime"]["pending_token"]])

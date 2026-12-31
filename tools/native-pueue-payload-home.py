@@ -78,6 +78,8 @@ def entry(root,*args):
                 raise
         maintenance.tick=traced_tick
         sys.argv=[str(generation/"resource-history-maintenance"),*args[1:]]
+    elif args[:1]==("lookup",):
+        sys.argv=[str(generation/"resource-status"),"--json","--request-id",args[1]]
     elif args[:1]==("revoke",):
         sys.argv=[str(generation/"resource_park.py"),*args]
     else:sys.argv=[str(manager/".local/bin/resource-submit"),*args]
@@ -295,9 +297,18 @@ else:print("LEGACY_FIXTURE")
             doctor("FILE_PRESENT_RUNTIME_VERIFICATION_REQUIRED")
         authority=self.q/"worker-authority.json";old=authority.read_bytes()
         stable={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.state/"resource-protected-delivery-v1.json",self.q/"queue.yml",self.manager/".config/pueue-admission/config.json",self.q/"custody/keys-v1.json")}
+        def lookup(key="payload-home-fixture-stable"):
+            raw=self.installed("lookup",key,cwd=self.root/"work-private")
+            need(key.encode() not in raw)
+            return json.loads(raw)
         self.stage="keyed-intake"
         ident=self.submit("normal");initial=self.rows();need(set(initial)=={ident} and "Stashed" in initial[ident]["status"])
         need(self.submit("normal")==ident and self.rows()==initial)
+        if fresh_history:
+            result=lookup()
+            need(result["lookup"]=="MATCH" and result["payload_observation"]["task_id"]==ident
+                 and result["payload_observation"]["pueue_state"]=="Stashed")
+            need(lookup("unknown-fixture-key")=={"lookup":"NOT_FOUND"} and self.rows()==initial)
         self.submit("normal",explicit=False,expected=75);need(self.rows()==initial)
         self.normal.chmod(0o775);self.submit("normal",expected=75);self.normal.chmod(0o755);need(self.rows()==initial)
         self.stage="restart"
@@ -310,6 +321,9 @@ else:print("LEGACY_FIXTURE")
         need(self.installed("audit","--protected").strip()==ident.encode());complete=self.terminal(ident,"normal")
         need(self.submit("normal")==ident and len(self.rows())==1 and self.rows()[ident]==complete)
         if fresh_history:
+            result=lookup()
+            need(result["lookup"]=="MATCH" and result["payload_observation"]["task_id"]==ident
+                 and result["payload_observation"]["payload_exit_code"]==0)
             self.stage="fresh-revoke"
             parked=self.installed("unit","--request-id","fresh-revoke","--label","fresh-revoke",
                                   "--","/usr/bin/true",cwd=self.root/"work-normal").strip().decode("ascii")
@@ -329,6 +343,7 @@ else:print("LEGACY_FIXTURE")
             need(self.rows()=={parked:before[parked]})
             status=json.loads(self.installed("history","status"))
             need(status["removed"]==1 and status["hot"]==1 and status["native"]==1)
+            need(lookup()=={"lookup":"ARCHIVED"})
             self.submit("normal",expected=75)
             need(self.rows()=={parked:before[parked]} and (self.root/"work-normal/executions").read_bytes()==b"run\n")
             self.installed("history","disable","--confirm-retirement")

@@ -71,7 +71,7 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         recovery_fixture.RecoveryTests.fresh_transport(self)
         self.b3.transport=self.transport;self.transport.history_runtime=self.b3
 
-    def native_call(self,args):
+    def native_call(self,args,*,timeout=None):
         self.calls.append(args[0])
         if args==['status','--json']:return json.dumps(self.queue).encode()
         if args[0]=='add':
@@ -118,6 +118,29 @@ class IntakeBoundaryMatrix(unittest.TestCase):
     def assert_prior_unchanged(self):
         self.assertEqual(self.queue['tasks']['16'],self.before['queue']['tasks']['16'])
         for name,contents in self.before['files'].items():self.assertEqual(Path(name).read_bytes(),contents)
+
+    def lookup(self,key):
+        with rt.observation_gate() as gate:
+            return self.transport.observe_request(gate,delivery.time.monotonic()+4,key)[:2]
+
+    def test_read_only_request_lookup_after_lost_reply_and_unknown_key(self):
+        self.fresh_transport()
+        self.assertEqual(self.lookup("prior-fixture-key"),("MATCH","16"))
+        self.assertEqual(self.lookup("missing-fixture-key"),("NOT_FOUND",None))
+        self.unchanged(self.before)
+        self.queue["tasks"]["16"]["created_at"]=datetime.now().astimezone().isoformat()
+        with self.assertRaises((ValueError,RuntimeError,rt.Deferred)):self.lookup("prior-fixture-key")
+
+    def test_lookup_holds_on_journal_or_registry_mismatch_without_repair(self):
+        self.journal.write_bytes(b"{}")
+        held=self.capture()
+        with self.assertRaises(PayloadUnavailable):self.lookup("missing-fixture-key")
+        self.unchanged(held)
+        self.journal.unlink()
+        self.index.write_bytes(b"{}")
+        held=self.capture()
+        with self.assertRaises(rt.Deferred):self.lookup("prior-fixture-key")
+        self.unchanged(held)
 
     def test_normal_keyed_bind_and_same_id_no_duplicate(self):
         self.assertEqual(self.submit('new-fixture-key'),(0,'17\n',''))
@@ -298,6 +321,41 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         self.assert_prior_unchanged()
         self.assertEqual(self.calls.count('add'),2)
         self.assertEqual(self.calls.count('enqueue'),1)
+
+    def test_low_remaining_budget_never_publishes_first_intent(self):
+        t=self.transport
+        original=t.require_commit_budget
+        def expire():
+            t._intake_deadline=delivery.time.monotonic()+11
+            original()
+        for key,kind in (("too-late","unit"),(None,"deploy")):
+            with self.subTest(kind=kind),patch.object(t,"require_commit_budget",side_effect=expire):
+                with self.assertRaisesRegex(rt.Deferred,"insufficient registration time"):
+                    self.submit(key,kind=kind,disk=1024)
+                self.assertEqual(self.failure_output,"INTAKE HOLD stage=precommit-budget\n")
+                self.unchanged(self.before)
+                self.assertIsNone(t._intake_deadline)
+        with patch.object(t,"require_commit_budget",side_effect=AssertionError("new intent")):
+            self.assertEqual(self.submit("prior-fixture-key"),(0,"16\n",""))
+        self.unchanged(self.before)
+
+    def test_projection_reads_each_history_record_once_and_detects_drift(self):
+        lane=self.transport.lane()
+        expected=self.b3.hot_pairs(lane)
+        with patch.object(lane,"_read_record",wraps=lane._read_record) as read:
+            self.assertEqual(self.b3.verify_hot(lane)[2],expected)
+        for suffix in (".intent",".bound",".reserved"):
+            self.assertEqual(sum(c.args[0].endswith(suffix) for c in read.call_args_list),1)
+        original=lane._history_pin
+        def drift(names):
+            pin=original(names)
+            if not getattr(drift,"seen",False):
+                drift.seen=True
+                path=next(self.history.glob("*.bound"))
+                path.write_bytes(path.read_bytes())
+            return pin
+        with patch.object(lane,"_history_pin",side_effect=drift),self.assertRaises(PayloadUnavailable):
+            self.b3.verify_hot(lane)
 
     def test_stashed_observation_rejects_root_or_metadata_change_inside_read(self):
         t=self.transport;h=self.b3;raw=t.raw();row=raw["tasks"]["16"]

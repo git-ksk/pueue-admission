@@ -28,6 +28,9 @@ from resource_diagnostics import ProtectedCapture
 NATIVE_LABEL="protected-resource-task-v4"
 _ROUTES=frozenset(("direct","park","readonly","deploy","cloud-run","parallel"))
 PROTECTED_INTAKE_BUDGET_SECONDS=20
+# The Mac N134 profile spent ~10s after the first durable registration
+# boundary. Leave two seconds of margin. This never extends the hard alarm.
+INTAKE_COMMIT_RESERVE_SECONDS=12
 # Equivalent protected producer reads only. Parallel and special profile/SDK
 # routes keep their existing path. No request-ID support added.
 _SCOPED_INTAKE_ROUTES=frozenset(("park","direct","deploy"))
@@ -251,9 +254,18 @@ class NativeDelivery:
     def intake_observation_scope(self,gate):
         if getattr(self,"_intake_observation",None) is not None or gate.fd is None:raise reject()
         pin=(gate,os.getpid(),threading.get_ident())
+        self._intake_deadline=time.monotonic()+PROTECTED_INTAKE_BUDGET_SECONDS
         self._intake_observation=pin
         try:yield
-        finally:self._intake_observation=None
+        finally:
+            self._intake_observation=None
+            self._intake_deadline=None
+
+    def require_commit_budget(self):
+        if (self.history_runtime is not None and getattr(self,"_intake_deadline",None) is not None
+                and self._intake_deadline-time.monotonic()<=INTAKE_COMMIT_RESERVE_SECONDS):
+            self.intake_stage("precommit-budget")
+            raise self.rt.Deferred("insufficient registration time; no new registration")
 
     @contextlib.contextmanager
     def _intake_read_lane(self):
@@ -273,7 +285,7 @@ class NativeDelivery:
 
     def intake_stage(self,stage):
         # Constant, privacy-safe failure diagnostics. No request ID/argv/tokens.
-        if stage not in ("initial-snapshot","context","registration-journal","pre-add-snapshot",
+        if stage not in ("precommit-budget","initial-snapshot","context","registration-journal","pre-add-snapshot",
                          "reservation","native-add","native-bind","post-bind-snapshot",
                          "registry-commit","index-commit","commit-confirmation","journal-retire"):raise reject()
         if getattr(self,"_intake_active",False):
@@ -665,8 +677,12 @@ class NativeDelivery:
             raw,cold,history_witness,history_root=self.history_runtime.partition(raw,lane)
             if cold_observation is not None:cold_observation.extend((cold,history_witness,history_root))
         self._hot_token_inventory(raw)
+        # A verified partition has already matched every HOT binding to a
+        # unique native row with the protected label and exact birth. Only
+        # pre-index managers need a second scan for raw impersonation.
         known={}
-        if (os.path.lexists(self.manager_root/_MANAGER_IDENTITY) or list(self.history.iterdir()) or list(self.diagnostic_root.iterdir())
+        if self.history_runtime is None and (os.path.lexists(self.manager_root/_MANAGER_IDENTITY)
+                or list(self.history.iterdir()) or list(self.diagnostic_root.iterdir())
                 or any(name.startswith("resource-payload-token-") for name in os.listdir(self.manager_root))):
             observation=lane or self.lane()
             with observation.store._directory() as fd:entries=os.listdir(fd)
@@ -822,6 +838,58 @@ class NativeDelivery:
                 self._reconfirm_dispatch()
                 return state,fingerprint,cold
         return state,fingerprint
+
+    def observe_request(self,gate,deadline,request):
+        """Read-only correlation. Never constructs a submission or invokes recovery."""
+        import resource_park as park
+        from resource_history_runtime import _record
+        h=self.history_runtime
+        if h is None or not _REQUEST.fullmatch(request):raise reject()
+        def check():
+            if (time.monotonic()>=deadline or self.rt.exists_strict(park.REGISTRATION)
+                    or park.journal_exists()):raise reject()
+        check()
+        with self.dispatch_read_scope(gate):
+            records,pin=park._dispatch_registry(leases=False)
+            if any(r["phase"]=="dispatching" for r in records.values()):raise reject()
+            lane=self.lane()
+            alias=lane.request_alias(request.encode("ascii"))
+            witness=h.index.current()
+            check()
+            evidence={"rows":{}}
+            state=self._scoped_snapshot(self.raw(timeout=deadline-time.monotonic()),evidence=evidence)
+            self.unfinished_direct()
+            matches=[(i,r) for i,r in records.items() if r.get("request_id")==alias]
+            targets=[i for i,(b,*_) in evidence["rows"].items() if b.context.request_alias==alias]
+            entry=h.index.lookup_alias(alias)
+            ident=None
+            if entry is None:
+                if matches or targets:raise reject()
+                result="NOT_FOUND"
+            else:
+                record=h.index.resolve_alias(alias,entry["contract"]).record
+                if record is None:raise reject()
+                if record["state"]=="ARCHIVED":
+                    if matches or targets:raise reject()
+                    result="ARCHIVED"
+                else:
+                    if len(matches)!=1 or len(targets)!=1:raise reject()
+                    ident,reg=matches[0]
+                    if targets!=[ident]:raise reject()
+                    bound,digest,contract,_=evidence["rows"][ident]
+                    row=state["tasks"][ident]
+                    if (entry["token"]!=bound.token or record!=_record(lane,bound.context,bound.native)
+                            or contract!=entry["contract"] or digest!=reg["fingerprint"]):raise reject()
+                    self.park_record(reg,bound,row,("parked","dispatched"),lane=lane)
+                    if reg["phase"]=="parked":
+                        if row["status"]!={"Stashed":{"enqueue_at":None}}:raise reject()
+                    elif not set(row["status"])<={"Queued","Running","Paused","Done"}:raise reject()
+                    result="MATCH"
+            if (h.index.current()!=witness or self._snapshot_metadata_pin()!=evidence["metadata"]
+                    or park._dispatch_witness(leases=False)!=pin):raise reject()
+            self._reconfirm_dispatch()
+            check()
+            return result,ident,state
 
     def capture_telemetry(self,gate,deadline,classify,*,now=None):
         # Same verified lane as the projection, not per-row reauthentication.
@@ -1188,6 +1256,7 @@ class NativeDelivery:
         name="resource-payload-token-"+token+".json"
         store=PrivateRecords(self.manager_root)
         if self.history_runtime is not None:
+            if ctx.route!="park":self.require_commit_budget()
             self.history_runtime.reserve(lane,token,ctx)
         # Independent state witness precedes envelope reservation/native add.
         # Lost/partial publication on either side is a permanent HOLD.

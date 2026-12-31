@@ -187,6 +187,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None):
  intent={'phase':'registering','token':token,'class':kind,'group':ad.GROUP[kind],'created':time.time(),'payload_hash':(rt.SOURCE_DELIVERY.request_hash(kind,label,disk,floor,cmd,cwd) if rt.SOURCE_DELIVERY is not None else hashlib.sha256(json.dumps(argv,separators=(',',':')).encode()).hexdigest()),'request_id':request_id}
  if protected and getattr(transport,'history_runtime',None) is not None:
   transport.history_runtime.check_pending_order(records,intent['created'])
+  transport.require_commit_budget()
  owned=write_registration_intent(intent)
  sync_state()
  try:rt.ensure_current_config()
