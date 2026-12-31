@@ -48,15 +48,49 @@ Keep submissions responsive as history grows and other agents compete for
 resources. Pueue remains the authoritative queue. Start with keyed work and
 preserve deploy authorization, resource exclusion and existing direct routes.
 
+### Responsibilities to prototype
+
+- **Intake** validates input, checks request identity, encrypts the payload
+  and durably records acceptance before returning a receipt. Use
+  [River's transactional enqueueing](https://riverqueue.com/docs/transactional-enqueueing),
+  [unique jobs](https://riverqueue.com/docs/unique-jobs) and
+  [Asynq's enqueue operations](https://github.com/hibiken/asynq/blob/master/internal/rdb/rdb.go#L78-L129)
+  as references for keeping deduplication and persistence atomic.
+- **Dispatcher** registers accepted work with Pueue asynchronously, checks
+  resources and revalidates authorization immediately before release.
+- **Reconciler** follows the [Kubernetes controller pattern](https://kubernetes.io/docs/concepts/architecture/controller/).
+  Compare durable intent with observed Pueue state after interruption.
+  Recover a proven match without adding another task. Hold ambiguous work.
+- **Maintenance** archives eligible terminal records and prunes native rows.
+  Preserve request identity and replay protection after pruning.
+
 | Planned change | How to verify it |
 | --- | --- |
 | Separate durable acceptance from dispatch. Define what the caller receives while native registration is pending, how it resolves to a task ID and how existing numeric-ID clients remain compatible. | Lose the reply, restart the dispatcher and query the original request. Confirm one native registration and no duplicate execution. |
 | Move expensive checks out of the intake lock where safe. Revalidate mutable evidence before publication and launch. | Measure lock hold time and history reads under concurrent submissions. Change authority or queue state between checks and confirm the operation holds. |
 | Isolate interrupted registrations when ownership and independence are proven. Preserve shared safety fences whenever evidence is ambiguous. | Interrupt each durable transition. Verify independent work can progress safely and that started or uncertain payloads are never replayed. |
-| Reduce dependence on completed history and measure latency using existing telemetry (#48). | Target **1 second or less** from keyed CLI invocation to durable acknowledgement on an idle host. Compare repeated runs at small, 128-row and 200-row histories. Report median and maximum, dispatcher time and time to launch separately. |
+| Increase archive and pruning throughput with bounded batches. | Under sustained arrivals and concurrent work, measure completed archive/prune cycles per hour, backlog growth, capacity restored and lock duration. Check that ineligible rows remain untouched. |
+| Evaluate SQLite as a local registration ledger with a unique request index. Keep the existing store as the comparison baseline. | Compare lookup and commit latency, contention and crash recovery. SQLite and Pueue cannot share a transaction. Interrupt the process on both sides of the native add and verify reconciliation without replay. |
 
-The one-second target is a design goal. Track the [N10 headroom criteria](ACCEPTANCE_MATRIX.md)
-separately so moving work to the dispatcher cannot hide a longer wait to start.
+### Proposed performance targets
+
+Use the prototype to assess feasibility before setting release requirements.
+Both columns are goals for repeated measurements on an idle host.
+
+| Measurement | Interim goal | Design goal |
+| --- | ---: | ---: |
+| Keyed CLI invocation to durable acknowledgement | ≤3 s | ≤1 s |
+| Dispatcher wall time for one eligible job, including pending native registration | ≤3 s | ≤2 s |
+| Read-only lookup by request ID, CLI invocation to verified response | ≤500 ms | ≤100 ms |
+| Keyed intake with 10,000 history records | ≤3 s | ≤1 s |
+
+Compare small, 128-row, 200-row and 10,000-row histories. Record active,
+archived and native row counts separately. Label synthetic fixtures and
+report sample counts, median, maximum, failures and holds for each route.
+Use existing telemetry (#48) to track time from submission to payload start
+alongside acknowledgement and dispatch. Repeat under contention to detect
+delays shifted to the dispatcher. Report [N10 headroom](ACCEPTANCE_MATRIX.md)
+separately.
 
 ## Upcoming milestones
 
