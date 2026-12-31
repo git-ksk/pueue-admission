@@ -100,7 +100,7 @@ def repeat_capacity(count, prior_rows):
 
 class HistoryFixture(Fixture):
     def local(self,program,args,*,cwd=None,expected=0):
-        need(program in ("resource-submit","resource_park.py","resource-status","resource-guard"))
+        need(program in ("resource-submit","resource_park.py","resource-status","resource-guard","resource-history-maintenance"))
         result=subprocess.run([PY,"-I","-B","-c",ENTRY,str((self.manager/".local/bin").resolve()),str(self.normal),program,*args],
             env=self.runtime,cwd=cwd or self.root,stdin=subprocess.DEVNULL,capture_output=True,timeout=60)
         self.absent(result.stdout+result.stderr)
@@ -264,29 +264,33 @@ class HistoryFixture(Fixture):
 
     def exercise_retirement(self):
         """Reach the smallest supported HOT cap, then refill after each cycle."""
+        # Seed workers use the installed command. The payload-HOME fixture
+        # substitutes its own worker prefix and cannot attest these rows.
+        def history(*args):
+            return self.local("resource-history-maintenance",list(args))[0]
         self.stage="retirement-enable"
-        self.installed("history","enable","--confirm-retirement","--hot-high","8","--hot-hard","9")
+        history("enable","--confirm-retirement","--hot-high","8","--hot-hard","9")
         self.populate(9)
         for cycle in range(3):
             self.stage="retirement-capacity"
             before=self.rows()
-            status=json.loads(self.installed("history","status"))
+            status=json.loads(history("status"))
             need(len(before)==status["hot"]==9 and status["pressure"]=="HARD"
                  and status["removed"]==cycle)
             self.local("resource-submit",["unit","--label","capacity-denial","--","/usr/bin/true"],expected=75)
             need(self.rows()==before)
             self.stage="retirement-archive"
-            need(self.installed("history","tick").strip()==b"HISTORY ARCHIVED" and self.rows()==before)
+            need(history("tick").strip()==b"HISTORY ARCHIVED" and self.rows()==before)
             self.stage="retirement-remove"
-            need(self.installed("history","tick").strip()==b"HISTORY REMOVED")
+            need(history("tick").strip()==b"HISTORY REMOVED")
             oldest=min(before,key=int)
             need(self.rows()=={k:v for k,v in before.items() if k!=oldest})
             self.stage="retirement-refill"
             self.populate(1,start=9+cycle)
-        status=json.loads(self.installed("history","status"))
+        status=json.loads(history("status"))
         need(status["removed"]==3 and status["native"]==status["hot"]==9)
         need(all((self.root/f"work-seed-{n}/executions").read_bytes()==b"run\n" for n in range(12)))
-        self.installed("history","disable","--confirm-retirement")
+        history("disable","--confirm-retirement")
         self.stop()
         print(json.dumps({"capacity_restored":3,"executions":12,"native":9}))
 
