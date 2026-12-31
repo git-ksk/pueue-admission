@@ -203,7 +203,10 @@ jobs:
           HOME="$lab/cooperative-home" "$lab/venv/bin/python" -B tools/native-pueue-owned-helper.py \
             --pueue "$lab/pueue" --pueued "$lab/pueued" --cooperative
           mkdir "$lab/previous"
-          git archive "$tag" | tar -x -C "$lab/previous"
+          # BSD tar can stop at the end marker before Git writes its final
+          # padding. Check both commands independently under pipefail.
+          git archive --format=tar --output="$lab/previous.tar" "$tag"
+          tar -xf "$lab/previous.tar" -C "$lab/previous"
           HOME="$lab/cooperative-home" "$py" -B tools/native-pueue-clean-install.py \
             --previous-installer "$lab/previous/install.py" --old-artifact "$lab/old.zip" --old-sha256 "$old_sha" --old-revision "$old" \
             --pueue "$lab/pueue" --pueued "$lab/pueued" --artifact "$lab/new.zip" --sha256 "$new_sha" --revision "$new"
