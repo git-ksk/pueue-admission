@@ -14,6 +14,10 @@ This is a planned process; no release or production deployment is authorized by 
 
 ## v0.1.6 clean-install release evidence
 
+**Historical evidence only.** The intake and observation changes after
+`995f751` require fresh candidate verification including R6 and R7.
+The documentation-only evidence transfer below does not apply to these changes.
+
 v0.1.6 requires a [clean isolated installation](protected-setup.md), not a compatible upgrade from v0.1.5. The prior instance is preserved or retired separately; do not import its history. See [R1–R7](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change). Publication and an actual Mac cutover are separate actions.
 
 The tested runtime revision is `995f751655d3b3067eae175c6d8cffceb109f31b`, tree `7f95686ef180cfc69e1fbce4260683a08c84db79`. Its reproducible macOS arm64 CPython 3.14 candidate ZIP has SHA-256 `ffb7836d411562f6116dc54dbaa8642d6089a05ec5145b665f65b80eb4088673`. This is the **tested candidate** digest, not the checksum to use for a distinct publication commit.

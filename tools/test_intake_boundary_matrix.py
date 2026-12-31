@@ -131,6 +131,17 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         self.queue["tasks"]["16"]["created_at"]=datetime.now().astimezone().isoformat()
         with self.assertRaises((ValueError,RuntimeError,rt.Deferred)):self.lookup("prior-fixture-key")
 
+    def test_lookup_rejects_ambiguous_mapping_missing_custody_and_expiry(self):
+        records=park.read()
+        records["17"]=copy.deepcopy(records["16"])
+        with patch.object(park,"read",return_value=records),self.assertRaises(PayloadUnavailable):
+            self.lookup("prior-fixture-key")
+        with patch.object(ManagedLane,"_continuity",side_effect=PayloadUnavailable),self.assertRaises(PayloadUnavailable):
+            self.lookup("missing-fixture-key")
+        with rt.observation_gate() as gate,self.assertRaises(PayloadUnavailable):
+            self.transport.observe_request(gate,0,"prior-fixture-key")
+        self.unchanged(self.before)
+
     def test_lookup_holds_on_journal_or_registry_mismatch_without_repair(self):
         self.journal.write_bytes(b"{}")
         held=self.capture()

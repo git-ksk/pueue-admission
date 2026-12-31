@@ -4,6 +4,10 @@ This is the acceptance contract for the resource-admission product, not a list o
 
 The release-gate table records isolated evidence for the tested runtime source at revision `995f751655d3b3067eae175c6d8cffceb109f31b`. Historical development scenarios remain scoped to the versions and use cases named. See the [release verification record](releasing.md#v016-clean-install-release-evidence) for artifact identity, checks and evidence-transfer rules.
 
+**Current candidate pending verification.** The results below predate the
+intake budget check, history scan changes and request observation. Repeat
+the affected gates including R6 and R7 on the publication candidate.
+
 ## v0.1.6 release criteria: clean install (breaking change)
 
 This section takes precedence over any later row, priority or backlog item that requires v0.1.5 history migration. Carrying old history forward is not supported in v0.1.6.
@@ -79,6 +83,14 @@ All six ordinary keyed classes are separate rows rather than one generic success
 | A05.3 cancellation / recycled identity after an ambiguous registration | Generic operator cancellation of an unbound or sealed uncertain direct registration is **not** implemented by B3. Exact separately authorized single-native cancellation is outside routine API; prove prior identity retired and native absence durable, preserve evidence, a recycled numeric ID with another token/birth is a different job. No arbitrary deletion, replay or automated repair. | S `test_history_lookup.py::test_historical_reused_numeric_id_never_binds_current_receipt`, `test_payload_outcome.py::test_native_restart_same_id_token_created_at_does_not_bind_old_exit`; N `native-pueue-cancel-recovery.py` terminal orphan case only | UNSUPPORTED general cancellation/replay; source identity HOLD fixture PASS, exact .6 isolated deny/recycle scenario NOT RUN (P1). Operator-only historical intervention is not a product API test. |
 
 ### A04. Registration and acknowledgment boundary fault table
+
+For keyed acknowledgment loss also verify the [operator lookup](operator.md).
+`tools/test_intake_boundary_matrix.py` checks a fresh observer, an unknown
+key, ambiguity, missing custody, expiry, identity drift and interrupted
+registration without writes. `tools/native-pueue-payload-home.py` checks
+parked, completed and archived observations from a different directory.
+Exercise low remaining time on both keyed and direct submissions before the
+first durable write and verify that an existing receipt is still available.
 
 For each boundary compare native row count/identity, authoritative registry/index, exact journals/intent, ciphertext/receipt and execution count. Run normal and each independently induced failure; no destructive reset or retry on ambiguous state. The source reference describes tested contract, not actual H/N result.
 

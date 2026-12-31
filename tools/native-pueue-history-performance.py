@@ -23,7 +23,7 @@ PROTECTED_INTAKE_BUDGET_SECONDS=20
 INTAKE_PERFORMANCE_TARGET_SECONDS=15
 INTAKE_OBSERVATION_SECONDS=30
 DISPATCH_DEADLINE_SECONDS=8
-PROFILE_STAGES=("intake-start","initial-snapshot","context","registration-journal","pre-add-snapshot",
+PROFILE_STAGES=("intake-start","initial-snapshot","context","precommit-budget","registration-journal","pre-add-snapshot",
                 "reservation","native-add","native-bind","post-bind-snapshot","registry-commit",
                 "index-commit","commit-confirmation","journal-retire")
 PROFILE_OPERATIONS=("producer_budget","unfinished_direct","release","native","verify_hot","hot_pairs","_partition")

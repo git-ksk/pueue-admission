@@ -380,6 +380,32 @@ Explicit protected task reads use a short, shared lock on the existing
 start-gate inode and one verified snapshot; they never create a lock or
 grant admission authority. Ordinary global status is unchanged.
 
+If the numeric ID was lost after a keyed submission, use its original
+non-secret request ID from the owner login shell. This reads the selected
+protected deployment without reconstructing the command or working directory.
+
+```sh
+"$HOME/.local/bin/resource-migration-route" observe protected request smoke-001
+```
+
+* `MATCH` includes a `receipt` with the native task ID and protected status
+  fields. Check the payload exit and cleanup fence separately.
+* `ARCHIVED` means the request is retained in history. No live task ID is returned.
+* `NOT_FOUND` means no match in this verified snapshot of this deployment.
+* Exit 75 means the observation is uncertain. Pending registration, conflicting
+  evidence, unavailable keys or expiry of the four-second read budget can
+  cause this. Repeat the read after the condition clears.
+
+No lookup result authorizes a retry. The lookup cannot submit, repair or
+release work. It does not support unkeyed deploys or the legacy queue.
+
+Protected history intake checks remaining time before writing the first
+registration intent or direct reservation. If 12 seconds or less remain
+in the 20-second producer budget, `INTAKE HOLD stage=precommit-budget`
+means this attempt did not start a new registration. An existing keyed
+receipt can still be returned. A later timeout can leave partial state.
+Preserve it and inspect the original request before taking recovery action.
+
 For 1 to 10 already accepted protected native task IDs, use a single explicit
 batch query in the protected epoch instead of repeating status calls. Run
 this from the owner login shell (not with the private manager HOME):
