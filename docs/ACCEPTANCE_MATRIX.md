@@ -2,11 +2,7 @@
 
 This is the acceptance contract for the resource-admission product, not a list of incidents. Start with the supported entry points, then exercise every ownership/state transition, boundary, concurrent observation, failure and recovery. **A source test, a native `Done`, and a live acceptance are different evidence.** This document records verification scope, not publication or a live update.
 
-The release-gate table records isolated evidence for the tested runtime source at revision `995f751655d3b3067eae175c6d8cffceb109f31b`. Historical development scenarios remain scoped to the versions and use cases named. See the [release verification record](releasing.md#v016-clean-install-release-evidence) for artifact identity, checks and evidence-transfer rules.
-
-**Current candidate pending verification.** The results below predate the
-intake budget check, history scan changes and request observation. Repeat
-the affected gates including R6 and R7 on the publication candidate.
+The release-gate table records isolated evidence for the tested runtime source at revision `7192f0ea46b71694a04b03c43c9d4b6e6099eee0`, including the intake budget check, history scan changes and request observation. Historical development scenarios remain scoped to the versions and use cases named. See the [release verification record](releasing.md#v016-clean-install-release-evidence) for artifact identity, checks and evidence-transfer rules.
 
 ## v0.1.6 release criteria: clean install (breaking change)
 
@@ -25,7 +21,7 @@ registry, native or custody data into the new instance.
 | R4 automatic archive | Enabled actor archives and removes eligible terminal tasks and restores capacity under sustained arrivals. Any outcome evidence file (all `OUTCOME_SUFFIXES`) excludes a no-start task, and one held candidate does not block later ones. Behavior with persistent Paused/Queued work is defined and tested. | PASS (C/N/H), bounded: real fixture with nine-job cap, three capacity-restoring cycles; source negatives cover held/dependent/active rows, no-start evidence and partial transactions. |
 | R5 resource exclusion | Resource contention, leases, cross-class exclusion and fault/reconcile holds. | PASS (C/N/H) for supported fixtures: native protected deploy/guard/exclusion, cooperative helper recovery, and source admission/lease/fault tests. No live queue mutation. |
 | R6 performance | With at least 128 accumulated rows on the exact candidate artifact: require a successful protected intake under the internal 20s budget and actual dispatcher wall <8s. Run intake with a 30s outer CLI observation ceiling (not a second 20s cutoff). Report the <15s outer intake performance target and headroom (N10) separately. Generating 128 real tasks on every run is not required: a test dataset may be reused if it matches the candidate history format and passes integrity verification; regenerate it when the format changes. Use the [private dataset procedure](history-performance.md). | PASS (N): uninstrumented Mac N128; six successful once-only payloads. Outer intake <15s and dispatcher <8s; N10 stricter margin not met. |
-| R7 regression and CI | `./run-tests.sh`, `./run-custody-tests.sh`, and `regression`, `native-pueue`, `compatible-package` on the same final commit. The `compatible-package` job checks refusal, offline rollback and the fresh lifecycle. | PASS (H): exact-head push CI at 995f751 and separate PR merge checkout e4486b9, both 3/3. Hosted logs record 555 regression and 336 custody tests. Verify exact publication commit separately. |
+| R7 regression and CI | `./run-tests.sh`, `./run-custody-tests.sh`, and `regression`, `native-pueue`, `compatible-package` on the same final commit. The `compatible-package` job checks refusal, offline rollback and the fresh lifecycle. | PASS (H): push CI at 7192f0e and PR merge checkout f058010, both 3/3 after retrying unassigned jobs. Hosted logs record 556 regression and 341 custody tests. Verify exact publication commit separately. |
 
 Not release gates for v0.1.6: N128/N200 old-history migration, migrated COLD history, and migration parity or recovery rows (D01.2, D01.3, N3, N4).
 

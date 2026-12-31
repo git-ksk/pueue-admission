@@ -8,6 +8,9 @@ Notable user-facing changes will be recorded here. The project follows [Semantic
 - #45: Authenticated alias/token index, retained terminal history proofs and bounded hot payload/registry reads for history created by v0.1.6.
 - #53: Skip terminal rows before pending-group token parsing; preserve existing active-group validation and scheduler semantics.
 - Reuse a single verified HOT history view per Stashed observation and within an exact keyed-ID lookup; keep independent release and enqueue fences.
+- Reuse verified registration records during a history scan and check for changes before returning the result.
+- #81: [Look up a lost task ID](docs/operator.md#recovering-a-lost-task-id) with `observe protected request <request-id>` without resubmitting work. An inconclusive read remains on hold.
+- Hold new protected history registrations before the first durable write when 12 seconds or less remain in the producer budget. The `precommit-budget` diagnostic identifies this condition. Later interruptions can still require reconciliation.
 - Scope each independent dispatch target recheck to a pure authenticated history view; preserve full native/registry/key/metadata verification and the existing release fences.
 - Add fresh authenticated history initialization and automatic terminal archive/prune for eligible records, with preserved replay protection.
 - Reuse macOS ACL function signatures while querying every descriptor and checking the fresh result as before.

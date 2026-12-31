@@ -32,16 +32,15 @@ clean isolated installation. History from v0.1.5 is not migrated.
   by request ID without resubmitting (#81). Distinguish a verified match,
   archived history, a verified miss and an inconclusive read.
 
-### Remaining before publication
+### Candidate verification and remaining publication steps
 
-- Verify the [R1–R7 release criteria](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change)
-  against the final candidate. Repeat R6 with at least 128 rows after the
-  intake changes. Require successful intake within the internal 20-second
-  budget and dispatcher time below 8 seconds. Report the outer intake
-  target of under 15 seconds separately.
-- Complete regression, custody and all three CI jobs on the final commit.
-  Verify the rebuilt artifact and record [release evidence](releasing.md#v016-clean-install-release-evidence).
-  The earlier 128-row measurements apply to the previous runtime only.
+The runtime at `7192f0e` passed the isolated [R1–R7 criteria](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change).
+With 128 starting rows, the slowest intake was 12.211 seconds and the
+slowest dispatch was 5.648 seconds. The stricter N10 targets remain open.
+
+Before publication, complete independent review, verify CI and rebuild
+the package on the exact release commit. Follow the [evidence transfer rules](releasing.md#publication-commit-verification)
+and obtain maintainer approval for the tag and release.
 
 ## v0.1.7 — Intake and recovery architecture
 

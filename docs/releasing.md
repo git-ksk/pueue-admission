@@ -14,11 +14,50 @@ This is a planned process; no release or production deployment is authorized by 
 
 ## v0.1.6 clean-install release evidence
 
-**Historical evidence only.** The intake and observation changes after
-`995f751` require fresh candidate verification including R6 and R7.
-The documentation-only evidence transfer below does not apply to these changes.
-
 v0.1.6 requires a [clean isolated installation](protected-setup.md), not a compatible upgrade from v0.1.5. The prior instance is preserved or retired separately; do not import its history. See [R1–R7](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change). Publication and an actual Mac cutover are separate actions.
+
+### Candidate with intake and observation changes
+
+The tested commit is `7192f0ea46b71694a04b03c43c9d4b6e6099eee0`, tree
+`a60020011efd5ce09fab952603eb8980af6fd8e1`. Two independent builds from
+the same isolated Mac checkout produced byte-identical ZIPs. The
+[push package job](https://github.com/git-ksk/pueue-admission/actions/runs/52923593298/job/163855835566)
+produced the same SHA-256, `6b0e9bd1fda6834aba5dea74dea6654c97c26eb28999f5950875736c6e12f1cd`.
+Use this checksum only for that candidate.
+
+[Push CI](https://github.com/git-ksk/pueue-admission/actions/runs/52923593298)
+passed all three jobs after retrying jobs that did not acquire a hosted Mac.
+The [regression log](https://github.com/git-ksk/pueue-admission/actions/runs/52923593298/job/163855835582)
+records 556 regression and 341 custody tests. The package fixture preserved
+the previous installation, refused a nonempty queue, verified offline rollback
+and exercised a fresh protected lifecycle. With a nine-job cap, three
+archive/remove/refill cycles allowed 12 total executions.
+
+[PR CI](https://github.com/git-ksk/pueue-admission/actions/runs/52923598312)
+passed the same three jobs on GitHub's merge checkout
+`f0580102bf41671657f00d9a4658086917483444`. Only the unassigned regression
+job required a retry. Both suites passed with the same counts.
+
+The isolated Mac passed R6 with the same ZIP. After creating 128 native
+history rows and restarting the fixture, the uninstrumented driver alternated
+two routes. Each row count below is the number present before that trial.
+The deploy cases used a harmless marker command. All six payloads ran once,
+returned exit 0 and left no cleanup fence. Each keyed retry returned the
+original ID both before dispatch and after completion.
+
+| Route | Prior rows | Outer intake (s) | Dispatcher (s) |
+| --- | --- | --- | --- |
+| Direct deploy | 128, 130, 132 | 10.400, 10.514, 10.780 | Not applicable |
+| Keyed unit | 129, 131, 133 | 11.963, 12.054, 12.211 | 5.486, 5.528, 5.648 |
+
+All intake trials completed within the 20-second producer budget and met
+the separate outer CLI target of under 15 seconds. The dispatcher stayed
+below 8 seconds. Guard reported no warnings. The stricter N10 targets
+remain open. Intake medians exceeded 10 seconds, keyed intake peaked above
+12 seconds and median dispatch exceeded 4 seconds. These sequential samples
+do not establish fixed-size latency, N200 performance or live acceptance.
+
+### Earlier candidate before intake changes
 
 The tested runtime revision is `995f751655d3b3067eae175c6d8cffceb109f31b`, tree `7f95686ef180cfc69e1fbce4260683a08c84db79`. Its reproducible macOS arm64 CPython 3.14 candidate ZIP has SHA-256 `ffb7836d411562f6116dc54dbaa8642d6089a05ec5145b665f65b80eb4088673`. This is the **tested candidate** digest, not the checksum to use for a distinct publication commit.
 
@@ -32,7 +71,9 @@ The tested runtime revision is `995f751655d3b3067eae175c6d8cffceb109f31b`, tree 
 
 All intake samples met the <15-second outer performance target and completed successfully under the internal protected producer's 20-second budget, with the separate 30-second outer observation ceiling. Dispatcher passed the unchanged <8-second limit. The stricter N10 margin targets did **not** pass. Stage profiling is diagnostic only; no native N200 or live acceptance is implied.
 
-If the publication commit differs only in documentation, verify its exact Git diff and verify **every source member and pinned wheel member** (bytes, digest, size and mode) against the tested artifact before carrying forward the native timing evidence. Do not use the previous ZIP as the release asset: rebuild from the exact publication commit, verify reproducibility and members and record its own manifest revision and checksum. Check exact publication-commit CI and the returned GitHub tag/asset readback separately. A runtime source, wheel, fixture-policy or packaging change needs the applicable test rerun, not a documentation evidence transfer.
+### Publication commit verification
+
+If the publication commit differs only in documentation, verify its exact Git diff and verify **every source member and pinned wheel member** (bytes, digest, size and mode) against the tested artifact before carrying forward the native timing evidence. Do not use the previous ZIP as the release asset. Rebuild from the exact publication commit, verify reproducibility and members and record its own manifest revision and checksum. Check exact publication-commit CI and the returned GitHub tag/asset readback separately. A runtime source, wheel, fixture-policy or packaging change needs the applicable test rerun, not a documentation evidence transfer.
 
 ## v0.1.1 verified protected-delivery dependency package
 
