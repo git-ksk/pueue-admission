@@ -112,6 +112,8 @@ elif sys.argv[1:2]==["deploy"]:
                      payload_exit_code=None,cleanup_fence="NO_FENCE_OBSERVED")
         for value,expected in (({"lookup":"MATCH","payload_observation":receipt},0),
                                ({"lookup":"NOT_FOUND"},0),({"lookup":"ARCHIVED"},0),
+                               ({"lookup":"PENDING"},75),({"lookup":"CANCELLED"},75),
+                               ({"lookup":"MATCH","receipt":receipt},75),
                                ({"lookup":"MATCH","payload_observation":dict(receipt,task_id="bad")},75),
                                ({"lookup":"NOT_FOUND","raw":key},75)):
             child=subprocess.CompletedProcess([],0,json.dumps(value).encode(),b"")
@@ -120,7 +122,15 @@ elif sys.argv[1:2]==["deploy"]:
                 self.assertEqual(code,expected)
                 self.assertNotIn(key,out+err)
                 self.assertEqual(call.call_args.args[2:4],("resource-status",["--json","--request-id",key]))
-                if expected==0:self.assertEqual(json.loads(out)["lookup"],value["lookup"])
+                if expected:
+                    self.assertEqual(out,"")
+                elif value["lookup"]=="MATCH":
+                    observed=json.loads(out)
+                    self.assertEqual(set(observed),{"lookup","receipt"})
+                    self.assertEqual(observed["lookup"],"MATCH")
+                    self.assertEqual(observed["receipt"]["task_id"],"16")
+                    self.assertEqual(observed["receipt"]["native_state"],"Stashed")
+                else:self.assertEqual(json.loads(out),value)
 
     def test_clean_selection_binds_exact_generation_and_empty_genesis(self):
         import resource_history_runtime as hr

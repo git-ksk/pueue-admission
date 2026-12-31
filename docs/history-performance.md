@@ -54,3 +54,22 @@ a HOT read includes its envelope scan) and are not to be added to one
 another or to the outer CLI wall. The profile excludes identifiers, native
 rows and payloads; it does not change release, receipt or retry semantics.
 Use uninstrumented runs for a release timing claim or before/after comparison.
+
+## Synchronous baseline for the v0.1.7 comparison
+
+Use the same verified driver arguments above with `"${driver[@]}" --baseline-keyed`.
+This creates an empty disposable installation and submits one keyed unit.
+It checks the numeric acknowledgement, triggers one immediate service tick,
+verifies terminal and cleanup evidence, then checks same-ID deduplication and
+read-only MATCH and NOT_FOUND results. The repeated submit happens only
+after proven completion inside the isolated fixture. Never repeat a timed-out
+submission. This mode cannot reuse a dataset or qualify for the scale gate.
+
+The result reports submit-to-ID (`seconds`), manual tick duration
+(`dispatch_seconds`), MATCH and miss latency and three monotonic intervals.
+The probe runs inside a Python payload, after interpreter startup.
+`submit_to_tick_seconds` includes native state validation and
+`tick_to_probe_seconds` ends at the first payload timestamp, which can
+precede tick completion. Use `submit_to_probe_seconds` for the combined
+interval. Never add the entire tick duration to it. There is no periodic
+timer wait here. A single sample cannot establish a percentile or a target.
