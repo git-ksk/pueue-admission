@@ -16,7 +16,48 @@ The public v0.1.1 tag and assets do not contain or claim a general migration of 
 
 ## v0.1.6 release scope
 
-[v0.1.6 — Authenticated history scalability](https://github.com/git-ksk/pueue-admission/milestone/12) (#45, #53) covers bounded authenticated reads, eligible terminal archival and safe native pruning, and fresh isolated history initialization with replay protection. Old v0.1.5 history is not migrated. See the [release evidence](releasing.md#v016-clean-install-release-evidence) and [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status. Stricter latency headroom, N200 coverage and broader operational acceptance remain follow-up work; the 128-row result does not establish those outcomes.
+Finish [v0.1.6 — Authenticated history scalability](https://github.com/git-ksk/pueue-admission/milestone/12)
+before changing how submissions are acknowledged. This release requires a
+clean isolated installation. History from v0.1.5 is not migrated.
+
+### Implemented in [PR #88](https://github.com/git-ksk/pueue-admission/pull/88)
+
+- Bound active history reads, archive eligible terminal records and safely
+  prune native rows while preserving request identity (#45, #53). Reuse
+  authenticated records within a single read to avoid duplicate scans.
+- Check the remaining producer budget before the first durable registration
+  write. With 12 seconds or less left out of 20, hold new registration.
+  A later timeout can still leave partial state that requires reconciliation.
+- Let authorized operators [look up a lost task ID](operator.md#recovering-a-lost-task-id)
+  by request ID without resubmitting (#81). Distinguish a verified match,
+  archived history, a verified miss and an inconclusive read.
+
+### Remaining before publication
+
+- Verify the [R1–R7 release criteria](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change)
+  against the final candidate. Repeat R6 with at least 128 rows after the
+  intake changes. Require successful intake within the internal 20-second
+  budget and dispatcher time below 8 seconds. Report the outer intake
+  target of under 15 seconds separately.
+- Complete regression, custody and all three CI jobs on the final commit.
+  Verify the rebuilt artifact and record [release evidence](releasing.md#v016-clean-install-release-evidence).
+  The earlier 128-row measurements apply to the previous runtime only.
+
+## v0.1.7 — Intake and recovery architecture
+
+Keep submissions responsive as history grows and other agents compete for
+resources. Pueue remains the authoritative queue. Start with keyed work and
+preserve deploy authorization, resource exclusion and existing direct routes.
+
+| Planned change | How to verify it |
+| --- | --- |
+| Separate durable acceptance from dispatch. Define what the caller receives while native registration is pending, how it resolves to a task ID and how existing numeric-ID clients remain compatible. | Lose the reply, restart the dispatcher and query the original request. Confirm one native registration and no duplicate execution. |
+| Move expensive checks out of the intake lock where safe. Revalidate mutable evidence before publication and launch. | Measure lock hold time and history reads under concurrent submissions. Change authority or queue state between checks and confirm the operation holds. |
+| Isolate interrupted registrations when ownership and independence are proven. Preserve shared safety fences whenever evidence is ambiguous. | Interrupt each durable transition. Verify independent work can progress safely and that started or uncertain payloads are never replayed. |
+| Reduce dependence on completed history and measure latency using existing telemetry (#48). | Target **1 second or less** from keyed CLI invocation to durable acknowledgement on an idle host. Compare repeated runs at small, 128-row and 200-row histories. Report median and maximum, dispatcher time and time to launch separately. |
+
+The one-second target is a design goal. Track the [N10 headroom criteria](ACCEPTANCE_MATRIX.md)
+separately so moving work to the dispatcher cannot hide a longer wait to start.
 
 ## Upcoming milestones
 
