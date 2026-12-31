@@ -24,6 +24,30 @@ PROTECTED_INTAKE_BUDGET_SECONDS=20
 INTAKE_PERFORMANCE_TARGET_SECONDS=15
 INTAKE_OBSERVATION_SECONDS=30
 DISPATCH_DEADLINE_SECONDS=8
+START_PROBE="""import time
+started = time.monotonic_ns()
+with open("executions", "ab") as marker:
+    marker.write(b"run\\n")
+with open("start-ns", "x") as stamp:
+    stamp.write(str(started))
+"""
+
+
+def probe_latency(stamp, submit, dispatch, observed):
+    # Same host and boot. A payload can start before the tick returns.
+    need(re.fullmatch(rb"[0-9]{1,20}",stamp) is not None)
+    started=int(stamp)/1_000_000_000
+    need(0 <= submit <= dispatch <= started <= observed)
+    return {"submit_to_probe_seconds":round(started-submit,6),
+            "submit_to_tick_seconds":round(dispatch-submit,6),
+            "tick_to_probe_seconds":round(started-dispatch,6)}
+
+
+def numeric_ack(out,err):
+    need(not err and re.fullmatch(rb"(0|[1-9][0-9]*)\n",out) is not None)
+    return out[:-1].decode("ascii")
+
+
 PROFILE_STAGES=("intake-start","initial-snapshot","context","precommit-budget","registration-journal","pre-add-snapshot",
                 "reservation","native-add","native-bind","post-bind-snapshot","registry-commit",
                 "index-commit","commit-confirmation","journal-retire")
@@ -167,7 +191,7 @@ class HistoryFixture(Fixture):
             results[route]=proof
         return results
 
-    def run_current_route(self,route,group,mode,*,expected_prior=None):
+    def run_current_route(self,route,group,mode,*,expected_prior=None,baseline=False):
         # One immutable synthetic payload and actual protected manager CLI.
         # Default route matrix retains the original commands/workdirs/order.
         kind=route.removeprefix('direct-')
@@ -176,7 +200,11 @@ class HistoryFixture(Fixture):
         work=self.root/('work-'+mode);work.mkdir(mode=0o700)
         args=[kind,'--label','compatible-fixture']
         if keyed:args+=['--request-id',mode]
-        args+=['--','/bin/sh','-c',"printf 'run\\n' >> executions"]
+        if baseline:
+            need(route=="unit" and expected_prior==0)
+            args+=["--",PY,"-I","-B","-c",START_PROBE]
+        else:
+            args+=['--','/bin/sh','-c',"printf 'run\\n' >> executions"]
         before=self.rows()
         if expected_prior is not None:
             need(len(before)==expected_prior and all(
@@ -193,22 +221,27 @@ class HistoryFixture(Fixture):
             raw=time.monotonic()-start
             self.last_route_wall["intake_seconds"]=finite_wall(raw)
         intake=elapsed_seconds(raw,INTAKE_OBSERVATION_SECONDS)
-        seconds=round(intake,3);ident=out.strip().decode()
-        need(not err and ident.isdigit()
-             and set(self.rows())==set(before)|{ident})
+        seconds=round(intake,3);ident=numeric_ack(out,err)
+        need(set(self.rows())==set(before)|{ident})
         dispatcher=None
+        metrics={}
         if keyed:
             stashed=self.rows()
             need(stashed[ident]['status']=={'Stashed':{'enqueue_at':None}})
-            again,_=self.local('resource-submit',args,cwd=work)
-            need(again.strip().decode()==ident and self.rows()==stashed
-                 and not (work/'executions').exists())
+            if baseline:
+                # Keep duplicate lookup outside the submit-to-start interval.
+                tick_start=time.monotonic()
+            else:
+                need(numeric_ack(*self.local('resource-submit',args,cwd=work))==ident
+                     and self.rows()==stashed and not (work/'executions').exists())
             try:
                 need(self.tick_history()=='DISPATCH '+ident)
             finally:
                 self.last_route_wall["dispatch_seconds"]=getattr(self,"last_tick_wall",None)
             dispatcher=self.last_tick_seconds
         row=self.terminal(ident,mode)
+        if baseline:
+            metrics=probe_latency((work/"start-ns").read_bytes(),start,tick_start,time.monotonic())
         need(row['group']==group)
         receipt=self.receipt(ident)
         need(receipt['pueue_state']=='Done' and receipt['payload_exit_code']==0
@@ -216,10 +249,20 @@ class HistoryFixture(Fixture):
         after=self.rows()
         need(all(after[i]==r for i,r in before.items()))
         if keyed:
-            again,_=self.local('resource-submit',args,cwd=work)
-            need(again.strip().decode()==ident and self.rows()==after)
+            need(numeric_ack(*self.local('resource-submit',args,cwd=work))==ident and self.rows()==after)
+        if baseline:
+            need(receipt["task_id"]==ident)
+            for key,expected,field in (
+                (mode,{"lookup":"MATCH","payload_observation":receipt},"match_seconds"),
+                (mode+"-missing",{"lookup":"NOT_FOUND"},"miss_seconds"),
+            ):
+                lookup_start=time.monotonic()
+                out,err=self.local("resource-status",["--json","--request-id",key])
+                metrics[field]=round(time.monotonic()-lookup_start,6)
+                need(not err and key.encode() not in out and json.loads(out)==expected
+                     and self.rows()==after)
         need(set(after)==set(before)|{ident} and (work/'executions').read_bytes()==b'run\n')
-        return ({"prior_rows":len(before),"seconds":seconds,"group":group,"keyed":keyed,
+        return ({"prior_rows":len(before),"seconds":seconds,"group":group,"keyed":keyed,**metrics,
                  "dispatch_seconds":None if dispatcher is None else round(dispatcher,6),
                  "headroom":route_timing(intake,dispatcher,keyed=keyed),
                  **({"intake_profile":self.last_route_wall["intake_profile"]}
@@ -564,6 +607,8 @@ def history_args(argv=None):
     choice=p.add_mutually_exclusive_group(required=True)
     choice.add_argument("--create",type=int,choices=(3,128,200))
     choice.add_argument("--exercise-retirement",action="store_true")
+    choice.add_argument("--baseline-keyed",action="store_true",
+                        help="one synchronous keyed unit on an empty disposable queue")
     choice.add_argument("--reuse",type=Path)
     p.add_argument("--dataset-sha256")
     p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
@@ -582,6 +627,15 @@ def main():
     fd=os.open(root,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if a.baseline_keyed:
+            f.stage="baseline-prepare"
+            f.prepare(a)
+            f.stage="baseline-keyed"
+            result=f.run_current_route("unit","unit","baseline",expected_prior=0,baseline=True)[0]
+            f.stop()
+            print(json.dumps({"scope":"synchronous_keyed_manual_tick","scale_gate":False,
+                              "revision":a.revision,"artifact_sha256":a.sha256,"result":result}),flush=True)
+            return
         if a.exercise_retirement:
             f.prepare(a);f.exercise_retirement()
             return

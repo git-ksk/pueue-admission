@@ -18,6 +18,35 @@ fixture=runpy.run_path(str(Path(__file__).resolve().parent/'tools'/'native-pueue
 
 
 class FixtureVerdictTests(unittest.TestCase):
+    def test_numeric_submit_contract(self):
+        ack=fixture["numeric_ack"]
+        for ident in (b"0",b"123"):
+            self.assertEqual(ack(ident+b"\n",b""),ident.decode())
+        for out in (b"",b"01\n",b"1\n2\n",b"-1\n",b'{"state":"PENDING"}\n',b"1 \n"):
+            with self.subTest(out=out),self.assertRaises(RuntimeError):
+                ack(out,b"")
+        with self.assertRaises(RuntimeError):
+            ack(b"1\n",b"HOLD")
+
+    def test_probe_uses_same_boot_clock_and_bounds(self):
+        latency=fixture["probe_latency"]
+        self.assertEqual(latency(b"3750000000",1,3,4),{
+            "submit_to_probe_seconds":2.75,"submit_to_tick_seconds":2,
+            "tick_to_probe_seconds":0.75})
+        for stamp in (b"",b"NaN",b"2000000000",b"4000000001",b"3\n4"):
+            with self.subTest(stamp=stamp),self.assertRaises(RuntimeError):
+                latency(stamp,1,3,4)
+
+    def test_baseline_never_reuses_or_profiles_history(self):
+        args=fixture["history_args"]
+        required=[v for key in ("pueue","pueued","artifact","sha256","revision")
+                  for v in ("--"+key,"fixture")]+["--baseline-keyed"]
+        self.assertTrue(args(required).baseline_keyed)
+        for extra in (["--reuse","fixture","--dataset-sha256","digest"],
+                      ["--create","3"],["--profile-stages"],["--repeat-headroom","3"]):
+            with contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                args(required+extra)
+
     def privacy_fixture(self,folder):
         # Real inherited Fixture.scan, private disposable files, no native
         # client, daemon or real HOME. The policy is the exact fixture source.
