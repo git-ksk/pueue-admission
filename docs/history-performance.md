@@ -99,3 +99,25 @@ The probe runs inside a Python payload, after interpreter startup.
 precede tick completion. Use `submit_to_probe_seconds` for the combined
 interval. Never add the entire tick duration to it. There is no periodic
 timer wait here. A single sample cannot establish a percentile or a target.
+
+## v0.1.8 candidate sampling plan
+
+For final installed measurements use three sequential durable invocations
+per size. Report median and nearest-rank p95 (the maximum for three),
+all holds and failures, and actual starting rows. Preserve each sample
+even when it misses a target. Keep the numeric R6 thresholds per sample.
+Use a separate three-row cache for small measurements. After the 128-row
+numeric run above, reuse the same sealed dataset at 134, 135 and 136 rows.
+Then extend it in place once and sample at 200, 201 and 202 rows.
+
+```sh
+cache=(--cache-dir "$private_parent/r6" --seed-count 128)
+for i in 1 2 3; do "${driver[@]}" "${cache[@]}" --measure-durable || break; done
+# Continue only after verifying all three results and the sealed receipt.
+"${driver[@]}" "${cache[@]}" --grow-to 200
+# Repeat the durable loop after successful growth.
+```
+
+Growth appends real native work. Retain the original seed argument.
+Do not repair a failed run by editing the receipt. Synthetic 10,000-key
+checks with one active row exclude process startup and native transport.

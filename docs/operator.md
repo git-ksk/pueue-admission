@@ -294,7 +294,7 @@ and restore approved producers.
 
 ## Upgrade, rollback and removal of historical flat installations
 
-For v0.1.7 use the [clean installation and offline rollback procedure](protected-setup.md). The historical commands below cannot update a protected installation.
+For v0.1.8 use the [clean installation and offline rollback procedure](protected-setup.md). The historical commands below cannot update a protected installation.
 
 A protected activation marker/root or related protected history fences package upgrade, rollback and uninstall. Do not remove the marker/root, restore old state or deploy an older reader to work around HOLD. Compatible protected transitions remain a separate approval/implementation gate. The commands below describe the existing raw-only drained namespace lifecycle.
 
@@ -563,7 +563,7 @@ not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
 
 ## Durable unit receipts
 
-This opt-in prototype requires a fresh v0.1.7 private installation with
+This opt-in prototype requires a fresh v0.1.8 private installation with
 `--enable-dispatch` and a working dispatcher. Use the default numeric route
 if a caller expects a task ID or the installation must serve concurrent
 producers. Verify the timer before opting in. An acceptance just after a
@@ -592,11 +592,15 @@ Do not use both examples to submit the same work.
   wrapper, actual exit code and cleanup separately. Old observers hold
   on pending or cancelled keys. A timeout or exit 75 requires inspection.
   Never replay based on a miss, a lost response or an uncertain attempt.
-* The single pending slot reserves space conservatively by holding **all
-  new registrations**, including deploy, and pausing retirement. Existing
-  receipts remain readable. Keep the original working directory available.
-  If it disappears before registration, the dispatcher reports
-  `pending-cwd` on an otherwise idle tick. Existing parked work can proceed.
+* At most four durable unit requests may wait. Pending requests and
+  cancelled keys together are capped at 128. Parked work and history
+  capacity can reduce available space. Pending work holds new numeric
+  registrations (including deploy) and retirement. Existing receipts
+  remain readable when their evidence is consistent.
+* Keep each working directory available. A tick selects one attempted
+  request first, otherwise the earliest eligible claim. It can skip a
+  missing directory before an attempt and report `pending-cwd` when
+  none are eligible. Shared uncertainty can still block the whole queue.
 * With pending work, one service invocation can include a registration
   pass (20-second producer budget) followed by a separate dispatch pass
   (eight-second budget). Allow for both plus lock waits and startup.
@@ -606,16 +610,25 @@ Do not use both examples to submit the same work.
   or the selected `resource-migration-route cancel-acceptance example-001`.
   Verify CANCELLED. The key remains retired. After 128 cancellations this
   installation refuses new deferred requests. Numeric submissions with
-  other keys remain available. Never reset the slot.
+  other keys remain available. Never reset the file.
 * An interruption before the attempt grant can leave a matching preparation
   journal. The next tick can retire just that unattempted intent. A fully
   committed binding can be rediscovered without issuing another add.
   When the attempt is uncertain, freeze intake, retain the original encrypted
-  slot, keys, journal and queue, and use the existing registration recovery
+  file, keys, journal and queue, and use the existing registration recovery
   procedure only with exact matching evidence. Missing or conflicting
   evidence requires operator investigation and can block the installation
   indefinitely. Do not delete files or change IDs to bypass a hold.
 
-The file `.local/state/resource-intake-v1.bin` is required even when empty.
+The file `.local/state/resource-intake-v2.bin` is required even when empty.
 It contains authenticated encrypted data. Preserve it with its own private
 installation. No protection against coordinated same-owner rollback is claimed.
+
+Use `HOME="$private_target" /opt/homebrew/bin/python3 -B "$bin/resource_park.py" pending-status`
+for aggregate counts. A zero count alone cannot authorize rollback.
+The same command with `wake-plist` emits a private LaunchAgent declaration
+containing local paths. Review it locally before any owner activation.
+It does not load a service. Use one dispatcher per installation. File
+changes are advisory and may coalesce. The declaration runs on load,
+throttles starts to three seconds and requests a 30-second fallback tick.
+Verify catch-up after sleep and disable the agent before switching installations.

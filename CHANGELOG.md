@@ -2,6 +2,14 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
+## [0.1.8] — Bounded durable intake (candidate)
+
+- Use a clean private installation. Drain outstanding receipts on the previous instance before cutover. No import or in-place upgrade.
+- Queue up to four opt-in durable units and observe aggregate counts. A missing working directory can be skipped before an attempt. An uncertain native add still blocks replay.
+- Serialize producer activation, reuse verified bindings within one observation and protect pending capacity during policy changes.
+- Generate an optional dispatcher LaunchAgent declaration. Activation remains an owner operation.
+- Extend a verified private benchmark dataset without rebuilding its starting history.
+
 ## [0.1.7] — Durable unit receipts
 
 - **Clean install required.** Drain and preserve the prior private instance offline. No cross-installation deduplication.
