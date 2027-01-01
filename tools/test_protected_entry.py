@@ -23,6 +23,25 @@ import resource_runtime as rt
 
 
 class EntryTests(unittest.TestCase):
+    def test_activation_is_serialized_and_never_retried(self):
+        with tempfile.TemporaryDirectory() as folder,patch.object(rt,"INSTALLED",True), \
+             patch.object(rt,"SOURCE_DELIVERY",None),patch.object(rt,"START",Path(folder)/"gate"), \
+             patch.object(protected,"selected",return_value=True), \
+             patch.object(protected,"InstalledTransport") as factory:
+            def publisher_excluded(*args):
+                with self.assertRaises(rt.LockBusy),rt.Gate():pass
+                raise reject()
+            factory.side_effect=publisher_excluded
+            with contextlib.redirect_stderr(io.StringIO()) as err,self.assertRaises(PayloadUnavailable):
+                protected.activate(rt,ad,producer=True)
+            self.assertEqual(err.getvalue(),"INTAKE HOLD stage=activation-authority\n")
+            with rt.Gate():pass
+            with patch.object(rt,"Gate",side_effect=rt.LockBusy("private")), \
+                 contextlib.redirect_stderr(io.StringIO()) as err,self.assertRaises(rt.LockBusy):
+                protected.activate(rt,ad,producer=True)
+            self.assertEqual(err.getvalue(),"INTAKE HOLD stage=activation-gate\n")
+            factory.assert_called_once()
+
     def setUp(self):
         self.main=runpy.run_path(str(Path(__file__).resolve().parents[1]/"resource-submit"))["main"]
         self.label="SYNTHETIC password=fixture-only"
