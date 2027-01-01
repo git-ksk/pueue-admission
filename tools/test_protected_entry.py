@@ -42,6 +42,18 @@ class EntryTests(unittest.TestCase):
             self.assertEqual(err.getvalue(),"INTAKE HOLD stage=activation-gate\n")
             factory.assert_called_once()
 
+    def test_producer_shares_deadline_across_both_gates(self):
+        t=Mock(rt=rt)
+        with patch.object(rt,"INSTALLED",True),patch.object(rt,"SOURCE_DELIVERY",None),patch.object(
+                protected,"selected",return_value=True),patch.object(protected,"InstalledTransport",return_value=t),patch.object(
+                rt,"Gate") as gate,patch.object(protected.time,"monotonic",side_effect=[10,38,40,41]):
+            protected.activate(rt,ad,producer=True)
+            with self.assertRaises(rt.LockBusy):delivery.NativeDelivery.producer_gate(t)
+            gate.assert_called_with(wait=2)
+            gate.return_value.close.assert_called_once()
+            with self.assertRaises(rt.LockBusy):delivery.NativeDelivery.producer_gate(t)
+            self.assertEqual(gate.call_count,2)
+
     def setUp(self):
         self.main=runpy.run_path(str(Path(__file__).resolve().parents[1]/"resource-submit"))["main"]
         self.label="SYNTHETIC password=fixture-only"

@@ -839,6 +839,17 @@ class NativeDelivery:
                 return state,fingerprint,cold
         return state,fingerprint
 
+    def producer_gate(self):
+        deadline=getattr(self,"_producer_gate_deadline",None)
+        remaining=30 if deadline is None else deadline-time.monotonic()
+        if remaining<=0:
+            raise self.rt.LockBusy()
+        gate=self.rt.Gate(wait=remaining)
+        if deadline is not None and time.monotonic()>=deadline:
+            gate.close()
+            raise self.rt.LockBusy()
+        return gate
+
     def observe_request(self,gate,deadline,request,*,durable=False):
         """Read-only correlation. Never constructs a submission or invokes recovery."""
         import resource_park as park
@@ -855,11 +866,13 @@ class NativeDelivery:
             lane=self.lane()
             alias=lane.request_alias(request.encode("ascii"))
             import resource_intake
+            intake_pin=resource_intake.observation_pin(self)
             pending,cancelled=resource_intake.observed(self,gate,alias)
             witness=h.index.current()
             check()
             evidence={"rows":{}}
-            state=self._scoped_snapshot(self.raw(timeout=deadline-time.monotonic()),evidence=evidence)
+            raw=self.raw(timeout=deadline-time.monotonic())
+            state=self._scoped_snapshot(raw,evidence=evidence)
             self.unfinished_direct()
             matches=[(i,r) for i,r in records.items() if r.get("request_id")==alias]
             targets=[i for i,(b,*_) in evidence["rows"].items() if b.context.request_alias==alias]
@@ -898,7 +911,12 @@ class NativeDelivery:
                         if row["status"]!={"Stashed":{"enqueue_at":None}}:raise reject()
                     elif not set(row["status"])<={"Queued","Running","Paused","Done"}:raise reject()
                     result="MATCH"
-            if (h.index.current()!=witness or self._snapshot_metadata_pin()!=evidence["metadata"]
+            check()
+            fresh=self.raw(timeout=deadline-time.monotonic())
+            self._verify_intake_queue(raw,fresh,ident)
+            if (_dispatch_digest(raw)!=evidence["raw"]
+                    or resource_intake.observation_pin(self)!=intake_pin
+                    or h.index.current()!=witness or self._snapshot_metadata_pin()!=evidence["metadata"]
                     or park._dispatch_witness(leases=False)!=pin):raise reject()
             self._reconfirm_dispatch()
             check()
@@ -1558,7 +1576,7 @@ class NativeDelivery:
         self.spec(token,route,kind,disk,floor)
         self.endpoint.preflight_payload(payload,route,review_profile,cloud_refs)
         ref=self.reference_digest(payload) if cloud_refs else ""
-        with self.intake_diagnostics(),self.rt.Gate(wait=30) as gate,park.tick_budget(seconds=PROTECTED_INTAKE_BUDGET_SECONDS),self.intake_observation_scope(gate):
+        with self.intake_diagnostics(),self.producer_gate() as gate,park.tick_budget(seconds=PROTECTED_INTAKE_BUDGET_SECONDS),self.intake_observation_scope(gate):
             self.intake_stage("initial-snapshot")
             self.rt.ensure_current_config()
             claims,cancelled=resource_intake.inventory(self)

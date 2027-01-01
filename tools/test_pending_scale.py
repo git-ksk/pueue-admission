@@ -74,6 +74,21 @@ class PendingScale(unittest.TestCase):
         self.assertEqual(self.lookup("prior-fixture-key"),("MATCH","10001"))
         print("SYNTHETIC_INTAKE",count,round(elapsed,6),"hot=1 native=1")
 
+    def test_same_bytes_replacement_during_lookup(self):
+        from resource_payload import PayloadUnavailable
+        self.populate(3)
+        path=self.state/intake.NAME
+        lookup=self.b3.index.lookup_alias
+        def replace(alias):
+            tmp=path.with_suffix(".new")
+            tmp.write_bytes(path.read_bytes())
+            tmp.chmod(0o600)
+            tmp.replace(path)
+            return lookup(alias)
+        with patch.object(self.b3.index,"lookup_alias",side_effect=replace),self.assertRaises(PayloadUnavailable):
+            self.lookup("missing-fixture-key")
+
+    def test_1000(self):self.exercise(1000)
     def test_small(self):self.exercise(3)
     def test_128(self):self.exercise(128)
     def test_200(self):self.exercise(200)

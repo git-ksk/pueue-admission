@@ -193,6 +193,18 @@ def confirm(t, gate, claim):
         raise reject()
 
 
+def observation_pin(t):
+    if not enabled(t):
+        return None
+    from resource_runtime import observation_identity
+    path=t.rt.S / NAME
+    before=observation_identity(path.lstat())
+    digest=hashlib.sha256(pkg.private_file(path,LIMIT,0o600)).digest()
+    if before!=observation_identity(path.lstat()):
+        raise reject()
+    return before,digest
+
+
 def observed(t, gate, alias=None):
     """Do not report a cancellation or absence after an unsynced rename."""
     expected=inventory(t)
