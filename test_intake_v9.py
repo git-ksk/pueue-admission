@@ -2,6 +2,15 @@ import json,pathlib,tempfile,unittest,shlex,subprocess
 from unittest.mock import patch
 import resource_runtime as r,resource_park as p,resource_admission as a,resource_dispatch as d
 class V9(unittest.TestCase):
+ def test_unprotected_idle_tick_does_not_load_protected_custody(self):
+  import sys
+  with patch.dict(sys.modules,{'resource_intake':None}),patch.object(r,'SOURCE_DELIVERY',None), \
+       patch.object(p.markers,'present',return_value=False),patch.object(p,'journal_exists',return_value=False), \
+       patch.object(r,'exists_strict',return_value=False),patch.object(p,'read',return_value={}), \
+       patch.object(r,'lease_names',return_value=[]):
+   reasons=[]
+   self.assertIsNone(p._tick_locked(None,0,reasons.append,None))
+   self.assertEqual(reasons,['idle'])
  def state(self):return {'tasks':{},'groups':{g:{'parallel_tasks':n} for g,n in a.CAP.items()}}
  def task(self,kind,token='a'*32,group=None,status='Running'):
   return {'group':group or a.GROUP[kind],'status':{status:{}},'created_at':'birth','path':'/x','command':shlex.join([str(r.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib','64','--min-free-gib','10','--','true'])}

@@ -1022,8 +1022,10 @@ def _tick_locked(controller,deadline,report,decisions):
  if markers.present(FREEZE):return none("frozen")
  pending_registration=rt.exists_strict(REGISTRATION) or journal_exists()
  if pending_registration and not protected:raise rt.Deferred('uncertain registration; manual review required')
- import resource_intake
- queued=protected and resource_intake.read(rt.SOURCE_DELIVERY) is not None
+ queued=False
+ if protected:
+  import resource_intake
+  queued=resource_intake.read(rt.SOURCE_DELIVERY) is not None
  reason=None
  if not pending_registration and not queued:
   records=read()
