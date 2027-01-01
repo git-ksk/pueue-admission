@@ -1,9 +1,9 @@
-# Protected v0.1.7 clean installation (isolated target only)
+# Protected v0.1.8 clean installation (isolated target only)
 
 This procedure creates a new independent private queue. It does not migrate or
 change your existing Pueue daemon, default configuration, history or keys.
 Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for
-publication status and the reviewed v0.1.7 artifact. Obtain the full Git revision
+publication status and the reviewed v0.1.8 artifact. Obtain the full Git revision
 and checksum independently before using it; a repository checkout or candidate
 archive alone does not establish publication.
 
@@ -14,10 +14,10 @@ every Running, Queued, Paused, Stashed and revoked task. Resolve each pending
 registration, lease and cleanup fence with the old manager. Leave a shared
 queue untouched. An unresolved task or ambiguous external effect blocks cutover.
 
-A v0.1.7 installation can have an accepted request without a native row.
+A v0.1.7 or v0.1.8 installation can have an accepted request without a native row.
 Stop producers first. Check outstanding [durable receipts](operator.md#durable-unit-receipts).
 Resolve them before switching, uninstalling or rolling back. Preserve the
-encrypted intake slot and its cancellation history with the original state.
+encrypted intake file and its cancellation history with the original state.
 
 Preserve the complete old private HOME at its original path, including
 `.config`, `.local/bin`, `.local/admission-versions`, `.local/state` (registry,
@@ -111,7 +111,7 @@ It never prints either key. The new private installation has its own queue and
 epoch; this is not a history migration, and numeric task IDs from an older
 queue do not establish identity in this one. On any interruption, preserve
 all evidence and inspect the outcome; do not delete state or retry setup
-blindly. There is no compatible upgrade into v0.1.7. `--enable-dispatch` explicitly
+blindly. There is no compatible upgrade into v0.1.8. `--enable-dispatch` explicitly
 allows automatic parked intake; the owner separately schedules the existing
 `resource_park.py service-tick` against this exact private HOME. Omit this option
 if parked intake is not wanted. No timer or launchd installation is automatic.
@@ -201,7 +201,7 @@ the owner's launchd domain. Enablement alone never loads a service.
 `resource-history-maintenance disable --confirm-retirement` stops new retirement
 transactions. Unload only that instance's declaration.
 
-The scheduled v0.1.7 actor runs `batch`, reselecting under fresh locks
+The scheduled v0.1.8 actor runs `batch`, reselecting under fresh locks
 before each operation. It stops after four operations or when too little
 of the shared twelve-second start budget remains for safe cleanup.
 An already-started transaction must finish safely. A manual `tick` still

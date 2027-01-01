@@ -112,6 +112,128 @@ class SlotTests(unittest.TestCase):
         with self.assertRaises(PayloadUnavailable):self.change(attempted,None,cancel=True)
         self.assertEqual(slot.read(self.t),attempted)
 
+    def test_bounded_pending_order_and_non_head_attempt(self):
+        claims=[replace(self.claim,accepted_at=self.claim.accepted_at+10*i,token=str(i)*32,context=replace(
+            self.claim.context,request_alias=str(i)*64)) for i in range(1,6)]
+        for claim in claims[:4]:self.change(None,claim)
+        before=self.path.read_bytes()
+        with self.assertRaises(PayloadUnavailable):self.change(None,claims[4])
+        with self.assertRaises(PayloadUnavailable):self.change(None,claims[0])
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(slot.observed(self.t,self.gate,"3"*64)[0],claims[2])
+        attempted=replace(claims[2],phase="ATTEMPTED")
+        self.change(claims[2],attempted)
+        self.assertEqual(slot.read(self.t),attempted)
+        with patch.object(slot.time,"time",return_value=claims[0].accepted_at+30):
+            summary=slot.backlog(self.t,self.gate)
+            self.assertEqual((summary["oldest_age_seconds"],summary["age_seconds"]),(30,10))
+        with self.assertRaises(PayloadUnavailable):self.change(claims[0],None,cancel=True)
+        self.change(attempted,None)
+        self.change(claims[1],None,cancel=True)
+        self.assertEqual(slot.inventory(self.t),((claims[0],claims[3]),("2"*64,)))
+
+    def test_last_stash_race_with_existing_pending(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import nullcontext
+        from threading import Barrier
+        import resource_park as park
+        import resource_runtime as rt
+        self.change(None,self.claim)
+        rows={str(i):{"phase":"parked"} for i in range(30)}
+        barrier=Barrier(2,timeout=5)
+        def submit(key):
+            t=NS(**vars(self.t))
+            t.ctx=replace(self.claim.context,request_alias=key*64)
+            t.require_commit_budget=Mock()
+            t.payload=self.claim.payload
+            t._intake_read_lane=lambda:nullcontext(object())
+            barrier.wait()
+            with rt.Gate(wait=5) as gate:
+                try:slot.accept(t,gate,key*32)
+                except PayloadUnavailable:return False
+                return True
+        with (patch.object(rt,"START",self.t.rt.S/"start"),
+              patch.object(park,"read",return_value=rows),
+              patch.object(park,"_check_index_capacity") as capacity,
+              patch.object(slot.os,"statvfs",return_value=NS(f_bavail=100*2**30,f_frsize=1)),
+              ThreadPoolExecutor(2) as pool):
+            results=list(pool.map(submit,"bc"))
+        self.assertEqual(sum(results),1)
+        winner="bc"[results.index(True)]
+        capacity.assert_called_once_with(rows,winner*64,count=2)
+        claims,_=slot.inventory(self.t)
+        self.assertEqual([c.token for c in claims],[self.claim.token,winner*32])
+
+    def test_expired_budget_after_combined_capacity_preserves_first_claim(self):
+        from contextlib import nullcontext
+        import resource_park as park
+        self.change(None,self.claim)
+        raw=self.path.read_bytes()
+        self.t.ctx=replace(self.claim.context,request_alias="b"*64)
+        self.t.payload=self.claim.payload
+        self.t._intake_read_lane=lambda:nullcontext(object())
+        self.t.require_commit_budget=Mock()
+        def expire(lane,claims):
+            self.assertEqual(len(claims),2)
+            self.t.require_commit_budget.side_effect=TimeoutError
+        self.t.history_runtime.check_pending_capacity.side_effect=expire
+        with (patch.object(park,"read",return_value={}),
+              patch.object(park,"_check_index_capacity"),
+              patch.object(slot.os,"statvfs",return_value=NS(f_bavail=100*2**30,f_frsize=1))):
+            with self.assertRaises(TimeoutError):slot.accept(self.t,self.gate,"b"*32)
+        self.assertEqual(self.path.read_bytes(),raw)
+
+    def test_reserve_attempt_byte(self):
+        size=len(slot.seal(self.t,b"fixture",self.claim))
+        with patch.object(slot,"LIMIT",size):
+            with self.assertRaises(PayloadUnavailable):self.change(None,self.claim)
+        with patch.object(slot,"LIMIT",size+1):
+            self.change(None,self.claim)
+            self.change(self.claim,replace(self.claim,phase="ATTEMPTED"))
+            self.assertEqual(len(self.path.read_bytes()),size+1)
+
+    def test_wake_refuses_later_host_selection(self):
+        self.t.rt.INSTALLED=True
+        self.t.rt.H=self.t.rt.S.parent
+        self.t.rt.exists_strict=Mock(side_effect=[False,True])
+        with patch("resource_history_runtime.fresh_host_exclusion"):
+            slot.standalone_wake(self.t)
+            with self.assertRaises(PayloadUnavailable):slot.standalone_wake(self.t)
+
+    def test_wrong_key_and_size_overflow_preserve_claim(self):
+        self.change(None,self.claim)
+        raw=self.path.read_bytes()
+        with patch.object(self.t.provider,"current_encrypt_key",return_value=NS(key=os.urandom(32))):
+            with self.assertRaises(PayloadUnavailable):slot.inventory(self.t)
+        with patch.object(slot,"LIMIT",len(raw)):
+            other=replace(self.claim,token="b"*32,context=replace(self.claim.context,request_alias="b"*64))
+            with self.assertRaises(PayloadUnavailable):self.change(None,other)
+        self.assertEqual(self.path.read_bytes(),raw)
+
+    def test_complete_retention_limit_and_safe_diagnostics(self):
+        for i in range(128):
+            c=replace(self.claim,context=replace(self.claim.context,request_alias=f"{i:064x}"))
+            self.change(None,c)
+            self.change(c,None,cancel=True)
+        raw=self.path.read_bytes()
+        with self.assertRaises(PayloadUnavailable):self.change(None,self.claim)
+        summary=slot.backlog(self.t,self.gate)
+        self.assertEqual((summary["cancelled"],summary["reason"]),(128,"IDENTITY_LIMIT"))
+        self.assertEqual(self.path.read_bytes(),raw)
+        self.assertNotIn("00000000",str(summary))
+
+    def test_attempt_diagnostics_are_private_and_read_only(self):
+        self.change(None,self.claim)
+        self.change(self.claim,replace(self.claim,phase="ATTEMPTED"))
+        raw=self.path.read_bytes()
+        with patch.object(slot.time,"time",return_value=self.claim.accepted_at+15):
+            summary=slot.backlog(self.t,self.gate)
+        self.assertEqual((summary["phase"],summary["age_seconds"],summary["next_check"]),
+                         ("ATTEMPTED",15,"INSPECT_RECEIPT"))
+        for secret in (self.claim.token,self.claim.context.request_alias,"/fixture","private-argument"):
+            self.assertNotIn(secret,str(summary))
+        self.assertEqual(self.path.read_bytes(),raw)
+
     def test_cancel_retains_identity_and_refuses_overflow(self):
         self.change(None,self.claim)
         self.change(self.claim,None,cancel=True)

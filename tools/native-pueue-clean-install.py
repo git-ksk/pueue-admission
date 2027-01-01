@@ -122,6 +122,12 @@ def exercise(f,prior,a):
         command(installer,"initialize",new,options,1)
         need(not os.path.lexists(new) and inventory(old)==immutable)
     command(installer,"initialize",new,[*candidate,"--confirm-instance",str(new)])
+    # The prior verified writer must reject a candidate HOME before
+    # provisioning or mutating the new queue, even with a valid key.
+    pristine=inventory(new)
+    f.run([str(old/".local/bin/resource-submit"),"unit","--request-id","wrong-generation",
+           "--label","old-writer","--","/usr/bin/true"],expected=75)
+    need(inventory(new)==pristine and inventory(old)==immutable)
     prepare_queue(f)
     # A disposable, unscheduled native row is sufficient to reject activation.
     ident=f.cli("add","--stashed","--print-task-id","--","/usr/bin/true").strip().decode()
@@ -138,7 +144,7 @@ def exercise(f,prior,a):
     need(inventory(old)==immutable)
     # Offline rollback selects the untouched old instance, never imports
     # its registry or keys into the new one.
-    need(b"0.1.6" in command(previous,"doctor",old,[]))
+    need(b"0.1.7" in command(previous,"doctor",old,[]))
     need(inventory(old)==immutable)
     # Select only the original isolated manager. Verify its endpoint and
     # exact native history before updating the supervised daemon PID.

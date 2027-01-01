@@ -156,7 +156,7 @@ class RuntimeIndexTests(unittest.TestCase):
 
     def test_register_capacity_rejection_before_original_journal(self):
         import resource_park as park
-        t=Mock();t.ctx=object();t.history_runtime=Mock();t.new_token.return_value="a"*32
+        t=Mock(durable_ack=False);t.ctx=object();t.history_runtime=Mock();t.new_token.return_value="a"*32
         t.history_preflight_capacity.side_effect=hi.HistoryHeld("cap")
         with patch.object(park.rt,"SOURCE_DELIVERY",t),patch.object(park.rt,"INSTALLED",True),              patch.object(park.rt,"ensure_current_config"),patch.object(park.ad,"valid_estimates",return_value=True),              patch.object(park.ad,"group_ok",return_value=True),patch.object(park,"request_outcome",return_value=None),              patch.object(park.rt,"exists_strict",return_value=False),patch.object(park,"journal_exists",return_value=False),              patch.object(park,"_check_index_capacity"),patch.object(park,"write_registration_intent") as journal:
             with self.assertRaises(hi.HistoryHeld):

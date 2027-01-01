@@ -204,7 +204,10 @@ def main(_opaque=None):
                 factory=lambda worker_spec=None:ProtectedSourceTransport(rt,ad,worker_spec=worker_spec)
             else:
                 from resource_protected import activate
-                factory=lambda worker_spec=None:activate(rt,ad,worker_spec=worker_spec)
+                def factory(worker_spec=None):
+                    if worker_spec is None and a.kind in ad.GROUP:
+                        return activate(rt,ad,producer=True)
+                    return activate(rt,ad,worker_spec=worker_spec)
             if a.protected_worker or a.kind=="protected-run":
                 if (a.kind!="protected-run" or not a.protected_worker or not a.protected_route
                         or not a.token or not a.job_class or a.disk_mib is None or a.min_free_gib is None

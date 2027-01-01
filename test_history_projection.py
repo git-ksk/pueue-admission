@@ -288,7 +288,10 @@ class C2Projection(unittest.TestCase):
         t._snapshot_metadata_pin=lambda:((None,["owned"]),(None,[]),(None,[]))
         t._reconfirm_dispatch=lambda:None
         t._dispatch_custody=SimpleNamespace(witness=lambda:"custody")
-        lane=SimpleNamespace(snapshot_generation=contextlib.nullcontext,_current=lambda:None)
+        def indexed_generation(*,project_first):
+            self.assertIs(project_first,True)
+            return contextlib.nullcontext()
+        lane=SimpleNamespace(snapshot_generation=indexed_generation,_current=lambda:None)
         t.lane=lambda:lane
         row=object()
         def actual_boundary(raw,lane=None,*,evidence=None,cold_observation=None,**kwargs):

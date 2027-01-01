@@ -792,6 +792,12 @@ class RuntimeHistory:
         check_new_admission(self,root)
         return self.index.check_insert_pair(witness,token,_record(lane,ctx),root["generation"],hot_pairs=pairs)
 
+    def check_pending_capacity(self,lane,claims):
+        from resource_history_maintenance import check_new_admission
+        witness,root,pairs=self.verify_hot(lane)
+        check_new_admission(self,root,count=len(claims))
+        self.index.check_reservations(witness,pairs,[(c.token,_record(lane,c.context)) for c in claims])
+
     def check_telemetry_cutoff(self,cold,now):
         import math
         _need(type(now) in (int,float) and math.isfinite(now) and now>0)
@@ -908,7 +914,7 @@ def initialize_fresh(t,gate,controller,revision,closed_sha,activation_base,verif
     for name,value in (("native",{}),("registry",{}),("manager",[]),("lineage",generation)):
         digest=hmac.new(history.keys["mode"],b"history-fresh-inventory-v1\0"+name.encode()+b"\0"+hi._canonical(value),hashlib.sha256).hexdigest()
         inventory[name]={"digest":digest,"count":1 if name=="lineage" else 0}
-    manifest={"schema":2,"kind":"fresh","source_schema":4,"source_version":"0.1.7","source_revision":revision,
+    manifest={"schema":2,"kind":"fresh","source_schema":4,"source_version":"0.1.8","source_revision":revision,
         "deployment":t.endpoint.queue,"config_digest":config,"pairs":0,"projection_sha256":hi.projection_digest([]),
         "inventory":inventory,"generation":generation,"native_tail":None}
     parents()

@@ -122,10 +122,14 @@ class HistoryDispatchScopeTests(unittest.TestCase):
         t=self.t;inventory=t.token_inventory;views=[]
         def inspect(raw,*,lane=None):
             self.assertIsNotNone(lane)
-            self.assertIsNotNone(lane._snapshot_generation)
+            self.assertTrue(lane._await_projection)
+            with self.assertRaises(PayloadUnavailable):lane._no_snapshot_mutation()
             self.assertIsNotNone(t._dispatch_custody)
             views.append(t._dispatch_custody)
-            return inventory(raw,lane=lane)
+            result=inventory(raw,lane=lane)
+            self.assertIsNotNone(lane._snapshot_generation)
+            self.assertFalse(lane._await_projection)
+            return result
         with self.target() as (gate,target),patch.object(t,'token_inventory',side_effect=inspect):
             self.assertEqual(t.recheck_dispatch_target(target),self.f.queue)
             self.assertIsNone(t._dispatch_custody);self.assertFalse(views[-1].active)

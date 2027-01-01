@@ -361,7 +361,7 @@ class HistoryFixture(Fixture):
         need(len(before)==count)
         started=time.monotonic()
         out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",key,
-            "--label","compatible-fixture","--","/bin/sh","-c","printf 'run\\n' >> executions"],cwd=work)
+            "--label","compatible-fixture","--",PY,"-I","-B","-c",START_PROBE],cwd=work)
         accepted=elapsed_seconds(time.monotonic()-started,INTAKE_OBSERVATION_SECONDS)
         need(not err and json.loads(out)=={"schema":1,"state":"PENDING"} and self.rows()==before)
         start=time.monotonic()
@@ -373,12 +373,21 @@ class HistoryFixture(Fixture):
         ident=new.pop()
         need(out.strip()==("DISPATCH "+ident).encode())
         self.terminal(ident,key)
-        out,err=self.local("resource-status",["--json","--durable-request",key])
-        observed=json.loads(out)
-        need(not err and key.encode() not in out and observed["lookup"]=="MATCH"
-             and observed["payload_observation"]==self.receipt(ident))
+        timing=probe_latency((work/"start-ns").read_bytes(),started,start,time.monotonic())
+        after=self.rows()
+        receipt=self.receipt(ident)
+        need(receipt["payload_exit_code"]==0 and receipt["cleanup_fence"]=="NO_FENCE_OBSERVED")
+        latencies={}
+        for lookup,status,metric in ((key,"MATCH","match_seconds"),(key+"-missing","NOT_FOUND","miss_seconds")):
+            started=time.monotonic()
+            out,err=self.local("resource-status",["--json","--durable-request",lookup])
+            latencies[metric]=finite_wall(time.monotonic()-started)
+            expected={"schema":1,"lookup":status}
+            if status=="MATCH":expected["payload_observation"]=receipt
+            need(not err and key.encode() not in out and json.loads(out)==expected
+                 and latencies[metric] is not None and self.rows()==after)
         return {"scope":"durable_unit","accepted_seconds":accepted,
-                "registration_and_dispatch_seconds":service,"executions":1}
+                "registration_and_dispatch_seconds":service,"executions":1,**timing,**latencies}
 
     def exercise_intake(self):
         self.stage="durable-accept"
@@ -398,22 +407,44 @@ class HistoryFixture(Fixture):
             return value
         durable=["unit","--ack","durable-v1",*args[1:]]
         pending={"schema":1,"state":"PENDING"}
+        slot=self.state/"resource-intake-v2.bin"
+        empty=slot.read_bytes()
+        need(lookup("NOT_FOUND")=={"schema":1,"lookup":"NOT_FOUND"})
+        out,err=self.local("resource-status",["--json","--request-id",key])
+        need(not err and json.loads(out)=={"lookup":"NOT_FOUND"})
+        out,err=self.local("resource_park.py",["pending-status"])
+        need(not err and json.loads(out)["pending"]==0 and not self.rows() and slot.read_bytes()==empty)
         started=time.monotonic()
         need(json.loads(submit(durable))==pending)
         latency=time.monotonic()-started
         need(not self.rows())
-        slot=self.state/"resource-intake-v1.bin"
+        import plistlib
+        plist,err=self.local("resource_park.py",["wake-plist"])
+        agent=plistlib.loads(plist)
+        need(not err and agent["WatchPaths"]==[str(slot)] and agent["StartInterval"]==30
+             and agent["ProgramArguments"][-1]=="wake-tick" and agent["ThrottleInterval"]>0)
+        def backlog(count):
+            out,err=self.local("resource_park.py",["pending-status"])
+            need(not err and key.encode() not in out and json.loads(out)["pending"]==count)
+        backlog(1)
         proof=slot.read_bytes()
         need(all(v not in proof for v in (key.encode(),b"fresh-async-label",b"executions")))
         self.stage="durable-restart"
         authority=json.loads((self.q/"worker-authority.json").read_bytes())
         self.stop()
+        link=self.manager/".local/bin"
+        active=os.readlink(link)
+        for action in (["uninstall"],["rollback","--generation","0"*32]):
+            refused=subprocess.run([PY,"-B",str(REPO/"install.py"),*action,
+                "--target",str(self.manager),"--confirm-offline"],cwd=self.root,
+                env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},capture_output=True,timeout=30)
+            need(refused.returncode==1 and b"preserve compatible generation" in refused.stderr
+                 and os.readlink(link)==active and slot.read_bytes()==proof)
         self.restore({**authority,"starts":self.starts,"rows":digest(canonical({}))})
         need(lookup("PENDING")=={"schema":1,"lookup":"PENDING"})
         self.local("resource-status",["--json","--request-id",key],expected=75)
         submit(args,75)
         submit(durable[:-1]+["exit 0"],75)
-        submit(["another-key" if x==key else x for x in durable],75)
         need(json.loads(submit(durable))==pending and not self.rows() and proof==slot.read_bytes())
         # Simulate process death after journal sync but before the single
         # attempt grant, then after verified bind before slot retirement.
@@ -460,16 +491,45 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         extra=["unit","--request-id",key,"--label","gone","--","/usr/bin/true"]
         need(json.loads(submit(["unit","--ack","durable-v1",*extra[1:]]))==pending)
         work.rmdir()
-        out,err=self.local("resource_park.py",["service-tick"])
+        out,err=self.local("resource_park.py",["wake-tick"])
         need(not out and b"pending-cwd" in err)
+        other="independent-unit"
+        other_work=self.root/("work-"+other)
+        other_work.mkdir(mode=0o700)
+        argv=["unit","--ack","durable-v1","--request-id",other,"--label","independent","--",
+              "/bin/sh","-c","printf 'run\\n' >> executions"]
+        # Two separate installed CLIs race the same identity under the real gate.
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier=Barrier(2,timeout=5)
+        def concurrent_request():
+            barrier.wait()
+            return self.local("resource-submit",argv,cwd=other_work)
+        with ThreadPoolExecutor(2) as pool:
+            futures=[pool.submit(concurrent_request) for _ in range(2)]
+            for future in futures:
+                out,err=future.result()
+                need(not err and json.loads(out)==pending)
+        need(set(self.rows())=={ident})
+        backlog(2)
+        next_tick=self.tick_history()
+        added=set(self.rows())-{ident}
+        need(len(added)==1 and next_tick=="DISPATCH "+next(iter(added)))
+        self.terminal(next(iter(added)),other)
+        need(lookup("PENDING")=={"schema":1,"lookup":"PENDING"})
         self.local("resource_park.py",["cancel-acceptance",key])
         need(lookup("CANCELLED")=={"schema":1,"lookup":"CANCELLED"})
         work.mkdir(mode=0o700)
         submit(extra,75)
-        need(set(self.rows())=={ident})
+        need(set(self.rows())=={ident}|added)
+        backlog(0)
+        before=self.rows(),slot.read_bytes(),self.receipt(ident)
+        self.local("resource_park.py",["freeze"])
+        submit(["unit","--ack","durable-v1","--request-id","frozen-new",*extra[3:]],75)
+        need((self.rows(),slot.read_bytes(),self.receipt(ident))==before)
         self.stop()
         print(json.dumps({"accepted_seconds":round(latency,6),"restart":True,
-                          "registrations":1,"executions":1}),flush=True)
+                          "registrations":1,"executions":1,"independent_executions":1}),flush=True)
 
     def exercise_retirement(self):
         """Reach the smallest supported HOT cap, then refill after each cycle."""
@@ -662,7 +722,7 @@ AUDIT=ENTRY.split("sys.argv[0]=")[0]+"""import resource_runtime as rt,resource_p
 import resource_park as park
 assert rt.H==h.parent/'h' and rt.B.resolve()==g
 count=int(sys.argv[1]);m=pkg.verify_generation(g)
-assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.7'
+assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.8'
 rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
 with rt.lock(rt.S/'resource-park-controller.lock') as controller,rt.Gate() as gate:
  rt.check_emergency()
@@ -785,12 +845,17 @@ def history_args(argv=None):
     p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
     p.add_argument("--profile-stages",action="store_true")
     p.add_argument("--measure-durable",action="store_true")
+    p.add_argument("--grow-to",type=int,choices=(128,200),
+                   help="append only the missing real terminal rows to a verified fixture")
     a=p.parse_args(argv)
+    if a.grow_to and (not (a.cache_dir or a.reuse) or a.profile_stages or a.repeat_headroom or a.measure_durable):
+        p.error("grow a verified dataset separately from measurements")
     if a.measure_durable and (a.repeat_headroom or a.profile_stages or not (a.reuse or a.cache_dir)):
         p.error("measure durable separately with a verified dataset")
     if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
     if bool(a.cache_dir)!=bool(a.seed_count):p.error("cache-dir and seed-count must be used together")
-    if a.repeat_headroom and a.seed_count==3:p.error("headroom needs at least 128 rows")
+    if a.grow_to and a.seed_count and a.seed_count>=a.grow_to:p.error("growth target must exceed seed")
+    if a.repeat_headroom and a.seed_count==3 and not a.cache_dir.exists():p.error("headroom needs at least 128 rows")
     if not (a.reuse or a.cache_dir) and (a.repeat_headroom or a.profile_stages):p.error("measure only a verified dataset")
     return a
 
@@ -833,11 +898,17 @@ def measure(a,save):
             f.profile_stages=a.profile_stages
         manifest=load_manifest(f,a,a.dataset_sha256)
         count=manifest["count"];need(count+(2*a.repeat_headroom if a.repeat_headroom else 1)<256)
+        if a.grow_to:need(count<a.grow_to)
         if a.repeat_headroom:need(count>=128)
         # Consume the receipt before startup. A failed or ambiguous attempt
         # cannot be retried with this token, even after a process crash.
         (root/SEAL).rename(root/("consumed-"+a.dataset_sha256));sync_dir(root)
         f.restore(manifest);need(f.audit(a,count)==manifest["rows"])
+        if a.grow_to:
+            f.populate(a.grow_to-count,start=count)
+            receipt=f.seal(a,a.grow_to)
+            if save:save(receipt)
+            return
         f.round_prefix="round-"+str(count)+"-"
         if a.measure_durable:result=f.measure_durable(count)
         elif a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)

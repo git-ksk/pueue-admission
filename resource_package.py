@@ -20,7 +20,7 @@ import sys
 import sysconfig
 import zipfile
 
-VERSION="0.1.7"
+VERSION="0.1.8"
 HISTORY_VERSION="0.1.6"
 PREVIOUS_VERSION="0.1.5"
 HISTORICAL_UPGRADE_VERSION="0.1.4"
@@ -245,7 +245,7 @@ def parse_artifact(raw,expected_sha,revision):
     version=recorded.get("version") if type(recorded) is dict else None
     # Exact historical inventory/version pairs only. Never infer a version
     # from a subset or allow an unknown provider/metadata schema.
-    inventories=((SOURCE_FILES,) if version==VERSION else
+    inventories=((SOURCE_FILES,) if version in (VERSION,"0.1.7") else
                  (HISTORY_SOURCE_FILES,) if version==HISTORY_VERSION else
                  (PREVIOUS_SOURCE_FILES,) if version in (PREVIOUS_VERSION,HISTORICAL_UPGRADE_VERSION,HISTORICAL_PREVIOUS_VERSION,HISTORICAL_FULL_VERSION) else
                  (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==LEGACY_VERSION else ())

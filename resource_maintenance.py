@@ -236,6 +236,10 @@ class FixedMaintenance:
             free = self.rt.HOST.disk_free_bytes() / 2**30
             if free >= 25: return None
             history=getattr(self.transport,"history_runtime",None)
+            if history is not None:
+                # Never spend a promised native slot on a fixed raw worker.
+                import resource_intake
+                if resource_intake.read(self.transport) is not None:raise reject()
             before_raw=self.transport.raw() if history is not None else None
             token = self.reserve(s["tasks"])
             prior=history.begin_maintenance(self,gate,token,before_raw) if history is not None else None

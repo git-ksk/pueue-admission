@@ -1,0 +1,80 @@
+"""Authenticated file-backed producer path with synthetic retired identities.
+
+Use the existing synthetic endpoint and authority fixture. Never attach to a
+native manager or claim that in-process timing includes installed CLI startup.
+"""
+import json
+import time
+import unittest
+from unittest.mock import patch
+
+import resource_history_index as hi
+import resource_history_projection as projection
+import resource_intake as intake
+import test_history_index as fixtures
+import test_history_retirement_schema as schema
+import test_intake_boundary_matrix as boundary
+
+
+class PendingScale(unittest.TestCase):
+    first_native_id=10001
+    setUp=boundary.IntakeBoundaryMatrix.setUp
+    put=boundary.IntakeBoundaryMatrix.put
+    native_call=boundary.IntakeBoundaryMatrix.native_call
+    submit=boundary.IntakeBoundaryMatrix.submit
+    capture=boundary.IntakeBoundaryMatrix.capture
+    lookup=boundary.IntakeBoundaryMatrix.lookup
+
+    def populate(self,count):
+        t=self.transport
+        h=self.b3
+        h.root=self.state
+        _,root=h.read_root()
+        lane=t.lane()
+        pairs=h.hot_pairs(lane,verify_generation=True)
+        self.assertEqual(len(pairs),1)
+        cold=[fixtures.pair(n,"ARCHIVED",generation=self.generation) for n in range(1,count)]
+        for _,record in cold:
+            record["binding"]["queue"]=self.scope.deployment
+            record["terminal_facts"]=schema.fact(record)
+        runtime=root["runtime"]
+        runtime.update(removed_count=len(cold),aborted_count=0,retirement=None,pair_count=count,
+                       projection=projection.archive_bootstrap(time.time(),(
+                           projection.Fact(**r["terminal_facts"]["telemetry"]) for _,r in cold)))
+        pairs.extend(cold)
+        tail=root["native_tail"]
+        manifest=fixtures.manifest(pairs,self.generation,tail,native_count=1)
+        manifest.update(deployment=self.scope.deployment,config_digest=root["config_digest"])
+        index=self.state/"scale-index"
+        anchor=self.state/"scale-anchor"
+        for path in (index,anchor):path.mkdir(mode=0o700)
+        h.index=hi.HistoryIndex(index,anchor,h.index.scope,h.index.identity_ref,b'i'*32,b'a'*32)
+        h.read_root=h.index.runtime_root
+        h.index.initialize(pairs,manifest,self.generation,tail,root["epoch"],runtime=runtime)
+        self.assertEqual(h.index.audit(),count)
+        self.endpoint.fresh_intent=(b'{"enable_dispatch":true}',None)
+        self.endpoint.activation_raw=b'synthetic'
+        path=self.state/intake.NAME
+        path.write_bytes(intake.seal(t,self.endpoint.activation_raw,None))
+        path.chmod(0o600)
+        t.durable_ack=True
+
+    def exercise(self,count):
+        self.populate(count)
+        before=self.capture()
+        started=time.monotonic()
+        with patch.object(self.b3.index,"audit",side_effect=AssertionError("full audit on intake")):
+            rc,out,err=self.submit("new-unit")
+        elapsed=time.monotonic()-started
+        self.assertEqual((rc,json.loads(out),err),(0,{"schema":1,"state":"PENDING"},""))
+        self.assertEqual(self.capture(),before)
+        self.assertEqual(len(intake.inventory(self.transport)[0]),1)
+        self.assertEqual(self.submit("new-unit"),(rc,out,err))
+        self.assertEqual(self.capture(),before)
+        self.assertEqual(self.lookup("prior-fixture-key"),("MATCH","10001"))
+        print("SYNTHETIC_INTAKE",count,round(elapsed,6),"hot=1 native=1")
+
+    def test_small(self):self.exercise(3)
+    def test_128(self):self.exercise(128)
+    def test_200(self):self.exercise(200)
+    def test_10000(self):self.exercise(10000)

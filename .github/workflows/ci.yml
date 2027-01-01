@@ -174,22 +174,22 @@ jobs:
             --disable-pip-version-check --no-index --no-cache-dir --only-binary=:all: --require-hashes --no-deps \
             --find-links "$lab/wheels" -r requirements-encryption-macos-arm64.txt
           "$lab/venv/bin/python" -I -B -m pip --isolated check
-          # Exact published v0.1.6 asset, not a rebuilt substitute: the
+          # Exact published v0.1.7 asset, not a rebuilt substitute: the
           # embedded revision and tagged source tree are pinned.
-          tag=6b1f2998647da51f94224c6307ebdba90cfedf8a
-          old=6b1f2998647da51f94224c6307ebdba90cfedf8a
+          tag=27b62cf3d21fc166419da49f65e8c83799eaa761
+          old=27b62cf3d21fc166419da49f65e8c83799eaa761
           new="$(git rev-parse HEAD)"
-          old_sha=e6071b0e43c0785972a06d0625f89f7ad192a9141b049e76f69938991b5f64d2
-          test "$(git rev-parse refs/tags/v0.1.6^{commit})" = "$tag"
-          test "$(git rev-parse refs/tags/v0.1.6^{tree})" = 56f0ca7d5a0a7b8f5049648d024a0663318543ba
+          old_sha=88b45fc513e2842be76b9b2bc0e424976ff951ca72a42d03b287cb886cbe0d64
+          test "$(git rev-parse refs/tags/v0.1.7^{commit})" = "$tag"
+          test "$(git rev-parse refs/tags/v0.1.7^{tree})" = 0e735f5ed64d030e622c28f9f47350f75d7fc6ee
           git merge-base --is-ancestor "$tag" "$new"
           verify_tag(){
-            test "$(git ls-remote --exit-code --refs https://github.com/git-ksk/pueue-admission.git refs/tags/v0.1.6 | cut -f1)" = "$tag"
+            test "$(git ls-remote --exit-code --refs https://github.com/git-ksk/pueue-admission.git refs/tags/v0.1.7 | cut -f1)" = "$tag"
           }
           verify_tag
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
-            'https://github.com/git-ksk/pueue-admission/releases/download/v0.1.6/pueue-admission-0.1.6-macos-arm64-cpython3.14.zip' --output "$lab/old.zip"
-          test "$(wc -c < "$lab/old.zip" | tr -d ' ')" = 5325302
+            'https://github.com/git-ksk/pueue-admission/releases/download/v0.1.7/pueue-admission-0.1.7-macos-arm64-cpython3.14.zip' --output "$lab/old.zip"
+          test "$(wc -c < "$lab/old.zip" | tr -d ' ')" = 5342936
           test "$(shasum -a 256 "$lab/old.zip" | awk '{print $1}')" = "$old_sha"
           chmod 400 "$lab/old.zip"
           "$py" -I -B - "$PWD" "$lab/old.zip" "$old_sha" "$old" "$tag" <<'PYTHON'
@@ -197,14 +197,14 @@ jobs:
           from pathlib import Path
           repo, archive, sha, old, tag = sys.argv[1:]
           sys.path.insert(0, repo)
-          from resource_package import parse_artifact, HISTORY_SOURCE_FILES
+          from resource_package import parse_artifact, SOURCE_FILES
           manifest, files = parse_artifact(Path(archive).read_bytes(), sha, old)
-          assert manifest["version"] == "0.1.6" and manifest["revision"] == old
-          assert len(manifest["source"]) == 47 and set(manifest["source"]) == set(HISTORY_SOURCE_FILES)
+          assert manifest["version"] == "0.1.7" and manifest["revision"] == old
+          assert len(manifest["source"]) == 48 and set(manifest["source"]) == set(SOURCE_FILES)
           for name, record in manifest["source"].items():
               assert hashlib.sha256(files[name]).hexdigest() == record["sha256"]
               assert files[name] == subprocess.check_output(["git", "show", tag + ":" + name], cwd=repo)
-          print("PUBLISHED_PREVIOUS_ASSET_SOURCE_MATCH 47/47", flush=True)
+          print("PUBLISHED_PREVIOUS_ASSET_SOURCE_MATCH 48/48", flush=True)
           PYTHON
           "$py" -B resource_package.py --repo "$PWD" --revision "$new" \
             --wheelhouse "$lab/wheels" --output "$lab/new.zip"

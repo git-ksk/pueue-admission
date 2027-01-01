@@ -252,7 +252,21 @@ class InstalledTransport(NativeDelivery):
         return {**self.prepared.env,**self._worker_metadata}
 
 
-def activate(rt,ad,worker_spec=None):
+def activate(rt,ad,worker_spec=None,*,producer=False):
     if not rt.INSTALLED or rt.SOURCE_DELIVERY is not None:raise reject()
+    if producer:
+        if worker_spec is not None:raise reject()
+        # The initial root witness must not race a publisher. Release this
+        # gate before payload preparation. submit acquires its own gate and
+        # revalidates mutable state before any admission or publication.
+        stage="activation-gate"
+        try:
+            with rt.Gate(wait=30):
+                stage="activation-authority"
+                if not selected(rt):raise reject()
+                return InstalledTransport(rt,ad)
+        except Exception:
+            print("INTAKE HOLD stage="+stage,file=sys.stderr,flush=True)
+            raise
     if not selected(rt):raise reject()
     return InstalledTransport(rt,ad,worker_spec=worker_spec)

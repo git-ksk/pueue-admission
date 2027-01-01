@@ -43,6 +43,41 @@ After independent review fixes, [main CI](https://github.com/git-ksk/pueue-admis
 passed all three jobs. The Mac and CI builds matched. R6 was waived for
 v0.1.6 only. The final artifact has no 128-row latency measurement.
 
+## v0.1.8 — Admission and dispatch performance
+
+[Milestone](https://github.com/git-ksk/pueue-admission/milestone/14).
+The [v0.1.7 release](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.7)
+reported three durable samples at 134–136 native rows. Median acknowledgement
+took 4.129 s and the following registration and dispatch took 17.048 s.
+The 5.602 s dispatch median for numeric submissions excludes registration.
+
+- [#94](https://github.com/git-ksk/pueue-admission/issues/94) Reduce redundant history reads during keyed intake.
+- [#95](https://github.com/git-ksk/pueue-admission/issues/95) Measure and reduce the whole eligible service invocation, including registration.
+- [#96](https://github.com/git-ksk/pueue-admission/issues/96) Verify lookup latency and scale to 10,000 total identities with bounded active populations.
+
+The [release checklist](https://github.com/git-ksk/pueue-admission/issues/103)
+tracks independent review, target decisions and release evidence. Resolve
+pre-gate contention (#89) and choose a durable store with atomic capacity
+accounting (#102) before enabling multiple pending units (#97). Verify
+recovery (#98), coalesced wakeups (#99), sustained maintenance (#100) and
+the installation and rollback boundary (#101).
+
+The candidate serializes producer activation and shares authenticated
+binding projections within a pinned observation. It keeps the encrypted
+file for four outstanding claims under the existing gate. On one Mac,
+25 primitive commits per size in `tools/compare_pending_store.py` gave
+file/SQLite medians of 0.260/0.445 ms (4 KiB), 0.645/1.303 ms (256 KiB)
+and 1.180/4.609 ms (1 MiB). Both refused a competing writer and retained
+the previous value after pre-commit termination. These primitive measurements
+exclude the native handoff. Revisit SQLite if the bounded file becomes
+a bottleneck. The wake declaration and pressure checks still require
+operational validation.
+
+Use the [v0.1.8 acceptance matrix](ACCEPTANCE_MATRIX.md#v018-release-checks).
+Report each target below as met, missed or unmeasured before publication.
+Preserve independent checks across writes and avoid counting a faster
+response as a reduction in time to execution.
+
 ## v0.1.7 — Intake and recovery architecture
 
 The first implementation of the [handoff design](design/intake-recovery-v017.md)
@@ -86,8 +121,9 @@ general deployment authorization is part of v0.1.7.
 
 ### Proposed performance targets
 
-Use the prototype to assess feasibility before setting release requirements.
 Both columns are goals for repeated measurements on an idle host.
+For v0.1.8 apply the [performance decision](ACCEPTANCE_MATRIX.md#v018-performance-decision)
+to every design goal. The interim column tracks progress only.
 
 | Measurement | Interim goal | Design goal |
 | --- | ---: | ---: |

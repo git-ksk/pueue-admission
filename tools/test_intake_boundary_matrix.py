@@ -32,7 +32,7 @@ class IntakeBoundaryMatrix(unittest.TestCase):
 
     def setUp(self):
         recovery_fixture.RecoveryTests.setUp(self)
-        self.next_id=16
+        self.next_id=getattr(self,"first_native_id",16)
         self.endpoint.call.side_effect=self.native_call
         t=self.transport;lane=t.lane();key=lane._current();ref=KeyRef(key.key_id,key.version)
         self.generation={'key_ref':ref.record(),'key_proof':lane._commitment(ref,key.key)}
@@ -63,7 +63,7 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         t.history_runtime=self.b3
         # A genuine prior protected parked record remains untouched in
         # every fault scenario. No synthetic successful child or receipt.
-        self.assertEqual(self.submit('prior-fixture-key'),(0,'16\n',''))
+        self.assertEqual(self.submit('prior-fixture-key'),(0,str(getattr(self,"first_native_id",16))+'\n',''))
         self.before=self.capture()
         self.target='17'
 
@@ -349,6 +349,51 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         with patch.object(t,"require_commit_budget",side_effect=AssertionError("new intent")):
             self.assertEqual(self.submit("prior-fixture-key"),(0,"16\n",""))
         self.unchanged(self.before)
+
+    def test_scoped_snapshot_combines_projection_and_first_lineage_scan(self):
+        scans=[]
+        original=ManagedLane._generation_history
+        def counted(lane,*args,**kwargs):
+            scans.append(kwargs.get("project",False))
+            return original(lane,*args,**kwargs)
+        with rt.Gate(wait=1) as gate,self.transport.dispatch_read_scope(gate), \
+             patch.object(ManagedLane,"_generation_history",counted):
+            for _ in range(2):
+                scans.clear()
+                self.assertIn("16",self.transport.snapshot()["tasks"])
+                self.assertEqual(scans,[True,False])  # projection and independent exit check
+        self.unchanged(self.before)
+
+    def test_projected_binding_is_single_read_and_rejects_wrong_birth(self):
+        from dataclasses import replace
+        lane=self.transport.lane()
+        with lane.snapshot_generation(project_first=True):
+            _,_,native=lane.current_projection()[0]
+            with patch.object(lane,"_read_record",side_effect=AssertionError("duplicate read")):
+                bound=lane.bound_attempt(native)
+                lane.check_intent(bound)
+                with self.assertRaises(PayloadUnavailable):
+                    lane.bound_attempt(replace(native,task_id="999"))
+                with self.assertRaises(PayloadUnavailable):
+                    lane.check_intent(replace(bound,context=replace(bound.context,disk_mib=999)))
+        self.assertIsNone(lane._projected_attempts)
+        with patch.object(lane,"_read_record",wraps=lane._read_record) as reads:
+            self.assertEqual(lane.bound_attempt(native),bound)
+            self.assertGreaterEqual(reads.call_count,3)
+
+    def test_projection_scope_cannot_skip_validation_or_leak_authority(self):
+        lane=self.transport.lane()
+        with self.assertRaises(PayloadUnavailable),lane.snapshot_generation(project_first=True):
+            with self.assertRaises(PayloadUnavailable):lane._no_snapshot_mutation()
+            with self.assertRaises(PayloadUnavailable),lane.snapshot_generation():pass
+        lane._no_snapshot_mutation()
+        with self.assertRaises(RuntimeError),lane.snapshot_generation(project_first=True):
+            lane.current_projection()
+            with self.assertRaises(PayloadUnavailable):lane._no_snapshot_mutation()
+            raise RuntimeError("interruption")
+        with patch.object(lane,"_generation_history",wraps=lane._generation_history) as scan:
+            lane._current()
+            self.assertEqual(scan.call_count,1)
 
     def test_projection_reads_each_history_record_once_and_detects_drift(self):
         lane=self.transport.lane()
