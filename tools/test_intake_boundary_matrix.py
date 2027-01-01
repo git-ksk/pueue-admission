@@ -364,6 +364,23 @@ class IntakeBoundaryMatrix(unittest.TestCase):
                 self.assertEqual(scans,[True,False])  # projection and independent exit check
         self.unchanged(self.before)
 
+    def test_projected_binding_is_single_read_and_rejects_wrong_birth(self):
+        from dataclasses import replace
+        lane=self.transport.lane()
+        with lane.snapshot_generation(project_first=True):
+            _,_,native=lane.current_projection()[0]
+            with patch.object(lane,"_read_record",side_effect=AssertionError("duplicate read")):
+                bound=lane.bound_attempt(native)
+                lane.check_intent(bound)
+                with self.assertRaises(PayloadUnavailable):
+                    lane.bound_attempt(replace(native,task_id="999"))
+                with self.assertRaises(PayloadUnavailable):
+                    lane.check_intent(replace(bound,context=replace(bound.context,disk_mib=999)))
+        self.assertIsNone(lane._projected_attempts)
+        with patch.object(lane,"_read_record",wraps=lane._read_record) as reads:
+            self.assertEqual(lane.bound_attempt(native),bound)
+            self.assertGreaterEqual(reads.call_count,3)
+
     def test_projection_scope_cannot_skip_validation_or_leak_authority(self):
         lane=self.transport.lane()
         with self.assertRaises(PayloadUnavailable),lane.snapshot_generation(project_first=True):

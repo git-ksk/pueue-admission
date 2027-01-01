@@ -939,6 +939,7 @@ class ManagedLane(EnvelopeLane):
             if project_first and self._await_projection:raise reject()
         finally:
             self._await_projection=False
+            self._projected_attempts=None
             self._snapshot_generation=None
 
     def _no_snapshot_mutation(self):
@@ -971,6 +972,11 @@ class ManagedLane(EnvelopeLane):
             if project:
                 entries=self._generation_history(key,project=True)
                 if getattr(self,"_await_projection",False):
+                    # Projection checked all three authenticated records
+                    # (intent, reservation and binding) and both directory
+                    # pins. Only this read can use the immutable matches.
+                    self._projected_attempts={token:ManagedAttempt(native,ctx)
+                        for token,ctx,native in entries if native is not None}
                     self._snapshot_generation=key
                     self._await_projection=False
                 return entries
@@ -1092,6 +1098,11 @@ class ManagedLane(EnvelopeLane):
     def check_intent(self,bound):
         if type(bound) is not ManagedAttempt or bound.native.queue!=self.scope.deployment: raise reject()
         self._validate_scope(bound.context)
+        projected=getattr(self,"_projected_attempts",None)
+        if projected is not None:
+            bound.aad()
+            if projected.get(bound.token)!=bound:raise reject()
+            return
         super().check_intent(bound)
         if _json(self._read_record(bound.token+".reserved"))!=_json(self._reservation(bound.context,bound.token)):
             raise reject()
@@ -1099,6 +1110,13 @@ class ManagedLane(EnvelopeLane):
     def bound_attempt(self,native):
         if type(native) is not ManagedBinding or native.queue!=self.scope.deployment: raise reject()
         self._continuity()
+        projected=getattr(self,"_projected_attempts",None)
+        if projected is not None:
+            native.aad()
+            bound=projected.get(native.token)
+            if bound is None or bound.native!=native:raise reject()
+            self.check_intent(bound)
+            return bound
         return super().bound_attempt(native)
 
     def authorize_release(self,bound):
