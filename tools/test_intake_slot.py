@@ -129,6 +129,47 @@ class SlotTests(unittest.TestCase):
         self.change(claims[1],None,cancel=True)
         self.assertEqual(slot.inventory(self.t),((claims[0],claims[3]),("2"*64,)))
 
+    def test_last_stash_race_with_existing_pending(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import nullcontext
+        from threading import Barrier
+        import resource_park as park
+        import resource_runtime as rt
+        self.change(None,self.claim)
+        rows={str(i):{"phase":"parked"} for i in range(30)}
+        barrier=Barrier(2,timeout=5)
+        def submit(key):
+            t=NS(**vars(self.t))
+            t.ctx=replace(self.claim.context,request_alias=key*64)
+            t.payload=self.claim.payload
+            t._intake_read_lane=lambda:nullcontext(object())
+            barrier.wait()
+            with rt.Gate(wait=5) as gate:
+                try:slot.accept(t,gate,key*32)
+                except PayloadUnavailable:return False
+                return True
+        with (patch.object(rt,"START",self.t.rt.S/"start"),
+              patch.object(park,"read",return_value=rows),
+              patch.object(park,"_check_index_capacity") as capacity,
+              patch.object(slot.os,"statvfs",return_value=NS(f_bavail=100*2**30,f_frsize=1)),
+              ThreadPoolExecutor(2) as pool):
+            results=list(pool.map(submit,"bc"))
+        self.assertEqual(sum(results),1)
+        winner="bc"[results.index(True)]
+        capacity.assert_called_once_with(rows,winner*64,count=2)
+        claims,_=slot.inventory(self.t)
+        self.assertEqual([c.token for c in claims],[self.claim.token,winner*32])
+
+    def test_wrong_key_and_size_overflow_preserve_claim(self):
+        self.change(None,self.claim)
+        raw=self.path.read_bytes()
+        with patch.object(self.t.provider,"current_encrypt_key",return_value=NS(key=os.urandom(32))):
+            with self.assertRaises(PayloadUnavailable):slot.inventory(self.t)
+        with patch.object(slot,"LIMIT",len(raw)):
+            other=replace(self.claim,token="b"*32,context=replace(self.claim.context,request_alias="b"*64))
+            with self.assertRaises(PayloadUnavailable):self.change(None,other)
+        self.assertEqual(self.path.read_bytes(),raw)
+
     def test_cancel_retains_identity_and_refuses_overflow(self):
         self.change(None,self.claim)
         self.change(self.claim,None,cancel=True)
