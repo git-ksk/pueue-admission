@@ -161,6 +161,25 @@ class SlotTests(unittest.TestCase):
         claims,_=slot.inventory(self.t)
         self.assertEqual([c.token for c in claims],[self.claim.token,winner*32])
 
+    def test_expired_budget_after_combined_capacity_preserves_first_claim(self):
+        from contextlib import nullcontext
+        import resource_park as park
+        self.change(None,self.claim)
+        raw=self.path.read_bytes()
+        self.t.ctx=replace(self.claim.context,request_alias="b"*64)
+        self.t.payload=self.claim.payload
+        self.t._intake_read_lane=lambda:nullcontext(object())
+        self.t.require_commit_budget=Mock()
+        def expire(lane,claims):
+            self.assertEqual(len(claims),2)
+            self.t.require_commit_budget.side_effect=TimeoutError
+        self.t.history_runtime.check_pending_capacity.side_effect=expire
+        with (patch.object(park,"read",return_value={}),
+              patch.object(park,"_check_index_capacity"),
+              patch.object(slot.os,"statvfs",return_value=NS(f_bavail=100*2**30,f_frsize=1))):
+            with self.assertRaises(TimeoutError):slot.accept(self.t,self.gate,"b"*32)
+        self.assertEqual(self.path.read_bytes(),raw)
+
     def test_reserve_attempt_byte(self):
         size=len(slot.seal(self.t,b"fixture",self.claim))
         with patch.object(slot,"LIMIT",size):
