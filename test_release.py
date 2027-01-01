@@ -419,7 +419,7 @@ class Release(unittest.TestCase):
                           archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.PREVIOUS_VERSION})}),
                           archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.LEGACY_VERSION})}),
                           archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.HISTORY_VERSION})}),
-                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"0.1.8"})})):
+                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"99.99.99"})})):
                 with self.assertRaises(ValueError):pkg.parse_artifact(wrong,pkg.digest(wrong),revision)
             # Even a self-consistent manifest may not authorize a partially
             # shipped migration capability, including a maintenance-only or
