@@ -32,6 +32,12 @@ class SlotTests(unittest.TestCase):
     def change(self,old,new,**kw):
         slot.transition(self.t,self.gate,old,new,**kw)
 
+    def test_fresh_activation_cannot_ignore_missing_slot(self):
+        self.path.unlink()
+        with self.assertRaises(FileNotFoundError):slot.snapshot(self.t)
+        self.t.endpoint.fresh_intent=None
+        self.assertEqual(slot.snapshot(self.t),(None,()))
+
     def test_fault_after_replace_requires_ack_sync(self):
         with patch.object(slot.pkg,"sync_dir",side_effect=OSError):
             with self.assertRaises(OSError):self.change(None,self.claim)

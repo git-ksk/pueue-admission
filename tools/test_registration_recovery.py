@@ -35,7 +35,9 @@ class RecoveryTests(unittest.TestCase):
         self.journal=self.state/"registration.json"
         self.scope=CustodyScope(os.geteuid(),"pueue-admission","4"*32)
         self.provider=Provider(self.scope)
-        self.endpoint=Mock()
+        # Synthetic numeric registration has no installed activation.
+        # A bare Mock would invent a fresh-install intent on attribute access.
+        self.endpoint=Mock(fresh_intent=None)
         self.endpoint.queue=self.scope.deployment
         self.endpoint.config_digest="6"*64
         self.endpoint.cwd=root
