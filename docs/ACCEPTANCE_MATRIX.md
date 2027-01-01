@@ -1,4 +1,21 @@
-# Functional acceptance matrix — v0.1.6
+# Functional acceptance matrix
+
+## v0.1.7 release checks
+
+Keep R1–R7 below, with v0.1.6 as the exact previous package and the
+v0.1.7 candidate as the fresh installation. The prior R6 waiver expired.
+Historical PASS entries do not attest a new build.
+
+| Gate | Additional verification |
+| --- | --- |
+| R1–R2 | Preserve the old authenticated private queue and receipt after restart. Refuse reuse, nonempty activation and incompatible archives. Account for pending receipts even if native status is empty. |
+| R3 | Numeric acknowledgements by default. Explicit unit-only durable acknowledgement. Recover after daemon restart, before reservation and after commit. Hold changed contracts, second pending work, ambiguous attempts and legacy pending lookup. Cancel only before attempt. Retain cancellation identity. |
+| R4 | Three manual capacity recovery cycles at a nine-job cap, followed by a batch of at most four actions. Check fresh eligibility, BUSY, deadline and helper holds. |
+| R5 | Same host and gate checks, no authority to release from a receipt. Assert at most one registration and one actual start, including a lost response and interruption. |
+| R6 | Keep the original synchronous scale comparison and report opt-in smoke separately. No equivalence between durable acknowledgement and a numeric task ID. |
+| R7 | Both source suites, native transitions and installed-package CI. Independent review of caller and recovery boundaries. |
+
+## v0.1.6 historical matrix
 
 This is the acceptance contract for the resource-admission product, not a list of incidents. Start with the supported entry points, then exercise every ownership/state transition, boundary, concurrent observation, failure and recovery. **A source test, a native `Done`, and a live acceptance are different evidence.** This document records verification scope, not publication or a live update.
 

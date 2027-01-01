@@ -365,7 +365,7 @@ def _manifest(value, scope, generation, tail, pair_count, projection=None):
           and type(value["schema"]) is int and value["schema"]==(2 if fresh else 1)
           and (not fresh or value["kind"]=="fresh")
           and type(value["source_schema"]) is int and value["source_schema"]==4
-          and value["source_version"]==("0.1.6" if fresh else "0.1.5") and _hex(value["source_revision"], _REV)
+          and value["source_version"]==("0.1.7" if fresh else "0.1.5") and _hex(value["source_revision"], _REV)
           and value["deployment"] == scope["deployment"] and _hex(value["config_digest"], _HEX64)
           and _integer(value["pairs"]) and value["pairs"] == pair_count and _hex(value["projection_sha256"], _HEX64)
           and _shape(value["inventory"], ("native", "registry", "manager", "lineage")))

@@ -1,6 +1,23 @@
 # v0.1.7 intake and recovery design
 
-**Proposed for an isolated prototype.** The [v0.1.6 CLI](../operator.md) stays in effect. The first milestone is a crash-safe handoff for one keyed request. Pueue owns scheduling and execution. The local ledger owns accepted requests until native registration can be proven. It cannot grant execution.
+**Design and longer-term goals.** See [the implemented v0.1.7 subset](../operator.md#durable-unit-receipts) for the current contract. The numeric CLI stays in effect. The first milestone is a crash-safe handoff for one keyed request. Pueue owns scheduling and execution. The local ledger owns accepted requests until native registration can be proven. It cannot grant execution.
+
+## Prototype storage decision
+
+A fresh activation initializes one required private file bound to the
+activation bytes and current file-custody key. It contains an encrypted
+claim or empty slot and up to 128 retired cancellation aliases. Payloads
+use the existing 256 KiB limit including encoding overhead. The complete
+slot is bounded at 272 KiB. A producer holds the start gate. A dispatcher
+also takes the controller first. Each state change publishes a synced
+private file by rename, then syncs the directory and verifies the result.
+No native call is made by the acceptance path to add or release a task.
+
+The dispatcher syncs a preparation journal, validates again and requires
+at least three seconds of its eight-second budget before granting ATTEMPTED
+immediately before the first reservation. The grant authorizes a single
+writer only. Once granted, even an apparent pre-add interruption can require
+manual investigation. The old receipt and release checks stay authoritative.
 
 ## 1. Caller contract
 

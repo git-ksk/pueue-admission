@@ -2,6 +2,14 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
+## [0.1.7] — Durable unit receipts
+
+- **Clean install required.** Drain and preserve the prior private instance offline. No cross-installation deduplication.
+- Opt into encrypted deferred registration with `unit --request-id KEY --ack durable-v1`. Existing numeric callers and deploy authorization retain their contracts.
+- Observe pending work by key, cancel a proven unattempted claim and reconcile interrupted publication without a second native add. One outstanding slot per installation. Uncertain attempts remain held.
+- Scheduled history maintenance rechecks eligibility between up to four operations within one start budget. Manual ticks retain the one-operation limit.
+- Add isolated restart, fault and keyed timing fixtures. See the [verification scope](docs/releasing.md#v017-verification).
+
 ## [0.1.6] — Bounded authenticated history
 
 - **Breaking:** v0.1.6 requires a clean install. History and state from v0.1.5 or earlier are not carried over; drain the queue and move old state aside first.

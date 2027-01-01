@@ -38,6 +38,17 @@ class RetirementSelection(unittest.TestCase):
         self.tasks["4"]["status"]={"Stashed":{"enqueue_at":None}}
         self.assertEqual(self.choose()[0].ident,"1")
 
+    def test_batch_limits_and_rechecks(self):
+        t=object()
+        with patch.object(actor,"tick",side_effect=["ARCHIVED","REMOVED","BUSY"]) as tick:
+            self.assertEqual(actor.batch(t),["ARCHIVED","REMOVED","BUSY"])
+            self.assertEqual(len({c.kwargs["deadline"] for c in tick.call_args_list}),1)
+        with patch.object(actor,"tick",return_value="REMOVED") as tick:
+            self.assertEqual(len(actor.batch(t)),4)
+        with patch.object(actor.time,"monotonic",side_effect=[0,0,9]), \
+             patch.object(actor,"tick",return_value="ARCHIVED"):
+            self.assertEqual(actor.batch(t),["ARCHIVED"])
+
     def test_selection_timeout_replaces_old_success_and_preserves_authority(self):
         class Expired(BaseException):pass
         with tempfile.TemporaryDirectory() as name:

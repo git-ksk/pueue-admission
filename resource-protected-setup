@@ -226,6 +226,10 @@ def activate(client,pid,enable_dispatch):
         if enable_dispatch:
             allowed_state.add("resource-auto-intake-enabled")
             record(rt.S,"resource-auto-intake-enabled",b"owner enabled protected auto intake\n")
+        import resource_intake
+        allowed_state.add(resource_intake.NAME)
+        record(rt.S,resource_intake.NAME,resource_intake.seal(transport,raw,None))
+        file_pins[rt.S/resource_intake.NAME]=pin_file(rt.S/resource_intake.NAME)
         verified()
         # Last durable publication. All earlier incomplete states remain
         # CLOSED and cannot be retried or admitted as legacy.

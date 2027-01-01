@@ -351,6 +351,97 @@ class HistoryFixture(Fixture):
             self.terminal(ident,mode)
             if (n+1)%16==0:print(json.dumps({"completed":n+1}),flush=True)
 
+    def exercise_intake(self):
+        self.stage="durable-accept"
+        key="fresh-async-key"
+        work=self.root/("work-"+key)
+        work.mkdir(mode=0o700)
+        args=["unit","--request-id",key,"--label","fresh-async-label","--",
+              "/bin/sh","-c","printf 'run\\n' >> executions"]
+        def submit(argv,expected=0):
+            out,err=self.local("resource-submit",argv,cwd=work,expected=expected)
+            need(key.encode() not in out+err and (not out if expected else not err))
+            return out
+        def lookup(expected):
+            out,err=self.local("resource-status",["--json","--durable-request",key])
+            value=json.loads(out)
+            need(not err and key.encode() not in out and value["lookup"]==expected and value["schema"]==1)
+            return value
+        durable=["unit","--ack","durable-v1",*args[1:]]
+        pending={"schema":1,"state":"PENDING"}
+        started=time.monotonic()
+        need(json.loads(submit(durable))==pending)
+        latency=time.monotonic()-started
+        need(not self.rows())
+        slot=self.state/"resource-intake-v1.bin"
+        proof=slot.read_bytes()
+        need(all(v not in proof for v in (key.encode(),b"fresh-async-label",b"executions")))
+        self.stage="durable-restart"
+        authority=json.loads((self.q/"worker-authority.json").read_bytes())
+        self.stop()
+        self.restore({**authority,"starts":self.starts,"rows":digest(canonical({}))})
+        need(lookup("PENDING")=={"schema":1,"lookup":"PENDING"})
+        self.local("resource-status",["--json","--request-id",key],expected=75)
+        submit(args,75)
+        submit(durable[:-1]+["exit 0"],75)
+        submit(["another-key" if x==key else x for x in durable],75)
+        need(json.loads(submit(durable))==pending and not self.rows() and proof==slot.read_bytes())
+        # Simulate process death after journal sync but before the single
+        # attempt grant, then after verified bind before slot retirement.
+        def interrupted_tick(phase):
+            entry=ENTRY.replace("sys.argv[0]=", """
+import resource_intake as intake,os
+old=intake.transition
+def stopped(t,gate,prior,after,**kw):
+    if prior is not None and prior.phase==PHASE:os._exit(69)
+    return old(t,gate,prior,after,**kw)
+intake.transition=stopped
+sys.argv[0]=""" .replace("PHASE",repr(phase)))
+            result=subprocess.run([PY,"-I","-B","-c",entry,str((self.manager/".local/bin").resolve()),
+                                   str(self.normal),"resource_park.py","service-tick"],
+                                  env=self.runtime,cwd=self.root,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
+            need(result.returncode==69)
+        self.stage="durable-prepared-crash"
+        interrupted_tick("ACCEPTED")
+        need(not self.rows() and slot.read_bytes()==proof)
+        out,err=self.local("resource_park.py",["service-tick"])
+        need(not out and b"pending-preparation-recovered" in err and not self.rows())
+        self.stage="durable-committed-crash"
+        interrupted_tick("ATTEMPTED")
+        need(len(self.rows())==1 and not (work/"executions").exists())
+        submit(args,75)
+        self.local("resource_park.py",["cancel-acceptance",key],expected=75)
+        self.stage="durable-tick"
+        tick=self.tick_history()
+        rows=self.rows()
+        need(len(rows)==1)
+        ident=next(iter(rows))
+        need(tick=="DISPATCH "+ident)
+        self.terminal(ident,key)
+        self.stage="durable-lookup"
+        need(lookup("MATCH")["payload_observation"]==self.receipt(ident))
+        need(submit(args)==(ident+"\n").encode())
+        need(json.loads(submit(durable))=={"schema":1,"state":"MATCH","task_id":ident})
+        need(not self.tick_history() and set(self.rows())=={ident}
+             and (work/"executions").read_bytes()==b"run\n")
+        self.stage="durable-cancel"
+        key="gone-cwd"
+        work=self.root/("work-"+key)
+        work.mkdir(mode=0o700)
+        extra=["unit","--request-id",key,"--label","gone","--","/usr/bin/true"]
+        need(json.loads(submit(["unit","--ack","durable-v1",*extra[1:]]))==pending)
+        work.rmdir()
+        out,err=self.local("resource_park.py",["service-tick"])
+        need(not out and b"pending-cwd" in err)
+        self.local("resource_park.py",["cancel-acceptance",key])
+        need(lookup("CANCELLED")=={"schema":1,"lookup":"CANCELLED"})
+        work.mkdir(mode=0o700)
+        submit(extra,75)
+        need(set(self.rows())=={ident})
+        self.stop()
+        print(json.dumps({"accepted_seconds":round(latency,6),"restart":True,
+                          "registrations":1,"executions":1}),flush=True)
+
     def exercise_retirement(self):
         """Reach the smallest supported HOT cap, then refill after each cycle."""
         # Seed workers use the installed command. The payload-HOME fixture
@@ -403,9 +494,16 @@ class HistoryFixture(Fixture):
         status=json.loads(history("status"))
         need(status["removed"]==3 and status["native"]==status["hot"]==9)
         need(all((self.root/f"work-seed-{n}/executions").read_bytes()==b"run\n" for n in range(12)))
+        self.stage="bounded-maintenance-batch"
+        actions=history("batch").decode().split()[1:]
+        need(1<=len(actions)<=4 and actions[0]=="ARCHIVED")
+        need(actions==["ARCHIVED","REMOVED","ARCHIVED","REMOVED"][:len(actions)]
+             or actions[-1]=="BUDGET" and actions[:-1]==["ARCHIVED","REMOVED","ARCHIVED"][:len(actions)-1])
+        status=json.loads(history("status"))
+        need(status["native"]==9-actions.count("REMOVED") and status["hot"]==9-actions.count("ARCHIVED"))
         history("disable","--confirm-retirement")
         self.stop()
-        print(json.dumps({"capacity_restored":3,"executions":12,"native":9}))
+        print(json.dumps({"capacity_restored":3,"executions":12,"native_before_batch":9,"batch":actions}))
 
     def audit(self,a,count):
         rows=self.rows()
@@ -533,7 +631,7 @@ AUDIT=ENTRY.split("sys.argv[0]=")[0]+"""import resource_runtime as rt,resource_p
 import resource_park as park
 assert rt.H==h.parent/'h' and rt.B.resolve()==g
 count=int(sys.argv[1]);m=pkg.verify_generation(g)
-assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.6'
+assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.7'
 rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
 with rt.lock(rt.S/'resource-park-controller.lock') as controller,rt.Gate() as gate:
  rt.check_emergency()
@@ -607,6 +705,7 @@ def history_args(argv=None):
     choice=p.add_mutually_exclusive_group(required=True)
     choice.add_argument("--create",type=int,choices=(3,128,200))
     choice.add_argument("--exercise-retirement",action="store_true")
+    choice.add_argument("--exercise-intake",action="store_true")
     choice.add_argument("--baseline-keyed",action="store_true",
                         help="one synchronous keyed unit on an empty disposable queue")
     choice.add_argument("--reuse",type=Path)
@@ -627,6 +726,9 @@ def main():
     fd=os.open(root,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if a.exercise_intake:
+            f.prepare(a);f.exercise_intake()
+            return
         if a.baseline_keyed:
             f.stage="baseline-prepare"
             f.prepare(a)
