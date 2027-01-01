@@ -722,7 +722,7 @@ AUDIT=ENTRY.split("sys.argv[0]=")[0]+"""import resource_runtime as rt,resource_p
 import resource_park as park
 assert rt.H==h.parent/'h' and rt.B.resolve()==g
 count=int(sys.argv[1]);m=pkg.verify_generation(g)
-assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.8'
+assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.9'
 rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
 with rt.lock(rt.S/'resource-park-controller.lock') as controller,rt.Gate() as gate:
  rt.check_emergency()

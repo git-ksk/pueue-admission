@@ -914,7 +914,7 @@ def initialize_fresh(t,gate,controller,revision,closed_sha,activation_base,verif
     for name,value in (("native",{}),("registry",{}),("manager",[]),("lineage",generation)):
         digest=hmac.new(history.keys["mode"],b"history-fresh-inventory-v1\0"+name.encode()+b"\0"+hi._canonical(value),hashlib.sha256).hexdigest()
         inventory[name]={"digest":digest,"count":1 if name=="lineage" else 0}
-    manifest={"schema":2,"kind":"fresh","source_schema":4,"source_version":"0.1.8","source_revision":revision,
+    manifest={"schema":2,"kind":"fresh","source_schema":4,"source_version":"0.1.9","source_revision":revision,
         "deployment":t.endpoint.queue,"config_digest":config,"pairs":0,"projection_sha256":hi.projection_digest([]),
         "inventory":inventory,"generation":generation,"native_tail":None}
     parents()
