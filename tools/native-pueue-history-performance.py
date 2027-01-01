@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Owner-private fresh native performance dataset. No production queue access."""
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -537,8 +538,10 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
                   "pid":authority["pid"],"queue":authority["queue"],"files":tree_digest(self.root)}
         data=canonical(manifest);exclusive_file(self.root/SEAL,data);sync_dir(self.root)
         need(load_manifest(self,a,digest(data))==manifest)
-        print(json.dumps({"dataset":str(self.root),"dataset_sha256":digest(data),"rows":count,
-                          "candidate":a.revision,"artifact_sha256":a.sha256}),flush=True)
+        receipt={"dataset":str(self.root),"dataset_sha256":digest(data),"rows":count,
+                 "candidate":a.revision,"artifact_sha256":a.sha256}
+        print(json.dumps(receipt),flush=True)
+        return receipt
 
 
 COOPERATIVE="""import os,sys,subprocess,select,struct
@@ -699,6 +702,45 @@ def load_manifest(f,a,expected):
          and data["files"]==tree_digest(f.root))
     return data
 
+@contextlib.contextmanager
+def receipt_cache(a):
+    """A missing receipt in an existing directory is never a cache miss."""
+    folder=a.cache_dir
+    if folder is None:
+        yield None
+        return
+    need(folder.is_absolute() and folder.parent.resolve(strict=True)==folder.parent)
+    try:
+        folder.mkdir(mode=0o700)
+        fresh=True
+    except FileExistsError:
+        fresh=False
+    fd=os.open(folder,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
+    try:
+        st=os.fstat(fd)
+        need(st.st_uid==os.geteuid()!=0 and stat.S_IMODE(st.st_mode)==0o700)
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        path=folder/"receipt.json"
+        if not fresh:
+            handle=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(handle,"rb") as stream:
+                st=os.fstat(handle)
+                need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+                     and stat.S_IMODE(st.st_mode)==0o600 and 0<st.st_size<=4096)
+                receipt=json.loads(stream.read(4097))
+            need(receipt["candidate"]==a.revision and receipt["artifact_sha256"]==a.sha256
+                 and receipt["seed"]==a.seed_count and re.fullmatch("[0-9a-f]{64}",receipt["dataset_sha256"]))
+            a.reuse=Path(receipt["dataset"])
+            a.dataset_sha256=receipt["dataset_sha256"]
+        def save(receipt):
+            tmp=folder/"receipt.next"
+            exclusive_file(tmp,canonical(dict(receipt,seed=a.seed_count)))
+            os.replace(tmp,path)
+            sync_dir(folder)
+        yield save
+    finally:
+        os.close(fd)
+
 def history_args(argv=None):
     p=argparse.ArgumentParser()
     for name in ("pueue","pueued","artifact","sha256","revision"):p.add_argument("--"+name,required=True)
@@ -709,16 +751,24 @@ def history_args(argv=None):
     choice.add_argument("--baseline-keyed",action="store_true",
                         help="one synchronous keyed unit on an empty disposable queue")
     choice.add_argument("--reuse",type=Path)
+    choice.add_argument("--cache-dir",type=Path,help="private receipt directory, created once")
+    p.add_argument("--seed-count",type=int,choices=(3,128,200))
     p.add_argument("--dataset-sha256")
     p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
     p.add_argument("--profile-stages",action="store_true")
     a=p.parse_args(argv)
     if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
-    if not a.reuse and (a.repeat_headroom or a.profile_stages):p.error("measure only a verified dataset")
+    if bool(a.cache_dir)!=bool(a.seed_count):p.error("cache-dir and seed-count must be used together")
+    if a.repeat_headroom and a.seed_count==3:p.error("headroom needs at least 128 rows")
+    if not (a.reuse or a.cache_dir) and (a.repeat_headroom or a.profile_stages):p.error("measure only a verified dataset")
     return a
 
 def main():
     a=history_args();os.umask(0o077)
+    with receipt_cache(a) as save:
+        measure(a,save)
+
+def measure(a,save):
     root=a.reuse or Path(tempfile.mkdtemp(prefix="pahome-",dir="/tmp")).resolve()
     f=HistoryFixture(root,str(Path(a.pueue).resolve(strict=True)),str(Path(a.pueued).resolve(strict=True)))
     identity(f,a)
@@ -744,6 +794,12 @@ def main():
         if a.create:
             f.prepare(a);f.populate(a.create);f.seal(a,a.create)
             return
+        if save and not a.reuse:
+            f.prepare(a);f.populate(a.seed_count)
+            receipt=f.seal(a,a.seed_count)
+            a.dataset_sha256=receipt["dataset_sha256"]
+            f=HistoryFixture(root,f.client,f.daemon)
+            f.profile_stages=a.profile_stages
         manifest=load_manifest(f,a,a.dataset_sha256)
         count=manifest["count"];need(count+(2*a.repeat_headroom if a.repeat_headroom else 1)<256)
         if a.repeat_headroom:need(count>=128)
@@ -767,7 +823,8 @@ def main():
                      and f.rows()==prior)
         print(json.dumps({"prior_rows":count,"scale_gate":count>=128 and not a.profile_stages,
                           "instrumented":a.profile_stages,"result":result}),flush=True)
-        f.seal(a,len(f.rows()))
+        receipt=f.seal(a,len(f.rows()))
+        if save:save(receipt)
     except BaseException:
         print(json.dumps({"stage":f.stage,"last_route_wall":getattr(f,"last_route_wall",None)}),flush=True)
         raise

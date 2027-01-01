@@ -1,6 +1,16 @@
 # Reusing a private performance dataset
 
-Run the test driver as an unprivileged user on an isolated Mac through the
+For everyday index changes use the fast synthetic check under the normal
+scheduler. It builds authenticated file-backed indexes with 128 and 200
+archived identities plus 32 hot entries each, without launching workers.
+It checks bounded reads, duplicates, missing IDs and corruption. It cannot
+measure installed intake or satisfy R6.
+
+```sh
+python3 -B -m unittest test_history_continuous_scale.ContinuousHistoryScale.test_quick_synthetic_history
+```
+
+Reserve the full native seed for the final candidate. Run the test driver as an unprivileged user on an isolated Mac through the
 normal resource scheduler. Use the exact candidate archive, revision and
 external checksum with reviewed Pueue 4.0.5 executables. Never supply an
 operational manager or share its files. The dataset includes private test keys.
@@ -9,10 +19,19 @@ operational manager or share its files. The dataset includes private test keys.
 driver=(/opt/homebrew/bin/python3 -B tools/native-pueue-history-performance.py
   --pueue "$client" --pueued "$daemon" --artifact "$artifact"
   --sha256 "$sha256" --revision "$revision")
-"${driver[@]}" --create 128
-# Keep the resulting dataset path and digest separately.
-"${driver[@]}" --reuse "$dataset" --dataset-sha256 "$dataset_sha256" --repeat-headroom 3
+"${driver[@]}" --cache-dir "$private_parent/r6" --seed-count 128 --repeat-headroom 3
 ```
+
+Use a canonical absolute path under an existing private directory, outside
+the dataset. The first run creates the directory, seeds once and measures
+128–133. Repeat the same command to measure 134–139 with six new executions.
+The driver locks the directory and atomically rotates the private receipt
+after success. Preserve both directories. An existing directory without a
+valid receipt, concurrent access, a different seed size or a changed build
+stops the run. Never delete a receipt to retry. Inspect failures separately.
+For smoke tests use a separate cache with `--seed-count 3` and no repeat flag.
+For manual receipt custody the equivalent two steps are `--create 128` and
+`--reuse "$dataset" --dataset-sha256 "$dataset_sha256" --repeat-headroom 3`.
 
 A three-row smoke fixture exercises restart and measurement with no scale
 claim. Use `--create 3` then omit the repeat option. A 128-row measurement

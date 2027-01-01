@@ -243,11 +243,46 @@ class HistoryHeadroomMetrics(unittest.TestCase):
 
 
 class ReusableHistoryTests(unittest.TestCase):
+    def test_cache_rotates_proof_and_never_reseeds_invalid_state(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder).resolve()/"cache"
+            def config():
+                return SimpleNamespace(cache_dir=path,seed_count=128,revision="rev",
+                                       sha256="zip",reuse=None)
+            cache=M["receipt_cache"]
+            receipt=dict(candidate="rev",artifact_sha256="zip",dataset="/private/tmp/example",
+                         dataset_sha256="a"*64,rows=134)
+            with cache(config()) as save:
+                with self.assertRaises(BlockingIOError),cache(config()):pass
+                save(receipt)
+            current=config()
+            with cache(current) as save:
+                self.assertEqual(current.reuse,Path(receipt["dataset"]))
+                self.assertEqual(current.dataset_sha256,"a"*64)
+                save(dict(receipt,dataset_sha256="b"*64,rows=140))
+            current=config()
+            with cache(current):self.assertEqual(current.dataset_sha256,"b"*64)
+            for key,value in (("sha256","other"),("revision","other"),("seed_count",200)):
+                other=config()
+                setattr(other,key,value)
+                with self.assertRaises(RuntimeError),cache(other):pass
+            file=path/"receipt.json"
+            file.chmod(0o644)
+            with self.assertRaises(RuntimeError),cache(config()):pass
+            file.unlink()
+            with self.assertRaises(FileNotFoundError),cache(config()):pass
+            file.symlink_to(path/"missing")
+            with self.assertRaises(OSError),cache(config()):pass
+
     def test_explicit_create_or_reuse(self):
         required=[item for key in ("pueue","pueued","artifact","sha256","revision") for item in ("--"+key,"fixture")]
         self.assertEqual(args(required+["--create","128"]).create,128)
         self.assertEqual(args(required+["--reuse","path","--dataset-sha256","digest"]).reuse,Path("path"))
+        self.assertEqual(args(required+["--cache-dir","/tmp/test","--seed-count","128","--repeat-headroom","3"]).seed_count,128)
         for more in ([],["--reuse","path"],["--create","128","--reuse","path"],
+                     ["--cache-dir","path"],["--seed-count","128","--create","3"],
+                     ["--cache-dir","path","--seed-count","3","--repeat-headroom","3"],
                      ["--create","128","--dataset-sha256","x"],["--create","127"],
                      ["--create","3","--repeat-headroom","3"],["--only","aged"]):
             with self.subTest(more=more),contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
