@@ -43,6 +43,22 @@ After independent review fixes, [main CI](https://github.com/git-ksk/pueue-admis
 passed all three jobs. The Mac and CI builds matched. R6 was waived for
 v0.1.6 only. The final artifact has no 128-row latency measurement.
 
+## v0.1.8 — Admission and dispatch performance
+
+[Milestone](https://github.com/git-ksk/pueue-admission/milestone/14).
+The [v0.1.7 release](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.7)
+reported three durable samples at 134–136 native rows. Median acknowledgement
+took 4.129 s and the following registration and dispatch took 17.048 s.
+The 5.602 s dispatch median for numeric submissions excludes registration.
+
+- [#94](https://github.com/git-ksk/pueue-admission/issues/94) Reduce redundant history reads during keyed intake.
+- [#95](https://github.com/git-ksk/pueue-admission/issues/95) Measure and reduce the whole eligible service invocation, including registration.
+- [#96](https://github.com/git-ksk/pueue-admission/issues/96) Verify lookup latency and scale to 10,000 total identities with bounded active populations.
+
+Report each target below as met, missed or unmeasured before publication.
+Preserve independent checks across writes and avoid counting a faster
+response as a reduction in time to execution.
+
 ## v0.1.7 — Intake and recovery architecture
 
 The first implementation of the [handoff design](design/intake-recovery-v017.md)

@@ -920,22 +920,29 @@ class ManagedLane(EnvelopeLane):
             raise reject() from None
 
     @contextmanager
-    def snapshot_generation(self):
+    def snapshot_generation(self,*,project_first=False):
         """One verified lineage view for one read-only, gate-held snapshot.
 
         No mutation or launch authority: the caller pins directory entries
         and revalidates fresh custody before returning its snapshot.
         """
-        if getattr(self,"_snapshot_generation",None) is not None:raise reject()
-        key=self._current()
-        self._snapshot_generation=key
+        self._no_snapshot_mutation()
+        # Indexed snapshots start with a fully authenticated projection.
+        # Let that first scan establish the pin. Until it succeeds, ordinary
+        # reads still verify lineage and mutations remain forbidden.
+        if project_first:
+            self._await_projection=True
+        else:
+            self._snapshot_generation=self._current()
         try:
             yield
+            if project_first and self._await_projection:raise reject()
         finally:
+            self._await_projection=False
             self._snapshot_generation=None
 
     def _no_snapshot_mutation(self):
-        if getattr(self,"_snapshot_generation",None) is not None:raise reject()
+        if getattr(self,"_snapshot_generation",None) is not None or getattr(self,"_await_projection",False):raise reject()
 
     def _history_pin(self,names):
         def pin(st):
@@ -961,7 +968,12 @@ class ManagedLane(EnvelopeLane):
             pin=getattr(self,"_snapshot_generation",None)
             if pin is not None and (KeyRef(pin.key_id,pin.version)!=ref or not hmac.compare_digest(pin.key,key.key)):
                 raise reject()
-            if project:return self._generation_history(key,project=True)
+            if project:
+                entries=self._generation_history(key,project=True)
+                if getattr(self,"_await_projection",False):
+                    self._snapshot_generation=key
+                    self._await_projection=False
+                return entries
             if pin is None:self._generation_history(key)
             return key
         except (OSError,ValueError,TypeError,AttributeError,KeyError):

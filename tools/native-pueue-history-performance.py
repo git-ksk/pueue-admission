@@ -373,12 +373,20 @@ class HistoryFixture(Fixture):
         ident=new.pop()
         need(out.strip()==("DISPATCH "+ident).encode())
         self.terminal(ident,key)
-        out,err=self.local("resource-status",["--json","--durable-request",key])
-        observed=json.loads(out)
-        need(not err and key.encode() not in out and observed["lookup"]=="MATCH"
-             and observed["payload_observation"]==self.receipt(ident))
+        after=self.rows()
+        receipt=self.receipt(ident)
+        need(receipt["payload_exit_code"]==0 and receipt["cleanup_fence"]=="NO_FENCE_OBSERVED")
+        latencies={}
+        for lookup,status,metric in ((key,"MATCH","match_seconds"),(key+"-missing","NOT_FOUND","miss_seconds")):
+            started=time.monotonic()
+            out,err=self.local("resource-status",["--json","--durable-request",lookup])
+            latencies[metric]=finite_wall(time.monotonic()-started)
+            expected={"schema":1,"lookup":status}
+            if status=="MATCH":expected["payload_observation"]=receipt
+            need(not err and key.encode() not in out and json.loads(out)==expected
+                 and latencies[metric] is not None and self.rows()==after)
         return {"scope":"durable_unit","accepted_seconds":accepted,
-                "registration_and_dispatch_seconds":service,"executions":1}
+                "registration_and_dispatch_seconds":service,"executions":1,**latencies}
 
     def exercise_intake(self):
         self.stage="durable-accept"

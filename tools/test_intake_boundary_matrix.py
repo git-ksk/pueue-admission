@@ -350,6 +350,34 @@ class IntakeBoundaryMatrix(unittest.TestCase):
             self.assertEqual(self.submit("prior-fixture-key"),(0,"16\n",""))
         self.unchanged(self.before)
 
+    def test_scoped_snapshot_combines_projection_and_first_lineage_scan(self):
+        scans=[]
+        original=ManagedLane._generation_history
+        def counted(lane,*args,**kwargs):
+            scans.append(kwargs.get("project",False))
+            return original(lane,*args,**kwargs)
+        with rt.Gate(wait=1) as gate,self.transport.dispatch_read_scope(gate), \
+             patch.object(ManagedLane,"_generation_history",counted):
+            for _ in range(2):
+                scans.clear()
+                self.assertIn("16",self.transport.snapshot()["tasks"])
+                self.assertEqual(scans,[True,False])  # projection and independent exit check
+        self.unchanged(self.before)
+
+    def test_projection_scope_cannot_skip_validation_or_leak_authority(self):
+        lane=self.transport.lane()
+        with self.assertRaises(PayloadUnavailable),lane.snapshot_generation(project_first=True):
+            with self.assertRaises(PayloadUnavailable):lane._no_snapshot_mutation()
+            with self.assertRaises(PayloadUnavailable),lane.snapshot_generation():pass
+        lane._no_snapshot_mutation()
+        with self.assertRaises(RuntimeError),lane.snapshot_generation(project_first=True):
+            lane.current_projection()
+            with self.assertRaises(PayloadUnavailable):lane._no_snapshot_mutation()
+            raise RuntimeError("interruption")
+        with patch.object(lane,"_generation_history",wraps=lane._generation_history) as scan:
+            lane._current()
+            self.assertEqual(scan.call_count,1)
+
     def test_projection_reads_each_history_record_once_and_detects_drift(self):
         lane=self.transport.lane()
         expected=self.b3.hot_pairs(lane)

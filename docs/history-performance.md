@@ -34,7 +34,9 @@ After the synchronous comparison use the same cache with
 `--measure-durable` in place of `--repeat-headroom 3`. This appends one
 keyed unit, times the durable response and the combined registration and
 dispatch invocation separately, then checks the single execution and exit
-receipt. This sample cannot satisfy the synchronous scale gate.
+receipt. It also times verified MATCH and NOT_FOUND responses from
+`--durable-request` with an unchanged native queue. These times exclude
+the independent queue comparison. This sample cannot satisfy the synchronous scale gate.
 For manual receipt custody the equivalent two steps are `--create 128` and
 `--reuse "$dataset" --dataset-sha256 "$dataset_sha256" --repeat-headroom 3`.
 

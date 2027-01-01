@@ -768,7 +768,7 @@ class NativeDelivery:
             result=self._snapshot(raw,evidence=None if evidence is None else evidence["rows"],**options)
         else:
             lane=self.lane()
-            with lane.snapshot_generation():
+            with lane.snapshot_generation(project_first=self.history_runtime is not None):
                 result=self._snapshot(raw,lane,evidence=None if evidence is None else evidence["rows"],**options)
         # Reauthenticate global manager proof after the pass, and compare exact
         # relevant directory/file identities. Custody/key drift must not escape.
@@ -1004,7 +1004,7 @@ class NativeDelivery:
             with scope:
                 read_pin=metadata_check()
                 lane=self.lane()
-                with lane.snapshot_generation():
+                with lane.snapshot_generation(project_first=True):
                     raw=read_native(lane)
                 self._reconfirm_dispatch()
                 if metadata_check()!=read_pin or _dispatch_digest(self.raw())!=raw_pin:raise reject()
