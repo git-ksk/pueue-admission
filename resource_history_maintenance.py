@@ -315,6 +315,11 @@ def configure(t,values,enabled):
         old,_=_read_policy(t.history_runtime,root)
         if not enabled and old is not None:values=old["limits"]
         if enabled:
+            # A newly enabled hard limit must not invalidate outstanding
+            # reservations while the actor itself is fenced by those claims.
+            import resource_intake
+            if old is None or not old["enabled"]:
+                hi._need(resource_intake.read(t) is None)
             hi._need(old is None or not old["enabled"] or hi._canonical(old["limits"])==hi._canonical(values))
             # Inert exact private plist first; the owner/clean setup
             # explicitly loads the unique actor after this operation.

@@ -38,6 +38,37 @@ class RetirementSelection(unittest.TestCase):
         self.tasks["4"]["status"]={"Stashed":{"enqueue_at":None}}
         self.assertEqual(self.choose()[0].ident,"1")
 
+    def test_pressure_counts_all_debits_before_last_slot(self):
+        import resource_runtime as rt
+        import test_history_retirement_schema as schema
+        policy={"enabled":True,"limits":actor.DEFAULT}
+        for hot,native in ((111,111),(90,127)):
+            runtime=schema.runtime()
+            runtime["hot"]["count"]=hot
+            runtime["native_count"]=native
+            with patch.object(actor,"_read_policy",return_value=(policy,None)):
+                actor.check_new_admission(None,{"runtime":runtime})
+                with self.assertRaises(rt.Deferred):
+                    actor.check_new_admission(None,{"runtime":runtime},count=2)
+
+    def test_busy_backlog_resumes_at_production_threshold(self):
+        from copy import deepcopy
+        tasks={str(i):dict(deepcopy(self.tasks["1"]),id=i) for i in range(1,113)}
+        hot={i:format(int(i),"032x") for i in tasks}
+        cold={}
+        for state in ("Running","Queued","Paused"):
+            tasks["112"]["status"]={state:{}}
+            self.assertEqual(actor.choose(tasks,hot,cold,"112",(),lambda *args:True,self.now),(None,"BUSY"))
+        tasks["112"]["status"]=self.tasks["1"]["status"]
+        for n in range(1,33):
+            choice,_=actor.choose(tasks,hot,cold,"112",(),lambda *args:True,self.now)
+            self.assertEqual((choice.operation,choice.ident),("archive",str(n)))
+            cold[str(n)]=hot.pop(str(n))
+            choice,_=actor.choose(tasks,hot,cold,"112",(),lambda *args:True,self.now)
+            self.assertEqual((choice.operation,choice.ident),("remove",str(n)))
+            del cold[str(n)],tasks[str(n)]
+        self.assertEqual(len(hot),80)
+
     def test_batch_limits_and_rechecks(self):
         t=object()
         with patch.object(actor,"tick",side_effect=["ARCHIVED","REMOVED","BUSY"]) as tick:

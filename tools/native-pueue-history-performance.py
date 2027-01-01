@@ -361,7 +361,7 @@ class HistoryFixture(Fixture):
         need(len(before)==count)
         started=time.monotonic()
         out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",key,
-            "--label","compatible-fixture","--","/bin/sh","-c","printf 'run\\n' >> executions"],cwd=work)
+            "--label","compatible-fixture","--",PY,"-I","-B","-c",START_PROBE],cwd=work)
         accepted=elapsed_seconds(time.monotonic()-started,INTAKE_OBSERVATION_SECONDS)
         need(not err and json.loads(out)=={"schema":1,"state":"PENDING"} and self.rows()==before)
         start=time.monotonic()
@@ -373,6 +373,7 @@ class HistoryFixture(Fixture):
         ident=new.pop()
         need(out.strip()==("DISPATCH "+ident).encode())
         self.terminal(ident,key)
+        timing=probe_latency((work/"start-ns").read_bytes(),started,start,time.monotonic())
         after=self.rows()
         receipt=self.receipt(ident)
         need(receipt["payload_exit_code"]==0 and receipt["cleanup_fence"]=="NO_FENCE_OBSERVED")
@@ -386,7 +387,7 @@ class HistoryFixture(Fixture):
             need(not err and key.encode() not in out and json.loads(out)==expected
                  and latencies[metric] is not None and self.rows()==after)
         return {"scope":"durable_unit","accepted_seconds":accepted,
-                "registration_and_dispatch_seconds":service,"executions":1,**latencies}
+                "registration_and_dispatch_seconds":service,"executions":1,**timing,**latencies}
 
     def exercise_intake(self):
         self.stage="durable-accept"
@@ -816,7 +817,11 @@ def history_args(argv=None):
     p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
     p.add_argument("--profile-stages",action="store_true")
     p.add_argument("--measure-durable",action="store_true")
+    p.add_argument("--grow-to",type=int,choices=(128,200),
+                   help="append only the missing real terminal rows to a verified fixture")
     a=p.parse_args(argv)
+    if a.grow_to and (not (a.cache_dir or a.reuse) or a.profile_stages or a.repeat_headroom or a.measure_durable):
+        p.error("grow a verified dataset separately from measurements")
     if a.measure_durable and (a.repeat_headroom or a.profile_stages or not (a.reuse or a.cache_dir)):
         p.error("measure durable separately with a verified dataset")
     if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
@@ -864,11 +869,17 @@ def measure(a,save):
             f.profile_stages=a.profile_stages
         manifest=load_manifest(f,a,a.dataset_sha256)
         count=manifest["count"];need(count+(2*a.repeat_headroom if a.repeat_headroom else 1)<256)
+        if a.grow_to:need(count<a.grow_to)
         if a.repeat_headroom:need(count>=128)
         # Consume the receipt before startup. A failed or ambiguous attempt
         # cannot be retried with this token, even after a process crash.
         (root/SEAL).rename(root/("consumed-"+a.dataset_sha256));sync_dir(root)
         f.restore(manifest);need(f.audit(a,count)==manifest["rows"])
+        if a.grow_to:
+            f.populate(a.grow_to-count,start=count)
+            receipt=f.seal(a,a.grow_to)
+            if save:save(receipt)
+            return
         f.round_prefix="round-"+str(count)+"-"
         if a.measure_durable:result=f.measure_durable(count)
         elif a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)
