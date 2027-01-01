@@ -302,7 +302,7 @@ def custody_status(home, active=None):
 def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,revision=None,
            confirm_instance=None):
     if action not in ("initialize","install","doctor","upgrade","rollback","uninstall"):
-        raise ValueError("unsupported action; v0.1.7 requires a clean install")
+        raise ValueError("unsupported action; v0.1.8 requires a clean install")
     if action=="initialize":
         if confirm_instance!=home or generation is not None or artifact is None:
             raise ValueError("confirm the exact new instance and supply the release artifact")
@@ -326,7 +326,7 @@ def manage(action, home, generation=None, *, artifact=None,artifact_sha256=None,
         raw=pkg.private_file(artifact,pkg.MAX_ARCHIVE)
         manifest,_=pkg.parse_artifact(raw,artifact_sha256,revision)
         if manifest["version"]!=pkg.VERSION or action!="install":
-            raise ValueError("v0.1.7 requires its own artifact and a new, absent manager HOME")
+            raise ValueError("v0.1.8 requires its own artifact and a new, absent manager HOME")
     elif artifact_sha256 is not None or revision is not None:
         raise ValueError("artifact required with provenance")
     else:raw=None

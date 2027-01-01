@@ -112,6 +112,23 @@ class SlotTests(unittest.TestCase):
         with self.assertRaises(PayloadUnavailable):self.change(attempted,None,cancel=True)
         self.assertEqual(slot.read(self.t),attempted)
 
+    def test_bounded_pending_order_and_non_head_attempt(self):
+        claims=[replace(self.claim,token=str(i)*32,context=replace(
+            self.claim.context,request_alias=str(i)*64)) for i in range(1,6)]
+        for claim in claims[:4]:self.change(None,claim)
+        before=self.path.read_bytes()
+        with self.assertRaises(PayloadUnavailable):self.change(None,claims[4])
+        with self.assertRaises(PayloadUnavailable):self.change(None,claims[0])
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(slot.observed(self.t,self.gate,"3"*64)[0],claims[2])
+        attempted=replace(claims[2],phase="ATTEMPTED")
+        self.change(claims[2],attempted)
+        self.assertEqual(slot.read(self.t),attempted)
+        with self.assertRaises(PayloadUnavailable):self.change(claims[0],None,cancel=True)
+        self.change(attempted,None)
+        self.change(claims[1],None,cancel=True)
+        self.assertEqual(slot.inventory(self.t),((claims[0],claims[3]),("2"*64,)))
+
     def test_cancel_retains_identity_and_refuses_overflow(self):
         self.change(None,self.claim)
         self.change(self.claim,None,cancel=True)

@@ -62,7 +62,7 @@ def _read_index(expected,*,recovery=False):
  except (OSError,ValueError,TypeError,RecursionError):
   raise rt.Deferred('registration index unavailable') from None
 
-def _check_index_capacity(records,request_id):
+def _check_index_capacity(records,request_id,*,count=1):
  index=_validate_index(registration_index(records))
  if request_id is not None and not _index_matches(_INDEX_REQUEST,request_id):
   raise rt.Deferred('invalid registration request identity')
@@ -76,7 +76,7 @@ def _check_index_capacity(records,request_id):
  # The example occupies 24 bytes on CPython; do not rely on a shorter
  # implementation spelling if the encoder changes.
  member+=max(0,_MAX_CREATED_JSON_BYTES-len(json.dumps(maximum['9'*20][4])))
- if _index_size(index)+member+(2 if index else 0)>REGISTRATION_INDEX_LIMIT:
+ if count<1 or _index_size(index)+count*(member+2)-(0 if index else 2)>REGISTRATION_INDEX_LIMIT:
   raise rt.Deferred('registration index capacity reached; no task registered')
 
 def root():
@@ -1051,6 +1051,10 @@ def _tick_locked(controller,deadline,report,decisions,*,after_registration=False
    if not protected:raise rt.Deferred('uncertain registration; manual review required')
    claim=resource_intake.read(rt.SOURCE_DELIVERY)
    if claim and claim.phase=='ACCEPTED':
+    # A missing working directory may have caused a later claim to be selected.
+    intent,_,_=_registration_witness()
+    claim=resource_intake.select(resource_intake.inventory(rt.SOURCE_DELIVERY)[0],intent["request_id"])
+    if claim is None:raise rt.Deferred("unknown pending registration")
     resource_intake.recover_prepared(rt.SOURCE_DELIVERY,gate,claim)
     return none("pending-preparation-recovered")
    return _recover_committed_registration(rt.SOURCE_DELIVERY,gate,controller,deadline,report)

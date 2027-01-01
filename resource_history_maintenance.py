@@ -80,13 +80,15 @@ def pressure(runtime,policy):
     return {"pressure":state,"hot":hot,"native":native,"retained":retained,
             "removed":runtime["removed_count"],"raw":runtime["raw"]["count"],"aborted":runtime["aborted_count"]}
 
-def check_new_admission(history,root):
+def check_new_admission(history,root,*,count=1):
     """Constant selected marker read, no native scan/write; call before intent."""
     import resource_runtime as rt
     if not hi._c_enabled(root["runtime"]):return
     policy,_=_read_policy(history,root)
-    if policy is not None and policy["enabled"] and pressure(root["runtime"],policy)["pressure"]=="HARD":
-        raise rt.Deferred("history retirement pressure; new registration held")
+    if policy is not None and policy["enabled"]:
+        p=pressure(root["runtime"],policy)
+        if any(p[k]+count>policy["limits"][k+"_hard"] for k in ("hot","native")):
+            raise rt.Deferred("history retirement pressure; new registration held")
 
 @dataclass(frozen=True)
 class Choice:

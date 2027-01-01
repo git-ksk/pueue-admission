@@ -855,7 +855,7 @@ class NativeDelivery:
             lane=self.lane()
             alias=lane.request_alias(request.encode("ascii"))
             import resource_intake
-            pending,cancelled=resource_intake.observed(self,gate)
+            pending,cancelled=resource_intake.observed(self,gate,alias)
             witness=h.index.current()
             check()
             evidence={"rows":{}}
@@ -1561,7 +1561,8 @@ class NativeDelivery:
         with self.intake_diagnostics(),self.rt.Gate(wait=30) as gate,park.tick_budget(seconds=PROTECTED_INTAKE_BUDGET_SECONDS),self.intake_observation_scope(gate):
             self.intake_stage("initial-snapshot")
             self.rt.ensure_current_config()
-            pending,cancelled=resource_intake.snapshot(self)
+            claims,cancelled=resource_intake.inventory(self)
+            pending=resource_intake.select(claims)
             if pending and route!="park":raise reject()
             if (route in _SCOPED_INTAKE_ROUTES and (os.path.lexists(self.history/".identity-v4")
                     or os.path.lexists(self.manager_root/_MANAGER_IDENTITY))):
@@ -1614,7 +1615,9 @@ class NativeDelivery:
                         from resource_history_lookup import DecisionKind
                         with self._intake_read_lane() as lane:
                             decision,self.ctx=self.history_runtime.decide_request(gate,lane,self.ctx)
-                        if pending and pending.context.request_alias==self.ctx.request_alias:
+                        matching=resource_intake.select(claims,self.ctx.request_alias)
+                        if matching:
+                            pending=matching
                             if (not durable or pending.phase!="ACCEPTED" or pending.context!=self.ctx
                                     or pending.payload!=payload or decision.kind is not DecisionKind.VERIFIED_MISS):
                                 raise reject()
@@ -1631,7 +1634,7 @@ class NativeDelivery:
                                          separators=(",",":")),file=sys.stderr,flush=True)
                             return 75
                         elif decision.kind is DecisionKind.VERIFIED_MISS:
-                            if pending:raise reject()
+                            if pending and (not durable or pending.phase!="ACCEPTED"):raise reject()
                             ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)
                             if durable and ident is resource_intake.PENDING:return self.durable_receipt()
                         else:raise reject()

@@ -410,7 +410,7 @@ class HistoryFixture(Fixture):
         need(json.loads(submit(durable))==pending)
         latency=time.monotonic()-started
         need(not self.rows())
-        slot=self.state/"resource-intake-v1.bin"
+        slot=self.state/"resource-intake-v2.bin"
         proof=slot.read_bytes()
         need(all(v not in proof for v in (key.encode(),b"fresh-async-label",b"executions")))
         self.stage="durable-restart"
@@ -421,7 +421,6 @@ class HistoryFixture(Fixture):
         self.local("resource-status",["--json","--request-id",key],expected=75)
         submit(args,75)
         submit(durable[:-1]+["exit 0"],75)
-        submit(["another-key" if x==key else x for x in durable],75)
         need(json.loads(submit(durable))==pending and not self.rows() and proof==slot.read_bytes())
         # Simulate process death after journal sync but before the single
         # attempt grant, then after verified bind before slot retirement.
@@ -470,14 +469,27 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         work.rmdir()
         out,err=self.local("resource_park.py",["service-tick"])
         need(not out and b"pending-cwd" in err)
+        other="independent-unit"
+        other_work=self.root/("work-"+other)
+        other_work.mkdir(mode=0o700)
+        argv=["unit","--ack","durable-v1","--request-id",other,"--label","independent","--",
+              "/bin/sh","-c","printf 'run\\n' >> executions"]
+        for _ in range(2):
+            out,err=self.local("resource-submit",argv,cwd=other_work)
+            need(not err and json.loads(out)==pending and set(self.rows())=={ident})
+        next_tick=self.tick_history()
+        added=set(self.rows())-{ident}
+        need(len(added)==1 and next_tick=="DISPATCH "+next(iter(added)))
+        self.terminal(next(iter(added)),other)
+        need(lookup("PENDING")=={"schema":1,"lookup":"PENDING"})
         self.local("resource_park.py",["cancel-acceptance",key])
         need(lookup("CANCELLED")=={"schema":1,"lookup":"CANCELLED"})
         work.mkdir(mode=0o700)
         submit(extra,75)
-        need(set(self.rows())=={ident})
+        need(set(self.rows())=={ident}|added)
         self.stop()
         print(json.dumps({"accepted_seconds":round(latency,6),"restart":True,
-                          "registrations":1,"executions":1}),flush=True)
+                          "registrations":1,"executions":1,"independent_executions":1}),flush=True)
 
     def exercise_retirement(self):
         """Reach the smallest supported HOT cap, then refill after each cycle."""
@@ -670,7 +682,7 @@ AUDIT=ENTRY.split("sys.argv[0]=")[0]+"""import resource_runtime as rt,resource_p
 import resource_park as park
 assert rt.H==h.parent/'h' and rt.B.resolve()==g
 count=int(sys.argv[1]);m=pkg.verify_generation(g)
-assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.7'
+assert m['artifact_sha256']==sys.argv[2] and m['revision']==sys.argv[3] and m['version']=='0.1.8'
 rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
 with rt.lock(rt.S/'resource-park-controller.lock') as controller,rt.Gate() as gate:
  rt.check_emergency()
