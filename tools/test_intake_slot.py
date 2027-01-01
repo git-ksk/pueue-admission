@@ -94,7 +94,7 @@ class SlotTests(unittest.TestCase):
              patch.object(park.rt,"Gate",return_value=contextlib.nullcontext(self.gate)), \
              patch.object(park.rt,"ensure_current_config"),patch.object(park.rt,"exists_strict",return_value=False), \
              patch.object(park.markers,"present",return_value=False),patch.object(park,"journal_exists",return_value=False), \
-             patch.object(park,"_tick_locked",side_effect=core),patch.object(slot,"reconcile",side_effect=register):
+             patch.object(park,"read",return_value={}),patch.object(park,"_tick_locked",side_effect=core),patch.object(slot,"reconcile",side_effect=register):
             self.assertEqual(park.tick(),"7")
             self.assertEqual(calls,["register","release"])
             with patch.object(slot,"reconcile",side_effect=park.TickExpired),self.assertRaises(park.TickExpired):

@@ -11,7 +11,7 @@ import resource_admission as ad,resource_runtime as rt
 # Existing admission reason vocabulary. Only exact fixed strings are mapped;
 # unknown exceptions, including their arguments, never enter parked evidence.
 REASONS={'readonly overlap requires configured headroom':'READONLY_OVERLAP_HEADROOM','readonly overlap requires green memory, stable swap and 20GiB projected reserve':'READONLY_OVERLAP_HEADROOM','second build requires configured headroom':'BUILD_HEADROOM','exclusive or unclassified workload active':'EXCLUSIVE_WORKLOAD','repository/worktree or working directory conflict':'REPOSITORY_CONFLICT','critical resource pressure':'CRITICAL_RESOURCE_PRESSURE','local resource headroom insufficient':'LOCAL_HEADROOM','projected disk reserve insufficient':'DISK_RESERVE','build capacity reached':'BUILD_CAPACITY','class capacity reached':'CLASS_CAPACITY','expanded unit workload active; let units drain':'UNIT_DRAIN','two builds active; let them drain':'BUILD_DRAIN','second build requires green memory, stable swap and 20GiB projected reserve':'BUILD_HEADROOM','expanded local workload with unstable swap':'SWAP_UNSTABLE','fourth review requires stable headroom':'REVIEW_HEADROOM','extra unit requires green memory and stable headroom':'UNIT_HEADROOM','memory warning with insufficient stable headroom':'MEMORY_WARNING','waiting for old generation to drain':'GENERATION_DRAIN'}
-PARK_REASON_CODES=frozenset(REASONS.values()) | {'GROUP_RESERVED','PARKED_OBSERVATION_UNAVAILABLE'}
+PARK_REASON_CODES=frozenset(REASONS.values()) | {'GROUP_RESERVED','PARKED_OBSERVATION_UNAVAILABLE','BYPASS_LIMIT'}
 PARK_DECISION_LIMIT=33
 PARK_DECISION_BYTES=32*1024
 PARK_DECISION_FILE='resource-park-defer.json'
@@ -223,7 +223,16 @@ def choose(s,records,active,sample,blocked_groups=(),report=lambda reason:None,*
                 from resource_history_projection import younger_count
                 saturated=younger_count(cold_latest,(rec["created"],int(i)),younger)
             else:saturated=younger
-            if saturated>=8:return none('resource-postpone')
+            if saturated>=8:
+                if decisions is not None:
+                    # Policy suppressed these followers. Do not imply each
+                    # failed its own resource check or has a start permit.
+                    for peer,other in ordered:
+                        if (other["created"],int(peer))<=(rec["created"],int(i)):continue
+                        row=tasks.get(peer)
+                        if row and other.get("phase")=="parked" and other.get("authorized") is True:
+                            decisions.note(peer,other,row,"BYPASS_LIMIT")
+                return none('resource-postpone')
             continue
         if decisions is not None:decisions.note(i,rec,t,None)
         return i

@@ -157,6 +157,10 @@ def _reserved_stashes(records):
  # not free capacity until its enqueue acknowledgement has committed.
  return {i:r for i,r in records.items() if r['phase'] in ('parked','dispatching')}
 
+def _require_no_dispatch_owner(records):
+ if any(r['phase']=='dispatching' for r in records.values()):
+  raise rt.Deferred('dispatch recovery required before registration')
+
 def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None,*,claim=None,gate=None,deadline=None):
  # Caller already holds start gate. Never create another stash on ambiguity.
  rt.ensure_current_config()
@@ -168,6 +172,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None,*,cl
   if existing is not None:return existing
  if len(_reserved_stashes(records))>=MAX_PARKED:raise rt.Deferred('parked capacity reached; no task registered')
  if rt.exists_strict(REGISTRATION) or journal_exists():raise rt.Deferred('uncertain registration; reconcile before retry')
+ if rt.INSTALLED:_require_no_dispatch_owner(records)
  transport=rt.SOURCE_DELIVERY
  protected=transport is not None and hasattr(transport,'preflight_token') and getattr(transport,'ctx',None) is not None
  if rt.INSTALLED and not protected:raise rt.Deferred('protected submission required')
@@ -198,6 +203,7 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None,*,cl
   import resource_intake
   resource_intake.accept(transport,transport._intake_observation[0],token)
   return resource_intake.PENDING
+ if rt.INSTALLED:_require_no_dispatch_owner(read())
  owned=write_registration_intent(intent)
  sync_state()
  try:
@@ -1023,6 +1029,7 @@ def _register_pending():
   rt.ensure_current_config()
   if markers.present(FREEZE):raise rt.Deferred('dispatch frozen')
   if rt.exists_strict(REGISTRATION) or journal_exists():raise rt.Deferred('registration changed')
+  _require_no_dispatch_owner(read())
   return resource_intake.reconcile(rt.SOURCE_DELIVERY,gate,deadline)
 
 def _tick_locked(controller,deadline,report,decisions,*,after_registration=False,reason=None):
@@ -1041,7 +1048,6 @@ def _tick_locked(controller,deadline,report,decisions,*,after_registration=False
  if protected:
   import resource_intake
   queued=resource_intake.read(rt.SOURCE_DELIVERY) is not None
- if queued and not pending_registration and not after_registration:return _REGISTER_PENDING
  if not pending_registration and not queued:
   records=read()
   if not any(r['phase']=='parked' or protected and r['phase']=='dispatching' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
@@ -1050,6 +1056,7 @@ def _tick_locked(controller,deadline,report,decisions,*,after_registration=False
   if markers.present(FREEZE):return none("frozen")
   if rt.exists_strict(REGISTRATION) or journal_exists():
    if not protected:raise rt.Deferred('uncertain registration; manual review required')
+   if any(r["phase"]=="dispatching" for r in read().values()):return none("compound-recovery-hold")
    claim=resource_intake.read(rt.SOURCE_DELIVERY)
    if claim and claim.phase=='ACCEPTED':
     # A missing working directory may have caused a later claim to be selected.
@@ -1061,6 +1068,9 @@ def _tick_locked(controller,deadline,report,decisions,*,after_registration=False
    return _recover_committed_registration(rt.SOURCE_DELIVERY,gate,controller,deadline,report)
   records=read()
   pending=_reserved_stashes(records)
+  # Finish an outstanding dispatch before opening any new journal.
+  if queued and not after_registration and not any(r['phase']=='dispatching' for r in pending.values()):
+   return _REGISTER_PENDING
   overflow=len(pending)>MAX_PARKED
   if overflow and not (protected and len(pending)==MAX_PARKED+1):
    raise rt.Deferred('pilot parked capacity exceeded')
@@ -1107,6 +1117,32 @@ def tick(report=lambda reason:None,*,wake=False):
  if completed_at is not None:decisions.publish(selected,deadline,completed_at)
  return selected
 
+def recovery_status(transport,gate):
+ # Read-only advisory summary. No token, command, path or replay permit.
+ import resource_intake
+ def journals():
+  return tuple(_private_registration_witness(p,limit)[2] if rt.exists_strict(p) else None
+               for p,limit in ((REGISTRATION,8192),(JOURNAL,8192)))
+ pins=journals()
+ records,witness=_dispatch_registry(leases=False)
+ owners=[r for r in records.values() if r["phase"]=="dispatching"]
+ backlog=(resource_intake.backlog(transport,gate) if resource_intake.enabled(transport)
+          else {"pending":None,"phase":"UNAVAILABLE","scope":"UNKNOWN","next_check":"CHECK_QUEUE"})
+ if journals()!=pins or _dispatch_witness(leases=False)!=witness or gate.fd is None:
+  raise rt.Deferred("recovery evidence changed")
+ phase=("COMPOUND_HOLD" if owners and any(pins) else "DISPATCH_UNCERTAIN" if owners
+        else "REGISTRATION_UNCERTAIN" if any(pins) else backlog["phase"])
+ age=None
+ if owners:
+  elapsed=time.time()-min(o["created"] for o in owners)
+  if elapsed>=0:age=int(elapsed)
+ return {"schema":1,"phase":phase,"dispatching":len(owners),"registration_journal":any(pins),
+         "oldest_registration_age_seconds":age,"pending":backlog["pending"],
+         "scope":"SHARED" if owners or any(pins) else backlog["scope"],
+         "next_check":"INSPECT_BOTH_OWNERS" if owners and any(pins) else
+                      "INSPECT_RELEASE_AND_OUTCOME" if owners else
+                      "INSPECT_REGISTRATION" if any(pins) else backlog["next_check"]}
+
 def pending_groups(s):
  # Ordinary waiting wrappers reserve their own class, not every class.
  # A pending exclusive workload gets drain priority; unclassified work
@@ -1136,7 +1172,7 @@ def main():
   def error(self,message):
    if rt.INSTALLED:raise rt.Deferred('invalid protected arguments')
    return super().error(message)
- ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('wake-plist');sp.add_parser('wake-tick');sp.add_parser('pending-status');sp.add_parser('cancel-acceptance').add_argument('request_id');sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');r=sp.add_parser('reconcile-registration');r.add_argument('request_id');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
+ ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('wake-plist');sp.add_parser('wake-tick');sp.add_parser('pending-status');sp.add_parser('recovery-status');sp.add_parser('cancel-acceptance').add_argument('request_id');sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');r=sp.add_parser('reconcile-registration');r.add_argument('request_id');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
  # Deny-only controls remain available while custody is locked or
  # unavailable. No observation/release authorization is granted here.
  if a.action not in ('freeze','revoke'):
@@ -1144,13 +1180,13 @@ def main():
   except rt.Deferred:
    if a.action=='service-tick':print('DISPATCH HOLD authority',file=sys.stderr,flush=True)
    raise
- if a.action in ('wake-plist','pending-status'):
+ if a.action in ('wake-plist','pending-status','recovery-status'):
   if cmd or not rt.INSTALLED or rt.SOURCE_DELIVERY is None:raise rt.Deferred('protected intake unavailable')
   try:
    import resource_intake
    with rt.observation_gate() as gate:
     if a.action=='wake-plist':output=resource_intake.wake_declaration(rt.SOURCE_DELIVERY)
-    else:output=(json.dumps(resource_intake.backlog(rt.SOURCE_DELIVERY,gate))+"\n").encode()
+    else:output=(json.dumps((recovery_status if a.action=="recovery-status" else resource_intake.backlog)(rt.SOURCE_DELIVERY,gate))+"\n").encode()
    sys.stdout.buffer.write(output)
   except (RuntimeError,ValueError,OSError,TypeError,KeyError,AttributeError):
    raise rt.Deferred('protected intake unavailable') from None

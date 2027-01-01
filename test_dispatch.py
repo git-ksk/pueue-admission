@@ -10,6 +10,27 @@ class Dispatch(unittest.TestCase):
  def test_backfill(self):
   s,rec=self.fixture()
   with patch.object(r,'compatible',side_effect=lambda x,y:x!=y):self.assertEqual(d.choose(s,rec,[('unit',64,'/busy')],(40,1,(1,1))),'2')
+ def test_bypass_limit_and_resumption(self):
+  from unittest.mock import Mock
+  import resource_history_projection as hp
+  for count in (7,8,9):
+   for archived in (True,False):
+    s,rec=self.fixture()
+    cold=hp.newest8((float(i),i) for i in range(3,3+count)) if archived else ()
+    if not archived:
+     for i in range(3,3+count):
+      row={'status':{'Done':{}},'group':'unit','created_at':str(i),'command':'done','path':'/fixture'}
+      s['tasks'][str(i)]=row
+      rec[str(i)]={'created':i,'phase':'dispatched','fingerprint':d.fingerprint(row)}
+    dec=Mock()
+    with patch.object(r,'compatible',side_effect=lambda x,y:x!=y):
+     result=d.choose(s,rec,[('unit',64,'/busy')],(40,1,(1,1)),cold_latest=cold,decisions=dec)
+     self.assertEqual(result,'2' if count<8 else None)
+     if count>=8:dec.note.assert_called_with('2',rec['2'],s['tasks']['2'],'BYPASS_LIMIT')
+     self.assertEqual(d.choose(s,rec,[],(40,1,(1,1)),cold_latest=cold),'1')
+     del rec['1'];del s['tasks']['1']
+     self.assertEqual(d.choose(s,rec,[],(40,1,(1,1)),cold_latest=cold),'2')
+
  def test_uncertain_dispatch_no_replay(self):
   s,rec=self.fixture();calls=[]
   def persist(i,x):rec[i]=x
