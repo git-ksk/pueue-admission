@@ -12,6 +12,18 @@ Before publishing:
 
 This is a planned process; no release or production deployment is authorized by this document.
 
+## v0.1.8 verification
+
+Before publication reconcile the [v0.1.8 milestone](https://github.com/git-ksk/pueue-admission/milestone/14),
+[acceptance matrix](ACCEPTANCE_MATRIX.md#v018-release-checks) and
+[decision checklist](https://github.com/git-ksk/pueue-admission/issues/103).
+Link every implementation PR to its issues and milestone. Resolve missing
+coverage, record independent review of the final changes and verify full
+main CI on the publication commit. Record explicit maintainer decisions
+for missed or unmeasured targets before seeking publication approval.
+Keep the checklist open through tag and asset readback. Live installation
+requires a separate decision.
+
 ## v0.1.7 verification
 
 Target a new private installation on macOS arm64, CPython 3.14 and Pueue

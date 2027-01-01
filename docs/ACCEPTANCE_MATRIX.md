@@ -1,5 +1,49 @@
 # Functional acceptance matrix
 
+## v0.1.8 release checks
+
+All rows start **open**. Record the test name or command, reviewed PR,
+commit, artifact digest when applicable, platform, result and sanitized
+evidence link in the corresponding issue. Carry forward R1–R7 with the
+published v0.1.7 package as the predecessor. Run the
+[handoff scenarios A–E](design/intake-recovery-v017.md#5-implementation-order-and-acceptance)
+in isolated fixtures. A prior pass cannot establish a new build.
+
+| Issue | Required test and observable outcome |
+| --- | --- |
+| [#89](https://github.com/git-ksk/pueue-admission/issues/89) | Replace a shard between witness acquisition and validation with concurrent producers. Distinguish contention from invalid authority. Verify sanitized pre-gate diagnostics, no unverified add, no leaked lock and no automatic resend after exit 75. |
+| [#94](https://github.com/git-ksk/pueue-admission/issues/94) | Count lineage and HOT reads for new, duplicate and changed contracts. Mutate evidence between observations and across writes. Reject drift and preserve independent release checks. Compare numeric and durable responses separately. |
+| [#95](https://github.com/git-ksk/pueue-admission/issues/95) | Reproduce the accumulated-history stall at 134+ rows. Time the full service invocation including registration. Check old parked work progresses, one native add and one start on success, zero starts during holds. |
+| [#96](https://github.com/git-ksk/pueue-admission/issues/96) | Measure verified hit, miss, pending, cancelled and archived lookups. Corrupt evidence and require a hold instead of a false miss. Verify native state is unchanged. Grow retired history to 10,000 identities at fixed HOT and native counts. |
+| [#102](https://github.com/git-ksk/pueue-admission/issues/102) | Compare file and SQLite prototypes for contention, crash recovery and privacy. With 31 of 32 slots occupied race two new claims. Admit at most one. Check duplicate lookup at capacity, byte limits, disk full, failed sync, wrong key, swapped ciphertext, restart and the cancellation limit. No lost or double-counted reservation. |
+| [#97](https://github.com/git-ksk/pueue-admission/issues/97) | Stall the dispatcher, remove A's working directory and submit B with C already parked. Verify bounded backlog, independent progress where proven and global hold on shared uncertainty. Race cancellation, duplicate IDs and direct deploy. |
+| [#98](https://github.com/git-ksk/pueue-admission/issues/98) | Race two controllers and interrupt every transition on both sides of native add. Exercise delayed replies, zero, one and multiple matches, lost bindings and revoked authority. Recover only proven matches, never replay an uncertain attempt. |
+| [#99](https://github.com/git-ksk/pueue-admission/issues/99) | Drop, delay and duplicate wakes. Test sleep, restart, bursts and resource pressure. Verify periodic catch-up and bounded idle cost. Measure timer wait and actual child start separately. |
+| [#100](https://github.com/git-ksk/pueue-admission/issues/100) | Exercise production thresholds, continuous arrivals, BUSY, helpers and return to idle. Interrupt between archive and removal. Verify stale-progress reporting, restored capacity, retained identity and no active row removal. |
+| [#101](https://github.com/git-ksk/pueue-admission/issues/101) | Exercise old numeric clients, both observers, reader-first activation and writer exclusion. Disable intake before rollback. Refuse unsafe downgrade or uninstall with an empty native queue and an outstanding claim. Restore the previous daemon and compare receipts. |
+| [#103](https://github.com/git-ksk/pueue-admission/issues/103) | Reconcile every row with the milestone, independent reviews and final CI. Record each target below separately, with a decision for every miss or unmeasured case. Verify published bytes before closing the milestone. |
+
+### v0.1.8 performance decision
+
+Run repeated installed CLI samples on small, 128 and 200-row native
+queues. Separately test 10,000 total identities at fixed active populations.
+Record sample counts, median, p95, maximum, failures, holds, missing data,
+lock wait and hold times. Keep synthetic coverage separate. Use the
+[private fixture procedure](history-performance.md) and record actual row
+counts for sequential reuse. Never relax a safety timeout for a benchmark.
+
+| Metric | Design goal |
+| --- | ---: |
+| Keyed durable acknowledgement | ≤1 s |
+| Eligible service invocation including native registration and dispatch | ≤2 s |
+| Verified request lookup including CLI startup | ≤100 ms |
+| Keyed intake at 10,000 identities | ≤1 s |
+
+Report each workload separately. Numeric dispatch alone cannot establish
+the combined target. Keep #103 open for missed or unmeasured goals until
+the maintainer explicitly decides how to proceed. Document the statistic
+and sample plan before measurement. Do not select a passing subset afterwards.
+
 ## v0.1.7 release checks
 
 Keep R1–R7 below, with v0.1.6 as the exact previous package and the

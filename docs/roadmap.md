@@ -62,6 +62,7 @@ accounting (#102) before enabling multiple pending units (#97). Verify
 recovery (#98), coalesced wakeups (#99), sustained maintenance (#100) and
 the installation and rollback boundary (#101).
 
+Use the [v0.1.8 acceptance matrix](ACCEPTANCE_MATRIX.md#v018-release-checks).
 Report each target below as met, missed or unmeasured before publication.
 Preserve independent checks across writes and avoid counting a faster
 response as a reduction in time to execution.
@@ -109,8 +110,9 @@ general deployment authorization is part of v0.1.7.
 
 ### Proposed performance targets
 
-Use the prototype to assess feasibility before setting release requirements.
 Both columns are goals for repeated measurements on an idle host.
+For v0.1.8 apply the [performance decision](ACCEPTANCE_MATRIX.md#v018-performance-decision)
+to every design goal. The interim column tracks progress only.
 
 | Measurement | Interim goal | Design goal |
 | --- | ---: | ---: |
