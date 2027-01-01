@@ -632,3 +632,28 @@ It does not load a service. The generated wake-tick refuses host selection. Keep
 changes are advisory and may coalesce. The declaration runs on load,
 throttles starts to three seconds and requests a 30-second fallback tick.
 Verify catch-up after sleep and disable the agent before switching installations.
+
+### Pending storage and holds
+
+A producer owns the start gate while publishing an encrypted claim. The
+dispatcher and cancellation path take the controller lock before the
+start gate. Each claim itself represents a capacity reservation. Claim
+order comes from the encrypted list. Its wall clock timestamp is only
+for diagnosis. A private temporary ciphertext is synced, renamed and
+the parent directory synced before acknowledgement. No storage transaction
+spans a native add. Only one attempted claim may own a handoff. After a
+verified binding the native record accounts for that claim. New admissions
+cannot race this transition. A fixed disk cleanup cannot spend a reserved
+native slot. Check available disk space externally if cleanup is blocked.
+
+Use the phase, age in seconds, reason, scope and next check in
+`pending-status` as advisory data. The selected attempt and oldest claim have separate ages. Age is unavailable on a backwards
+clock or with no pending claim. For VERIFY_ATTEMPT inspect the original
+receipt and journals without adding work. For PENDING or BACKLOG_FULL
+check dispatcher health and the working directories. IDENTITY_LIMIT
+counts pending and permanently cancelled aliases together. There is no
+automatic compaction or alias reuse. Draining pending claims can free
+space, but 128 cancellations permanently disable new durable claims for
+that installation. Keep the old installation intact and use an independent
+clean installation for a new identity namespace after safe drainage.
+EMPTY still requires queue, lease and journal inspection.

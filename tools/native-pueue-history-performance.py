@@ -407,11 +407,17 @@ class HistoryFixture(Fixture):
             return value
         durable=["unit","--ack","durable-v1",*args[1:]]
         pending={"schema":1,"state":"PENDING"}
+        slot=self.state/"resource-intake-v2.bin"
+        empty=slot.read_bytes()
+        need(lookup("NOT_FOUND")=={"schema":1,"lookup":"NOT_FOUND"})
+        out,err=self.local("resource-status",["--json","--request-id",key])
+        need(not err and json.loads(out)=={"lookup":"NOT_FOUND"})
+        out,err=self.local("resource_park.py",["pending-status"])
+        need(not err and json.loads(out)["pending"]==0 and not self.rows() and slot.read_bytes()==empty)
         started=time.monotonic()
         need(json.loads(submit(durable))==pending)
         latency=time.monotonic()-started
         need(not self.rows())
-        slot=self.state/"resource-intake-v2.bin"
         import plistlib
         plist,err=self.local("resource_park.py",["wake-plist"])
         agent=plistlib.loads(plist)
@@ -517,6 +523,10 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         submit(extra,75)
         need(set(self.rows())=={ident}|added)
         backlog(0)
+        before=self.rows(),slot.read_bytes(),self.receipt(ident)
+        self.local("resource_park.py",["freeze"])
+        submit(["unit","--ack","durable-v1","--request-id","frozen-new",*extra[3:]],75)
+        need((self.rows(),slot.read_bytes(),self.receipt(ident))==before)
         self.stop()
         print(json.dumps({"accepted_seconds":round(latency,6),"restart":True,
                           "registrations":1,"executions":1,"independent_executions":1}),flush=True)

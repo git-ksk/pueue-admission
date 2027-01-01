@@ -124,6 +124,8 @@ class SlotTests(unittest.TestCase):
         attempted=replace(claims[2],phase="ATTEMPTED")
         self.change(claims[2],attempted)
         self.assertEqual(slot.read(self.t),attempted)
+        with patch.object(slot.time,"time",return_value=claims[0].accepted_at+30):
+            self.assertEqual(slot.backlog(self.t,self.gate)["oldest_age_seconds"],30)
         with self.assertRaises(PayloadUnavailable):self.change(claims[0],None,cancel=True)
         self.change(attempted,None)
         self.change(claims[1],None,cancel=True)

@@ -163,8 +163,9 @@ def backlog(t,gate):
     pkg.sync_dir(t.rt.S)
     if inventory(t)!=(claims,cancelled):raise reject()
     current=select(claims)
-    age=int(time.time())-current.accepted_at if current else None
-    if age is not None and age<0:age=None
+    now=int(time.time())
+    age=now-current.accepted_at if current and now>=current.accepted_at else None
+    oldest=now-claims[0].accepted_at if claims and now>=claims[0].accepted_at else None
     if current and current.phase=="ATTEMPTED":
         reason,impact,action="VERIFY_ATTEMPT","REGISTRATION","INSPECT_RECEIPT"
     elif len(cancelled)+len(claims)>=MAX_CANCELLED:
@@ -176,7 +177,7 @@ def backlog(t,gate):
     else:
         reason,impact,action="EMPTY","NONE","CHECK_QUEUE"
     return {"schema":1,"pending":len(claims),"limit":MAX_PENDING,
-            "phase":current.phase if current else "EMPTY","age_seconds":age,
+            "phase":current.phase if current else "EMPTY","age_seconds":age,"oldest_age_seconds":oldest,
             "reason":reason,"scope":impact,"next_check":action,
             "attempted":sum(c.phase=="ATTEMPTED" for c in claims),
             "cancelled":len(cancelled),"identity_limit":MAX_CANCELLED}
