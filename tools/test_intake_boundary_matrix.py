@@ -32,7 +32,7 @@ class IntakeBoundaryMatrix(unittest.TestCase):
 
     def setUp(self):
         recovery_fixture.RecoveryTests.setUp(self)
-        self.next_id=16
+        self.next_id=getattr(self,"first_native_id",16)
         self.endpoint.call.side_effect=self.native_call
         t=self.transport;lane=t.lane();key=lane._current();ref=KeyRef(key.key_id,key.version)
         self.generation={'key_ref':ref.record(),'key_proof':lane._commitment(ref,key.key)}
@@ -63,7 +63,7 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         t.history_runtime=self.b3
         # A genuine prior protected parked record remains untouched in
         # every fault scenario. No synthetic successful child or receipt.
-        self.assertEqual(self.submit('prior-fixture-key'),(0,'16\n',''))
+        self.assertEqual(self.submit('prior-fixture-key'),(0,str(getattr(self,"first_native_id",16))+'\n',''))
         self.before=self.capture()
         self.target='17'
 

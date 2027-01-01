@@ -1131,7 +1131,7 @@ def main():
   def error(self,message):
    if rt.INSTALLED:raise rt.Deferred('invalid protected arguments')
    return super().error(message)
- ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('cancel-acceptance').add_argument('request_id');sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');r=sp.add_parser('reconcile-registration');r.add_argument('request_id');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
+ ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('wake-plist');sp.add_parser('pending-status');sp.add_parser('cancel-acceptance').add_argument('request_id');sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');r=sp.add_parser('reconcile-registration');r.add_argument('request_id');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
  # Deny-only controls remain available while custody is locked or
  # unavailable. No observation/release authorization is granted here.
  if a.action not in ('freeze','revoke'):
@@ -1139,7 +1139,16 @@ def main():
   except rt.Deferred:
    if a.action=='service-tick':print('DISPATCH HOLD authority',file=sys.stderr,flush=True)
    raise
- if a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))
+ if a.action in ('wake-plist','pending-status'):
+  if cmd or not rt.INSTALLED or rt.SOURCE_DELIVERY is None:raise rt.Deferred('protected intake unavailable')
+  try:
+   import resource_intake
+   with rt.Gate(wait=1) as gate:
+    if a.action=='wake-plist':sys.stdout.buffer.write(resource_intake.wake_declaration(rt.SOURCE_DELIVERY))
+    else:print(json.dumps(resource_intake.backlog(rt.SOURCE_DELIVERY,gate)))
+  except (RuntimeError,ValueError,OSError,TypeError,KeyError,AttributeError):
+   raise rt.Deferred('protected intake unavailable') from None
+ elif a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))
  elif a.action=='reconcile-registration':
   if cmd:raise rt.Deferred('invalid protected arguments')
   print(reconcile_registration(a.request_id))

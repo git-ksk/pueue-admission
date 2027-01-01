@@ -411,6 +411,15 @@ class HistoryFixture(Fixture):
         latency=time.monotonic()-started
         need(not self.rows())
         slot=self.state/"resource-intake-v2.bin"
+        import plistlib
+        plist,err=self.local("resource_park.py",["wake-plist"])
+        agent=plistlib.loads(plist)
+        need(not err and agent["WatchPaths"]==[str(slot)] and agent["StartInterval"]==30
+             and agent["ProgramArguments"][-1]=="service-tick" and agent["ThrottleInterval"]>0)
+        def backlog(count):
+            out,err=self.local("resource_park.py",["pending-status"])
+            need(not err and key.encode() not in out and json.loads(out)["pending"]==count)
+        backlog(1)
         proof=slot.read_bytes()
         need(all(v not in proof for v in (key.encode(),b"fresh-async-label",b"executions")))
         self.stage="durable-restart"
@@ -477,6 +486,7 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         for _ in range(2):
             out,err=self.local("resource-submit",argv,cwd=other_work)
             need(not err and json.loads(out)==pending and set(self.rows())=={ident})
+        backlog(2)
         next_tick=self.tick_history()
         added=set(self.rows())-{ident}
         need(len(added)==1 and next_tick=="DISPATCH "+next(iter(added)))
@@ -487,6 +497,7 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         work.mkdir(mode=0o700)
         submit(extra,75)
         need(set(self.rows())=={ident}|added)
+        backlog(0)
         self.stop()
         print(json.dumps({"accepted_seconds":round(latency,6),"restart":True,
                           "registrations":1,"executions":1,"independent_executions":1}),flush=True)

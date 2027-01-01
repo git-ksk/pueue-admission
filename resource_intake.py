@@ -119,6 +119,39 @@ def read(t):
     return snapshot(t)[0]
 
 
+def wake_declaration(t):
+    """Generate an inert per-installation LaunchAgent, never load it."""
+    import plistlib
+    from resource_migration_route import fixed_python
+    generation=Path(t.rt.__file__).resolve().parent
+    if (not t.rt.INSTALLED or not enabled(t) or t.history_runtime is None
+            or not pkg.strict_json(t.endpoint.fresh_intent[0])["enable_dispatch"]
+            or t.rt.B.resolve(strict=True)!=generation
+            or not re.fullmatch("[0-9a-f]{32}",t.endpoint.queue)
+            or pkg.verify_generation(generation)["version"]!=pkg.VERSION):
+        raise reject()
+    t.endpoint.verify()
+    inventory(t)
+    return plistlib.dumps({
+        "Label":"com.pueue-admission.dispatch."+t.endpoint.queue,
+        "ProgramArguments":[str(fixed_python()),"-B",str(generation/"resource_park.py"),"service-tick"],
+        "EnvironmentVariables":{"HOME":str(t.rt.H),"PATH":"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C"},
+        "WatchPaths":[str(t.rt.S/NAME)],"StartInterval":30,"ThrottleInterval":3,
+        "RunAtLoad":True,"ProcessType":"Background",
+        "StandardOutPath":"/dev/null","StandardErrorPath":"/dev/null"})
+
+
+def backlog(t,gate):
+    """Aggregate diagnostics only. A zero count grants no cutover authority."""
+    if not enabled(t) or gate.fd is None:raise reject()
+    claims,cancelled=inventory(t)
+    pkg.sync_dir(t.rt.S)
+    if inventory(t)!=(claims,cancelled):raise reject()
+    return {"schema":1,"pending":len(claims),"limit":MAX_PENDING,
+            "attempted":sum(c.phase=="ATTEMPTED" for c in claims),
+            "cancelled":len(cancelled),"identity_limit":MAX_CANCELLED}
+
+
 def confirm(t, gate, claim):
     # A previous producer may have died after rename but before directory sync.
     expected=inventory(t)
