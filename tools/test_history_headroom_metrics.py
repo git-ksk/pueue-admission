@@ -283,6 +283,7 @@ class ReusableHistoryTests(unittest.TestCase):
         self.assertEqual(args(required+["--cache-dir","/tmp/test","--seed-count","128","--repeat-headroom","3"]).seed_count,128)
         for more in ([],["--reuse","path"],["--create","128","--reuse","path"],
                      ["--create","3","--grow-to","128"],
+                     ["--cache-dir","path","--seed-count","200","--grow-to","200"],
                      ["--cache-dir","path","--seed-count","3","--grow-to","128","--measure-durable"],
                      ["--cache-dir","path"],["--seed-count","128","--create","3"],
                      ["--cache-dir","path","--seed-count","3","--repeat-headroom","3"],

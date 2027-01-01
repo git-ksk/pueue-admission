@@ -416,7 +416,7 @@ class HistoryFixture(Fixture):
         plist,err=self.local("resource_park.py",["wake-plist"])
         agent=plistlib.loads(plist)
         need(not err and agent["WatchPaths"]==[str(slot)] and agent["StartInterval"]==30
-             and agent["ProgramArguments"][-1]=="service-tick" and agent["ThrottleInterval"]>0)
+             and agent["ProgramArguments"][-1]=="wake-tick" and agent["ThrottleInterval"]>0)
         def backlog(count):
             out,err=self.local("resource_park.py",["pending-status"])
             need(not err and key.encode() not in out and json.loads(out)["pending"]==count)
@@ -426,6 +426,14 @@ class HistoryFixture(Fixture):
         self.stage="durable-restart"
         authority=json.loads((self.q/"worker-authority.json").read_bytes())
         self.stop()
+        link=self.manager/".local/bin"
+        active=os.readlink(link)
+        for action in (["uninstall"],["rollback","--generation","0"*32]):
+            refused=subprocess.run([PY,"-B",str(REPO/"install.py"),*action,
+                "--target",str(self.manager),"--confirm-offline"],cwd=self.root,
+                env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},capture_output=True,timeout=30)
+            need(refused.returncode==1 and b"preserve compatible generation" in refused.stderr
+                 and os.readlink(link)==active and slot.read_bytes()==proof)
         self.restore({**authority,"starts":self.starts,"rows":digest(canonical({}))})
         need(lookup("PENDING")=={"schema":1,"lookup":"PENDING"})
         self.local("resource-status",["--json","--request-id",key],expected=75)
@@ -477,7 +485,7 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         extra=["unit","--request-id",key,"--label","gone","--","/usr/bin/true"]
         need(json.loads(submit(["unit","--ack","durable-v1",*extra[1:]]))==pending)
         work.rmdir()
-        out,err=self.local("resource_park.py",["service-tick"])
+        out,err=self.local("resource_park.py",["wake-tick"])
         need(not out and b"pending-cwd" in err)
         other="independent-unit"
         other_work=self.root/("work-"+other)
@@ -826,7 +834,8 @@ def history_args(argv=None):
         p.error("measure durable separately with a verified dataset")
     if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
     if bool(a.cache_dir)!=bool(a.seed_count):p.error("cache-dir and seed-count must be used together")
-    if a.repeat_headroom and a.seed_count==3:p.error("headroom needs at least 128 rows")
+    if a.grow_to and a.seed_count and a.seed_count>=a.grow_to:p.error("growth target must exceed seed")
+    if a.repeat_headroom and a.seed_count==3 and not a.cache_dir.exists():p.error("headroom needs at least 128 rows")
     if not (a.reuse or a.cache_dir) and (a.repeat_headroom or a.profile_stages):p.error("measure only a verified dataset")
     return a
 

@@ -141,6 +141,7 @@ class SlotTests(unittest.TestCase):
         def submit(key):
             t=NS(**vars(self.t))
             t.ctx=replace(self.claim.context,request_alias=key*64)
+            t.require_commit_budget=Mock()
             t.payload=self.claim.payload
             t._intake_read_lane=lambda:nullcontext(object())
             barrier.wait()
@@ -159,6 +160,23 @@ class SlotTests(unittest.TestCase):
         capacity.assert_called_once_with(rows,winner*64,count=2)
         claims,_=slot.inventory(self.t)
         self.assertEqual([c.token for c in claims],[self.claim.token,winner*32])
+
+    def test_reserve_attempt_byte(self):
+        size=len(slot.seal(self.t,b"fixture",self.claim))
+        with patch.object(slot,"LIMIT",size):
+            with self.assertRaises(PayloadUnavailable):self.change(None,self.claim)
+        with patch.object(slot,"LIMIT",size+1):
+            self.change(None,self.claim)
+            self.change(self.claim,replace(self.claim,phase="ATTEMPTED"))
+            self.assertEqual(len(self.path.read_bytes()),size+1)
+
+    def test_wake_refuses_later_host_selection(self):
+        self.t.rt.INSTALLED=True
+        self.t.rt.H=self.t.rt.S.parent
+        self.t.rt.exists_strict=Mock(side_effect=[False,True])
+        with patch("resource_history_runtime.fresh_host_exclusion"):
+            slot.standalone_wake(self.t)
+            with self.assertRaises(PayloadUnavailable):slot.standalone_wake(self.t)
 
     def test_wrong_key_and_size_overflow_preserve_claim(self):
         self.change(None,self.claim)

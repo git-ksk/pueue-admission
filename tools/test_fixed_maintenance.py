@@ -62,9 +62,10 @@ class FixedMaintenanceTests(unittest.TestCase):
 
 
     def test_submit_read_scope_ends_before_reservation_native_and_index_writes(self):
-        for fail in ("none","lease","finish","no-disk-pressure"):
+        for fail in ("none","lease","finish","no-disk-pressure","pending"):
             with self.subTest(fail=fail):
                 lane=object.__new__(FixedMaintenance);lane.rt=Mock();lane.transport=Mock();lane.endpoint=lane.transport.endpoint
+                lane.endpoint.fresh_intent=None
                 lane.argv=["/fixture/disk-maintenance","clean"];lane.submitted=False
                 token="a"*32;ident="9";events=[];held=[];gate=SimpleNamespace(fd=7)
                 @contextmanager
@@ -104,6 +105,10 @@ class FixedMaintenanceTests(unittest.TestCase):
                     self.assertEqual(events,["read","reserve","root-reserve","add","bound","root-finish","enqueue","returned"])
                     h.begin_maintenance.assert_called_once_with(lane,gate,token,before)
                     h.finish_maintenance.assert_called_once_with(lane,gate,token,ident,"prior")
+                elif fail=="pending":
+                    with patch("resource_intake.read",return_value=object()):
+                        with self.assertRaises(PayloadUnavailable):lane.submit()
+                    lane.reserve.assert_not_called();lane.endpoint.call.assert_not_called()
                 elif fail=="no-disk-pressure":
                     self.assertIsNone(lane.submit());self.assertEqual(events,["read"])
                     lane.reserve.assert_not_called();lane.endpoint.call.assert_not_called()

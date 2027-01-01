@@ -24,6 +24,12 @@ for missed or unmeasured targets before seeking publication approval.
 Keep the checklist open through tag and asset readback. Live installation
 requires a separate decision.
 
+For v0.1.8 the maintainer authorized publication with disclosed performance
+misses and unmeasured cases if safety checks and the mandatory installed
+128-row R6 comparison pass. Keep timeouts unchanged. Record the actual
+measurements, limitations and outstanding work. This exception expires
+after this release.
+
 ## v0.1.7 verification
 
 Target a new private installation on macOS arm64, CPython 3.14 and Pueue

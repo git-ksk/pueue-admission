@@ -177,7 +177,8 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None,*,cl
   transport.preflight_token(token)
   if getattr(transport,'history_runtime',None) is not None:
    transport.history_runtime.check_pending_order(records,time.time())
-   transport.history_preflight_capacity(token)
+   if claim is not None or not getattr(transport,'durable_ack',False):
+    transport.history_preflight_capacity(token)
  elif transport is not None and hasattr(transport,'legacy_preflight'):transport.legacy_preflight(kind,label,cmd,cwd,token)
  argv=[str(rt.B/'resource-submit'),'v2-run','--class',kind,'--token',token,'--disk-mib',str(disk),'--min-free-gib',str(floor),'--parked','v2',*rt.config_worker_args(),'--',*cmd]
  stage=getattr(transport,'intake_stage',None) if protected else None
@@ -1078,11 +1079,15 @@ def _tick_locked(controller,deadline,report,decisions,*,after_registration=False
    return none(reason or "idle")
   return _legacy_dispatch_tick(gate,records,report,decisions=decisions)
 
-def tick(report=lambda reason:None):
+def tick(report=lambda reason:None,*,wake=False):
  decisions=dispatch.ParkedDecisions()
  deadline=time.monotonic()+DISPATCH_SECONDS
  completed_at=None
  with rt.lock(rt.S/'resource-park-controller.lock') as controller:
+  if wake:
+   import resource_intake
+   if rt.SOURCE_DELIVERY is None:raise rt.Deferred('wake unavailable')
+   resource_intake.standalone_wake(rt.SOURCE_DELIVERY)
   with tick_budget():
    selected=_tick_locked(controller,deadline,report,decisions)
   if selected is _REGISTER_PENDING:
@@ -1131,7 +1136,7 @@ def main():
   def error(self,message):
    if rt.INSTALLED:raise rt.Deferred('invalid protected arguments')
    return super().error(message)
- ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('wake-plist');sp.add_parser('pending-status');sp.add_parser('cancel-acceptance').add_argument('request_id');sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');r=sp.add_parser('reconcile-registration');r.add_argument('request_id');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
+ ap=FixedParser();sp=ap.add_subparsers(dest='action',required=True);sp.add_parser('wake-plist');sp.add_parser('wake-tick');sp.add_parser('pending-status');sp.add_parser('cancel-acceptance').add_argument('request_id');sp.add_parser('tick');sp.add_parser('service-tick');sp.add_parser('status');r=sp.add_parser('reconcile-registration');r.add_argument('request_id');sp.add_parser('freeze');q=sp.add_parser('revoke');q.add_argument('id');p=sp.add_parser('park');p.add_argument('kind',choices=['unit','review']);p.add_argument('--label',required=True);p.add_argument('--disk-mib',type=int,default=None);p.add_argument('--min-free-gib',type=float);argv=sys.argv[1:];i=argv.index('--') if '--' in argv else len(argv);a=ap.parse_args(argv[:i]);cmd=argv[i+1:]
  # Deny-only controls remain available while custody is locked or
  # unavailable. No observation/release authorization is granted here.
  if a.action not in ('freeze','revoke'):
@@ -1143,9 +1148,10 @@ def main():
   if cmd or not rt.INSTALLED or rt.SOURCE_DELIVERY is None:raise rt.Deferred('protected intake unavailable')
   try:
    import resource_intake
-   with rt.Gate(wait=1) as gate:
-    if a.action=='wake-plist':sys.stdout.buffer.write(resource_intake.wake_declaration(rt.SOURCE_DELIVERY))
-    else:print(json.dumps(resource_intake.backlog(rt.SOURCE_DELIVERY,gate)))
+   with rt.observation_gate() as gate:
+    if a.action=='wake-plist':output=resource_intake.wake_declaration(rt.SOURCE_DELIVERY)
+    else:output=(json.dumps(resource_intake.backlog(rt.SOURCE_DELIVERY,gate))+"\n").encode()
+   sys.stdout.buffer.write(output)
   except (RuntimeError,ValueError,OSError,TypeError,KeyError,AttributeError):
    raise rt.Deferred('protected intake unavailable') from None
  elif a.action=='park':print(register(a.kind,a.label,a.disk_mib,a.min_free_gib,cmd))
@@ -1163,7 +1169,7 @@ def main():
    raise rt.Deferred('cancellation held') from None
   print('CANCELLED')
  elif a.action=='tick':print('dispatch',tick())
- elif a.action=='service-tick':
+ elif a.action in ('service-tick','wake-tick'):
   reason=[]
   def diagnostic(category):
    # Fixed categories only, never exception text, native args, or key data.
@@ -1171,7 +1177,7 @@ def main():
    except OSError:partial=True
    print('DISPATCH '+category+(' partial-reconciliation' if partial else ''),file=sys.stderr,flush=True)
   try:
-   i=tick(reason.append)
+   i=tick(reason.append,wake=True) if a.action=='wake-tick' else tick(reason.append)
    if i is not None:print('DISPATCH '+i,flush=True)
    else:diagnostic('WAIT '+(reason[-1] if reason else 'idle'))
   except rt.LockBusy:diagnostic('WAIT lock-busy')

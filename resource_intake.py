@@ -61,7 +61,9 @@ def seal(transport, activation, claim, cancelled=()):
     validate(claims,cancelled)
     body=b"\0".join([pkg.canonical(cancelled),*(c.encode() for c in claims)])
     raw = nonce + AESGCM(_key(transport, activation)).encrypt(nonce, body, DOMAIN)
-    if len(raw) > LIMIT:
+    # One attempt at a time. Its phase name grows by one byte.
+    reserve = int(bool(claims) and all(c.phase=="ACCEPTED" for c in claims))
+    if len(raw) + reserve > LIMIT:
         raise reject()
     return raw
 
@@ -119,8 +121,19 @@ def read(t):
     return snapshot(t)[0]
 
 
+def standalone_wake(t):
+    from resource_migration_route import FRESH_SELECTION
+    from resource_history_runtime import fresh_host_exclusion
+    if not t.rt.INSTALLED or not enabled(t) or t.history_runtime is None:
+        raise reject()
+    fresh_host_exclusion(t.rt.H)
+    if t.rt.exists_strict(t.rt.H/".local"/FRESH_SELECTION):
+        raise reject()
+
+
 def wake_declaration(t):
     """Generate an inert per-installation LaunchAgent, never load it."""
+    standalone_wake(t)
     import plistlib
     from resource_migration_route import fixed_python
     generation=Path(t.rt.__file__).resolve().parent
@@ -134,7 +147,7 @@ def wake_declaration(t):
     inventory(t)
     return plistlib.dumps({
         "Label":"com.pueue-admission.dispatch."+t.endpoint.queue,
-        "ProgramArguments":[str(fixed_python()),"-B",str(generation/"resource_park.py"),"service-tick"],
+        "ProgramArguments":[str(fixed_python()),"-B",str(generation/"resource_park.py"),"wake-tick"],
         "EnvironmentVariables":{"HOME":str(t.rt.H),"PATH":"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C"},
         "WatchPaths":[str(t.rt.S/NAME)],"StartInterval":30,"ThrottleInterval":3,
         "RunAtLoad":True,"ProcessType":"Background",
@@ -245,10 +258,13 @@ def accept(t, gate, token):
         park._check_index_capacity(records,t.ctx.request_alias,count=len(reserved))
         with t._intake_read_lane() as lane:
             t.history_runtime.check_pending_capacity(lane,reserved)
+    else:
+        t.history_preflight_capacity(token)
     free = os.statvfs(t.rt.S)
     floor=max(c.context.floor_gib for c in reserved)
     if free.f_bavail * free.f_frsize < floor * 2**30 + 16 * LIMIT:
         raise reject()
+    t.require_commit_budget()
     transition(t, gate, None, claim)
 
 

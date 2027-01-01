@@ -626,9 +626,9 @@ installation. No protection against coordinated same-owner rollback is claimed.
 
 Use `HOME="$private_target" /opt/homebrew/bin/python3 -B "$bin/resource_park.py" pending-status`
 for aggregate counts. A zero count alone cannot authorize rollback.
-The same command with `wake-plist` emits a private LaunchAgent declaration
+Only on standalone installations, the same command with `wake-plist` emits a private LaunchAgent declaration
 containing local paths. Review it locally before any owner activation.
-It does not load a service. Use one dispatcher per installation. File
+It does not load a service. The generated wake-tick refuses host selection. Keep selected hosts on their migration route. Use one dispatcher per installation. File
 changes are advisory and may coalesce. The declaration runs on load,
 throttles starts to three seconds and requests a 30-second fallback tick.
 Verify catch-up after sleep and disable the agent before switching installations.
