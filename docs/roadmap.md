@@ -55,6 +55,13 @@ The 5.602 s dispatch median for numeric submissions excludes registration.
 - [#95](https://github.com/git-ksk/pueue-admission/issues/95) Measure and reduce the whole eligible service invocation, including registration.
 - [#96](https://github.com/git-ksk/pueue-admission/issues/96) Verify lookup latency and scale to 10,000 total identities with bounded active populations.
 
+The [release checklist](https://github.com/git-ksk/pueue-admission/issues/103)
+tracks independent review, target decisions and release evidence. Resolve
+pre-gate contention (#89) and choose a durable store with atomic capacity
+accounting (#102) before enabling multiple pending units (#97). Verify
+recovery (#98), coalesced wakeups (#99), sustained maintenance (#100) and
+the installation and rollback boundary (#101).
+
 Report each target below as met, missed or unmeasured before publication.
 Preserve independent checks across writes and avoid counting a faster
 response as a reduction in time to execution.
