@@ -113,7 +113,7 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(slot.read(self.t),attempted)
 
     def test_bounded_pending_order_and_non_head_attempt(self):
-        claims=[replace(self.claim,token=str(i)*32,context=replace(
+        claims=[replace(self.claim,accepted_at=self.claim.accepted_at+10*i,token=str(i)*32,context=replace(
             self.claim.context,request_alias=str(i)*64)) for i in range(1,6)]
         for claim in claims[:4]:self.change(None,claim)
         before=self.path.read_bytes()
@@ -125,7 +125,8 @@ class SlotTests(unittest.TestCase):
         self.change(claims[2],attempted)
         self.assertEqual(slot.read(self.t),attempted)
         with patch.object(slot.time,"time",return_value=claims[0].accepted_at+30):
-            self.assertEqual(slot.backlog(self.t,self.gate)["oldest_age_seconds"],30)
+            summary=slot.backlog(self.t,self.gate)
+            self.assertEqual((summary["oldest_age_seconds"],summary["age_seconds"]),(30,10))
         with self.assertRaises(PayloadUnavailable):self.change(claims[0],None,cancel=True)
         self.change(attempted,None)
         self.change(claims[1],None,cancel=True)
