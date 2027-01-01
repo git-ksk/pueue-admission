@@ -597,6 +597,10 @@ Do not use both examples to submit the same work.
   receipts remain readable. Keep the original working directory available.
   If it disappears before registration, the dispatcher reports
   `pending-cwd` on an otherwise idle tick. Existing parked work can proceed.
+* With pending work, one service invocation can include a registration
+  pass (20-second producer budget) followed by a separate dispatch pass
+  (eight-second budget). Allow for both plus lock waits and startup.
+  Registration alone cannot release a worker.
 * To withdraw a proven unattempted request, use
   `HOME="$private_target" python3 -B "$bin/resource_park.py" cancel-acceptance example-001`
   or the selected `resource-migration-route cancel-acceptance example-001`.

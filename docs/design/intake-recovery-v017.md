@@ -13,8 +13,11 @@ also takes the controller first. Each state change publishes a synced
 private file by rename, then syncs the directory and verifies the result.
 No native call is made by the acceptance path to add or release a task.
 
-The dispatcher syncs a preparation journal, validates again and requires
-at least three seconds of its eight-second budget before granting ATTEMPTED
+The controller runs at most one pending registration under the normal
+20-second producer budget. It releases the start gate before an independent
+eight-second dispatch pass. Neither pass can borrow time from the other.
+Registration syncs a preparation journal, validates again and requires
+at least three seconds remaining before granting ATTEMPTED
 immediately before the first reservation. The grant authorizes a single
 writer only. Once granted, even an apparent pre-add interruption can require
 manual investigation. The old receipt and release checks stay authoritative.

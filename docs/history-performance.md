@@ -30,6 +30,11 @@ after success. Preserve both directories. An existing directory without a
 valid receipt, concurrent access, a different seed size or a changed build
 stops the run. Never delete a receipt to retry. Inspect failures separately.
 For smoke tests use a separate cache with `--seed-count 3` and no repeat flag.
+After the synchronous comparison use the same cache with
+`--measure-durable` in place of `--repeat-headroom 3`. This appends one
+keyed unit, times the durable response and the combined registration and
+dispatch invocation separately, then checks the single execution and exit
+receipt. This sample cannot satisfy the synchronous scale gate.
 For manual receipt custody the equivalent two steps are `--create 128` and
 `--reuse "$dataset" --dataset-sha256 "$dataset_sha256" --repeat-headroom 3`.
 

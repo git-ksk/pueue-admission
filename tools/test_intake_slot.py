@@ -72,6 +72,36 @@ class SlotTests(unittest.TestCase):
                 slot.begin_reservation(self.t,self.claim.token,self.claim.context)
         self.assertEqual(slot.read(self.t).phase,"ATTEMPTED")
 
+    def test_registration_and_release_have_independent_alarms(self):
+        import resource_park as park
+        import signal
+        import contextlib
+        calls=[]
+        def check(name,deadline,limit):
+            import time
+            remaining=signal.getitimer(signal.ITIMER_REAL)[0]
+            self.assertTrue(limit-1<remaining<=limit)
+            self.assertTrue(limit-1<deadline-time.monotonic()<=limit)
+            calls.append(name)
+        def core(controller,deadline,report,decisions,**kw):
+            if not kw:return park._REGISTER_PENDING
+            self.assertTrue(kw["after_registration"])
+            check("release",deadline,8)
+            return "7"
+        def register(t,gate,deadline):
+            check("register",deadline,20)
+        with patch.object(park.rt,"lock",return_value=contextlib.nullcontext()), \
+             patch.object(park.rt,"Gate",return_value=contextlib.nullcontext(self.gate)), \
+             patch.object(park.rt,"ensure_current_config"),patch.object(park.rt,"exists_strict",return_value=False), \
+             patch.object(park.markers,"present",return_value=False),patch.object(park,"journal_exists",return_value=False), \
+             patch.object(park,"_tick_locked",side_effect=core),patch.object(slot,"reconcile",side_effect=register):
+            self.assertEqual(park.tick(),"7")
+            self.assertEqual(calls,["register","release"])
+            with patch.object(slot,"reconcile",side_effect=park.TickExpired),self.assertRaises(park.TickExpired):
+                park.tick()
+            self.assertEqual(calls,["register","release"])
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0],0)
+
     def test_exclusive_attempt_no_second_owner_or_cancel(self):
         self.change(None,self.claim)
         other=replace(self.claim,token="5"*32)

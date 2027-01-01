@@ -1010,7 +1010,21 @@ def _legacy_dispatch_tick(gate,records,report,*,decisions=None):
   sample=ad.snapshot()
   return dispatch.dispatch_once(s,records,active,sample,save,enqueue,refresh=refresh,blocked_groups=blocked,refresh_blocked=pending_groups,recheck=lambda fresh:dispatch.choose(fresh,records,ad.active_jobs(fresh,'-1'),ad.snapshot(),pending_groups(fresh),report=report,decisions=decisions),fence=rt.ensure_current_config,report=report,decisions=decisions)
 
-def _tick_locked(controller,deadline,report,decisions):
+_REGISTER_PENDING=object()
+
+def _register_pending():
+ # The controller remains held. Revalidate after acquiring a new gate.
+ # This pass may publish one stash but never releases a worker.
+ import resource_intake
+ from resource_delivery import PROTECTED_INTAKE_BUDGET_SECONDS
+ with rt.Gate(wait=1) as gate,tick_budget(seconds=PROTECTED_INTAKE_BUDGET_SECONDS):
+  deadline=time.monotonic()+PROTECTED_INTAKE_BUDGET_SECONDS
+  rt.ensure_current_config()
+  if markers.present(FREEZE):raise rt.Deferred('dispatch frozen')
+  if rt.exists_strict(REGISTRATION) or journal_exists():raise rt.Deferred('registration changed')
+  return resource_intake.reconcile(rt.SOURCE_DELIVERY,gate,deadline)
+
+def _tick_locked(controller,deadline,report,decisions,*,after_registration=False,reason=None):
  def none(reason):
   report(reason);return None
  protected=False
@@ -1026,7 +1040,7 @@ def _tick_locked(controller,deadline,report,decisions):
  if protected:
   import resource_intake
   queued=resource_intake.read(rt.SOURCE_DELIVERY) is not None
- reason=None
+ if queued and not pending_registration and not after_registration:return _REGISTER_PENDING
  if not pending_registration and not queued:
   records=read()
   if not any(r['phase']=='parked' or protected and r['phase']=='dispatching' for r in records.values()) and not rt.lease_names(v2_only=True):return none("idle")
@@ -1040,9 +1054,6 @@ def _tick_locked(controller,deadline,report,decisions):
     resource_intake.recover_prepared(rt.SOURCE_DELIVERY,gate,claim)
     return none("pending-preparation-recovered")
    return _recover_committed_registration(rt.SOURCE_DELIVERY,gate,controller,deadline,report)
-  if protected and queued:
-   reason=resource_intake.reconcile(rt.SOURCE_DELIVERY,gate,deadline)
-   if not _remaining_dispatch(deadline,report):return None
   records=read()
   pending=_reserved_stashes(records)
   overflow=len(pending)>MAX_PARKED
@@ -1070,6 +1081,13 @@ def tick(report=lambda reason:None):
  with rt.lock(rt.S/'resource-park-controller.lock') as controller:
   with tick_budget():
    selected=_tick_locked(controller,deadline,report,decisions)
+  if selected is _REGISTER_PENDING:
+   reason=_register_pending()
+   # Never spend registration time from the release budget. Reacquire
+   # the gate and take independent dispatch samples, even after a fast add.
+   deadline=time.monotonic()+DISPATCH_SECONDS
+   with tick_budget():
+    selected=_tick_locked(controller,deadline,report,decisions,after_registration=True,reason=reason)
   # Preserve pass ordering while the controller is still owned, but never
   # let an optional wall-clock observation replace the scheduling result.
   if decisions.live is not None and decisions.events:

@@ -352,6 +352,34 @@ class HistoryFixture(Fixture):
             self.terminal(ident,mode)
             if (n+1)%16==0:print(json.dumps({"completed":n+1}),flush=True)
 
+    def measure_durable(self,count):
+        self.stage="durable-scale"
+        key=self.round_prefix+"deferred"
+        work=self.root/("work-"+key)
+        work.mkdir(mode=0o700)
+        before=self.rows()
+        need(len(before)==count)
+        started=time.monotonic()
+        out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",key,
+            "--label","compatible-fixture","--","/bin/sh","-c","printf 'run\\n' >> executions"],cwd=work)
+        accepted=elapsed_seconds(time.monotonic()-started,INTAKE_OBSERVATION_SECONDS)
+        need(not err and json.loads(out)=={"schema":1,"state":"PENDING"} and self.rows()==before)
+        start=time.monotonic()
+        out,err=self.local("resource_park.py",["service-tick"])
+        service=finite_wall(time.monotonic()-start)
+        rows=self.rows()
+        new=set(rows)-set(before)
+        need(len(new)==1 and len(rows)==count+1 and not err)
+        ident=new.pop()
+        need(out.strip()==("DISPATCH "+ident).encode())
+        self.terminal(ident,key)
+        out,err=self.local("resource-status",["--json","--durable-request",key])
+        observed=json.loads(out)
+        need(not err and key.encode() not in out and observed["lookup"]=="MATCH"
+             and observed["payload_observation"]==self.receipt(ident))
+        return {"scope":"durable_unit","accepted_seconds":accepted,
+                "registration_and_dispatch_seconds":service,"executions":1}
+
     def exercise_intake(self):
         self.stage="durable-accept"
         key="fresh-async-key"
@@ -756,7 +784,10 @@ def history_args(argv=None):
     p.add_argument("--dataset-sha256")
     p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
     p.add_argument("--profile-stages",action="store_true")
+    p.add_argument("--measure-durable",action="store_true")
     a=p.parse_args(argv)
+    if a.measure_durable and (a.repeat_headroom or a.profile_stages or not (a.reuse or a.cache_dir)):
+        p.error("measure durable separately with a verified dataset")
     if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
     if bool(a.cache_dir)!=bool(a.seed_count):p.error("cache-dir and seed-count must be used together")
     if a.repeat_headroom and a.seed_count==3:p.error("headroom needs at least 128 rows")
@@ -808,7 +839,8 @@ def measure(a,save):
         (root/SEAL).rename(root/("consumed-"+a.dataset_sha256));sync_dir(root)
         f.restore(manifest);need(f.audit(a,count)==manifest["rows"])
         f.round_prefix="round-"+str(count)+"-"
-        if a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)
+        if a.measure_durable:result=f.measure_durable(count)
+        elif a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)
         else:
             result=f.run_current_route("unit","unit","keyed",expected_prior=count)[0]
             if count==3:
@@ -821,7 +853,7 @@ def measure(a,save):
                 need(not err and key.encode() not in out and observed["lookup"]=="MATCH"
                      and observed["payload_observation"]==f.receipt(max(prior,key=int))
                      and f.rows()==prior)
-        print(json.dumps({"prior_rows":count,"scale_gate":count>=128 and not a.profile_stages,
+        print(json.dumps({"prior_rows":count,"scale_gate":count>=128 and not a.profile_stages and not a.measure_durable,
                           "instrumented":a.profile_stages,"result":result}),flush=True)
         receipt=f.seal(a,len(f.rows()))
         if save:save(receipt)
