@@ -207,6 +207,30 @@ class SlotTests(unittest.TestCase):
             with self.assertRaises(PayloadUnavailable):self.change(None,other)
         self.assertEqual(self.path.read_bytes(),raw)
 
+    def test_complete_retention_limit_and_safe_diagnostics(self):
+        for i in range(128):
+            c=replace(self.claim,context=replace(self.claim.context,request_alias=f"{i:064x}"))
+            self.change(None,c)
+            self.change(c,None,cancel=True)
+        raw=self.path.read_bytes()
+        with self.assertRaises(PayloadUnavailable):self.change(None,self.claim)
+        summary=slot.backlog(self.t,self.gate)
+        self.assertEqual((summary["cancelled"],summary["reason"]),(128,"IDENTITY_LIMIT"))
+        self.assertEqual(self.path.read_bytes(),raw)
+        self.assertNotIn("00000000",str(summary))
+
+    def test_attempt_diagnostics_are_private_and_read_only(self):
+        self.change(None,self.claim)
+        self.change(self.claim,replace(self.claim,phase="ATTEMPTED"))
+        raw=self.path.read_bytes()
+        with patch.object(slot.time,"time",return_value=self.claim.accepted_at+15):
+            summary=slot.backlog(self.t,self.gate)
+        self.assertEqual((summary["phase"],summary["age_seconds"],summary["next_check"]),
+                         ("ATTEMPTED",15,"INSPECT_RECEIPT"))
+        for secret in (self.claim.token,self.claim.context.request_alias,"/fixture","private-argument"):
+            self.assertNotIn(secret,str(summary))
+        self.assertEqual(self.path.read_bytes(),raw)
+
     def test_cancel_retains_identity_and_refuses_overflow(self):
         self.change(None,self.claim)
         self.change(self.claim,None,cancel=True)

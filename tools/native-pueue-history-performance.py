@@ -492,9 +492,19 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         other_work.mkdir(mode=0o700)
         argv=["unit","--ack","durable-v1","--request-id",other,"--label","independent","--",
               "/bin/sh","-c","printf 'run\\n' >> executions"]
-        for _ in range(2):
-            out,err=self.local("resource-submit",argv,cwd=other_work)
-            need(not err and json.loads(out)==pending and set(self.rows())=={ident})
+        # Two separate installed CLIs race the same identity under the real gate.
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier=Barrier(2,timeout=5)
+        def concurrent_request():
+            barrier.wait()
+            return self.local("resource-submit",argv,cwd=other_work)
+        with ThreadPoolExecutor(2) as pool:
+            futures=[pool.submit(concurrent_request) for _ in range(2)]
+            for future in futures:
+                out,err=future.result()
+                need(not err and json.loads(out)==pending)
+        need(set(self.rows())=={ident})
         backlog(2)
         next_tick=self.tick_history()
         added=set(self.rows())-{ident}

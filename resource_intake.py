@@ -3,7 +3,7 @@
 All mutations require the start gate. A dispatcher also holds the controller.
 Only the process publishing ATTEMPTED may call the existing native writer.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import hmac
 import os
@@ -29,14 +29,16 @@ class Claim:
     token: str
     context: object
     payload: object
+    accepted_at: int = field(default_factory=lambda: int(time.time()))
 
     def encode(self):
-        if (self.phase not in ("ACCEPTED", "ATTEMPTED")
+        if (type(self.accepted_at) is not int or not 0 < self.accepted_at < 2**63
+                or self.phase not in ("ACCEPTED", "ATTEMPTED")
                 or not re.fullmatch("[0-9a-f]{32}", self.token)
                 or self.context.route != "park" or self.context.kind != "unit"
                 or self.payload.route_options):
             raise reject()
-        return pkg.canonical([self.phase, self.token, self.context.record(),
+        return pkg.canonical([self.phase, self.token, self.accepted_at, self.context.record(),
                               _encode_managed_payload(self.payload).decode("ascii")])
 
 
@@ -88,9 +90,9 @@ def unseal(transport, activation, raw):
 
 
 def decode_claim(body):
-    phase, token, ctx, encoded = pkg.strict_json(body)
+    phase, token, accepted_at, ctx, encoded = pkg.strict_json(body)
     claim = Claim(phase, token, decode_managed_context(ctx),
-                  _decode_managed_payload(encoded.encode("ascii")))
+                  _decode_managed_payload(encoded.encode("ascii")),accepted_at)
     if claim.encode()!=body:raise reject()
     return claim
 
@@ -160,7 +162,22 @@ def backlog(t,gate):
     claims,cancelled=inventory(t)
     pkg.sync_dir(t.rt.S)
     if inventory(t)!=(claims,cancelled):raise reject()
+    current=select(claims)
+    age=int(time.time())-current.accepted_at if current else None
+    if age is not None and age<0:age=None
+    if current and current.phase=="ATTEMPTED":
+        reason,impact,action="VERIFY_ATTEMPT","REGISTRATION","INSPECT_RECEIPT"
+    elif len(cancelled)+len(claims)>=MAX_CANCELLED:
+        reason,impact,action="IDENTITY_LIMIT","DURABLE_INTAKE","CHECK_RETENTION"
+    elif len(claims)>=MAX_PENDING:
+        reason,impact,action="BACKLOG_FULL","INTAKE","CHECK_DISPATCHER"
+    elif current:
+        reason,impact,action="PENDING","NUMERIC_INTAKE","CHECK_DISPATCHER"
+    else:
+        reason,impact,action="EMPTY","NONE","CHECK_QUEUE"
     return {"schema":1,"pending":len(claims),"limit":MAX_PENDING,
+            "phase":current.phase if current else "EMPTY","age_seconds":age,
+            "reason":reason,"scope":impact,"next_check":action,
             "attempted":sum(c.phase=="ATTEMPTED" for c in claims),
             "cancelled":len(cancelled),"identity_limit":MAX_CANCELLED}
 
@@ -251,6 +268,9 @@ def accept(t, gate, token):
     claims,aliases=inventory(t)
     claim=Claim("ACCEPTED", token, t.ctx, t.payload)
     reserved=claims+(claim,)
+    if len(reserved)>MAX_PENDING or len(aliases)+len(reserved)>MAX_CANCELLED:
+        t.intake_stage("pending-capacity")
+        raise reject()
     validate(reserved,aliases)
     if claims:
         records=park.read()
