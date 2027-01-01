@@ -106,6 +106,17 @@ elif sys.argv[1:2]==["deploy"]:
     def read(self):
         return json.loads(self.log.read_bytes())
 
+    def test_recovery_status_excludes_raw_diagnostics(self):
+        sample=dict(schema=1,phase="REGISTRY_UNVERIFIED",dispatching=None,registration_journal=True,
+                    oldest_registration_age_seconds=None,pending=None,scope="SHARED",next_check="INSPECT_REGISTRY_AND_INDEX")
+        for update in ({},{"phase":"private-data"},{"extra":"private-data"},{"pending":True}):
+            child=subprocess.CompletedProcess([],0,json.dumps({**sample,**update}).encode(),b"")
+            with patch.object(route,"run",return_value=child):
+                code,out,err=self.call("observe","protected","recovery-status")
+                self.assertEqual(code,75 if update else 0)
+                self.assertNotIn("private-data",out+err)
+                if not update:self.assertEqual(json.loads(out),sample)
+
     def test_protected_request_observation_filters_child_response(self):
         key="key-never-echoed"
         receipt=dict(task_id="16",pueue_state="Stashed",wrapper_result=None,payload_state="UNKNOWN",

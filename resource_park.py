@@ -203,7 +203,11 @@ def register_locked(kind,label,disk,floor,cmd,cwd,s,records,request_id=None,*,cl
   import resource_intake
   resource_intake.accept(transport,transport._intake_observation[0],token)
   return resource_intake.PENDING
- if rt.INSTALLED:_require_no_dispatch_owner(read())
+ if rt.INSTALLED:
+  _require_no_dispatch_owner(read())
+  if protected and getattr(transport,'history_runtime',None) is not None:
+   transport.require_commit_budget()
+  if claim is not None and deadline-time.monotonic()<3:raise rt.Deferred('insufficient tick budget')
  owned=write_registration_intent(intent)
  sync_state()
  try:
@@ -1123,8 +1127,14 @@ def recovery_status(transport,gate):
  def journals():
   return tuple(_private_registration_witness(p,limit)[2] if rt.exists_strict(p) else None
                for p,limit in ((REGISTRATION,8192),(JOURNAL,8192)))
+ if gate.fd is None:raise rt.Deferred("missing observation gate")
  pins=journals()
- records,witness=_dispatch_registry(leases=False)
+ try:records,witness=_dispatch_registry(leases=False)
+ except rt.Deferred:
+  if journals()!=pins or gate.fd is None:raise rt.Deferred("recovery evidence changed")
+  return {"schema":1,"phase":"REGISTRY_UNVERIFIED","dispatching":None,
+          "registration_journal":any(pins),"oldest_registration_age_seconds":None,
+          "pending":None,"scope":"SHARED","next_check":"INSPECT_REGISTRY_AND_INDEX"}
  owners=[r for r in records.values() if r["phase"]=="dispatching"]
  backlog=(resource_intake.backlog(transport,gate) if resource_intake.enabled(transport)
           else {"pending":None,"phase":"UNAVAILABLE","scope":"UNKNOWN","next_check":"CHECK_QUEUE"})

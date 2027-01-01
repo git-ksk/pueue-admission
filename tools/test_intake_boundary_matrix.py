@@ -342,6 +342,33 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         self.assertEqual(self.calls.count('add'),2)
         self.assertEqual(self.calls.count('enqueue'),1)
 
+    def test_final_registry_read_can_exhaust_commit_budget(self):
+        check=park._require_no_dispatch_owner
+        seen=[]
+        def slow(records):
+            check(records)
+            seen.append(True)
+            if len(seen)==2:self.transport._intake_deadline=delivery.time.monotonic()+11
+        with patch.object(park,"_require_no_dispatch_owner",side_effect=slow):
+            with self.assertRaisesRegex(rt.Deferred,"insufficient registration time"):
+                self.submit("slow-final-read")
+        self.assertEqual(len(seen),2)
+        self.unchanged(self.before)
+
+    def test_registry_published_but_index_missing_is_diagnostic_only(self):
+        write=rt.write_lease
+        def interrupted(path,*args,**kwargs):
+            if path==park.INDEX:raise OSError("interruption")
+            return write(path,*args,**kwargs)
+        with patch.object(rt,"write_lease",side_effect=interrupted),self.assertRaisesRegex(rt.Deferred,"registration uncertain"):
+            self.submit("index-fault")
+        before=self.capture()
+        with rt.observation_gate() as gate:
+            result=park.recovery_status(self.transport,gate)
+        self.assertEqual(result["phase"],"REGISTRY_UNVERIFIED")
+        self.assertTrue(result["registration_journal"])
+        self.unchanged(before)
+
     def test_low_remaining_budget_never_publishes_first_intent(self):
         t=self.transport
         original=t.require_commit_budget

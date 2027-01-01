@@ -373,6 +373,32 @@ def observe_request(request,manager,generation,verify,lock_fd,*,durable=False):
 
 
 def observe(args, view, manager, generation, verify,lock_fd):
+    if args==["protected","recovery-status"]:
+        verify()
+        try:
+            result=run(manager,generation,"resource_park.py",["recovery-status"],lock_fd,capture=True,timeout=10)
+        except subprocess.TimeoutExpired:raise ObservationHeld("OBSERVER_TIMEOUT") from None
+        if result.returncode:raise ObservationHeld("OBSERVER_UNAVAILABLE")
+        try:
+            need(type(result.stdout) is bytes and len(result.stdout)<=1024)
+            obj=package.strict_json(result.stdout)
+            need(type(obj) is dict and set(obj)=={"schema","phase","dispatching","registration_journal",
+                 "oldest_registration_age_seconds","pending","scope","next_check"})
+            need(type(obj["schema"]) is int and obj["schema"]==1 and type(obj["registration_journal"]) is bool)
+            for field,limit in (("dispatching",256),("pending",4),("oldest_registration_age_seconds",2**63-1)):
+                value=obj[field]
+                need(value is None or type(value) is int and 0<=value<=limit)
+            need(obj["phase"] in ("REGISTRY_UNVERIFIED","COMPOUND_HOLD","DISPATCH_UNCERTAIN",
+                 "REGISTRATION_UNCERTAIN","ACCEPTED","ATTEMPTED","EMPTY","UNAVAILABLE"))
+            need(obj["scope"] in ("SHARED","UNKNOWN","REGISTRATION","DURABLE_INTAKE","INTAKE","NUMERIC_INTAKE","NONE"))
+            need(obj["next_check"] in ("INSPECT_REGISTRY_AND_INDEX","INSPECT_BOTH_OWNERS",
+                 "INSPECT_RELEASE_AND_OUTCOME","INSPECT_REGISTRATION","INSPECT_RECEIPT",
+                 "CHECK_RETENTION","CHECK_DISPATCHER","CHECK_QUEUE"))
+        except (TypeError,KeyError,ValueError,RuntimeError,OverflowError,RecursionError):
+            raise ObservationHeld("INVALID_RECEIPT") from None
+        verify()
+        print(json.dumps(obj,separators=(",",":")))
+        return 0
     if len(args)==3 and args[:2]==["protected","durable-request"]:
         return observe_request(args[2],manager,generation,verify,lock_fd,durable=True)
     if len(args)==3 and args[:2]==["protected","request"]:
