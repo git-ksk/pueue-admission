@@ -43,26 +43,85 @@ After independent review fixes, [main CI](https://github.com/git-ksk/pueue-admis
 passed all three jobs. The Mac and CI builds matched. R6 was waived for
 v0.1.6 only. The final artifact has no 128-row latency measurement.
 
+## v0.1.9 — Finish the v0.1.8 acceptance work
+
+[Milestone](https://github.com/git-ksk/pueue-admission/milestone/15) ·
+[Published baseline](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.8) ·
+[Acceptance cases](ACCEPTANCE_MATRIX.md#v018-release-checks)
+
+### Work and completion evidence
+
+1. **Protect intake and recovery.** [#89](https://github.com/git-ksk/pueue-admission/issues/89) reproduces competing history
+   writes and measures gate wait and hold time. [#97](https://github.com/git-ksk/pueue-admission/issues/97) must demonstrate
+   progress for eligible pending and parked units under sustained pressure
+   and cancellation races. [#98](https://github.com/git-ksk/pueue-admission/issues/98) covers competing controllers, lost replies,
+   delayed visibility and multiple matches. Require one execution on
+   confirmed success and no replay on uncertainty.
+2. **Reduce repeated work.** [#94](https://github.com/git-ksk/pueue-admission/issues/94) counts HOT and lineage reads per request.
+   [#95](https://github.com/git-ksk/pueue-admission/issues/95) times registration, dispatch and worker startup separately.
+   [#96](https://github.com/git-ksk/pueue-admission/issues/96) separates CLI startup, package verification, native observation and
+   indexed lookup. Share evidence only within a pinned read. Revalidate
+   after writes and before release.
+3. **Verify operation over time.** [#99](https://github.com/git-ksk/pueue-admission/issues/99) exercises real wake delivery, bursts,
+   sleep, dropped notifications, timer fallback and idle cost. [#100](https://github.com/git-ksk/pueue-admission/issues/100) measures
+   archive/remove pairs per hour, oldest backlog age and restored capacity
+   at production thresholds through sustained BUSY and return to idle.
+4. **Reconcile evidence.** [#103](https://github.com/git-ksk/pueue-admission/issues/103) retains the v0.1.8 publication record.
+   Carry its unfinished checks forward. Link each result to the exact
+   candidate and independently review fixes. The v0.1.8 exception expired.
+   A missed or unmeasured target requires a new maintainer decision before
+   publication. Keep incomplete issues open and live activation separate.
+
+### Proposed v0.1.9 performance targets
+
+Compare installed CLI medians on an idle isolated Mac using the same
+sequential 128-row fixture as v0.1.8. Each baseline has only three samples.
+These are planning targets. No v0.1.9 speedup has been measured yet.
+
+| Operation | v0.1.8 median | v0.1.9 target | Reduction needed |
+| --- | ---: | ---: | ---: |
+| Keyed unit to numeric ID | 11.501 s | ≤10 s | 13% |
+| Deploy to numeric ID | 10.212 s | ≤10 s | 2% |
+| Dispatch after numeric intake | 4.981 s | ≤4 s | 20% |
+| Durable unit to pending receipt | 3.949 s | ≤3.5 s | 11% |
+| Eligible tick including registration and dispatch | 15.752 s | ≤13 s | 17% |
+| Verified CLI lookup, hit / miss | 1.752 / 1.707 s | ≤1.5 s each | 14% / 12% |
+| Submit to payload start probe, manual tick | 30.318 s | ≤26 s | 14% |
+
+Numeric targets use the existing N10 median thresholds. From v0.1.7 to
+v0.1.8, durable acknowledgement improved from 4.129 to 3.949 s and
+combined service from 17.048 to 15.752 s. Repeating the last absolute
+service improvement would yield about 14.46 s. The proposed 10–20%
+reductions on the durable path require further work. Profile registration
+first and budget roughly 9 s for registration and 4 s for dispatch.
+Numeric dispatch is a proxy until the combined path has phase timings.
+**10 s combined** is a stretch target requiring 36.5% savings.
+
+The 26 s end-to-end target needs 4.32 s of savings. Even if receipt and
+service improvements transfer in full, roughly 1.1 s must come from
+elsewhere. Measure worker startup and overlap directly. Do not add phase
+medians to infer start time. Report automatic wake delay separately.
+
+Use the [sealed dataset procedure](history-performance.md). Retain all
+three sequential measurements per route, including failures, holds and
+missing probes. Report median, nearest-rank p95 and maximum (p95 equals
+maximum for three samples). Repeat on small and 200-row queues. At 10,000
+identities, hold active and native counts fixed and compare installed
+intake against the same active population at small scale. Report synthetic
+coverage separately. Preserve R6, the 20 s producer budget and 8 s dispatch
+deadline. Never weaken verification to meet a latency target.
+
 ## v0.1.8 — Admission and dispatch performance
 
-[Milestone](https://github.com/git-ksk/pueue-admission/milestone/14).
-The [v0.1.7 release](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.7)
-reported three durable samples at 134–136 native rows. Median acknowledgement
-took 4.129 s and the following registration and dispatch took 17.048 s.
-The 5.602 s dispatch median for numeric submissions excludes registration.
+[Released](https://github.com/git-ksk/pueue-admission/releases/tag/v0.1.8)
+from `9b16e53` in [PR #104](https://github.com/git-ksk/pueue-admission/pull/104).
+The [original milestone](https://github.com/git-ksk/pueue-admission/milestone/14)
+completed clean-install and rollback verification (#101) and the storage
+decision and reservation checks (#102). The 128-row R6 run passed.
+The maintainer accepted disclosed performance misses and measurement
+gaps for this release only. Nine issues carry forward to v0.1.9.
 
-- [#94](https://github.com/git-ksk/pueue-admission/issues/94) Reduce redundant history reads during keyed intake.
-- [#95](https://github.com/git-ksk/pueue-admission/issues/95) Measure and reduce the whole eligible service invocation, including registration.
-- [#96](https://github.com/git-ksk/pueue-admission/issues/96) Verify lookup latency and scale to 10,000 total identities with bounded active populations.
-
-The [release checklist](https://github.com/git-ksk/pueue-admission/issues/103)
-tracks independent review, target decisions and release evidence. Resolve
-pre-gate contention (#89) and choose a durable store with atomic capacity
-accounting (#102) before enabling multiple pending units (#97). Verify
-recovery (#98), coalesced wakeups (#99), sustained maintenance (#100) and
-the installation and rollback boundary (#101).
-
-The candidate serializes producer activation and shares authenticated
+The release serializes producer activation and shares authenticated
 binding projections within a pinned observation. It keeps the encrypted
 file for four outstanding claims under the existing gate. On one Mac,
 25 primitive commits per size in `tools/compare_pending_store.py` gave
@@ -72,11 +131,6 @@ the previous value after pre-commit termination. These primitive measurements
 exclude the native handoff. Revisit SQLite if the bounded file becomes
 a bottleneck. The wake declaration and pressure checks still require
 operational validation.
-
-Use the [v0.1.8 acceptance matrix](ACCEPTANCE_MATRIX.md#v018-release-checks).
-Report each target below as met, missed or unmeasured before publication.
-Preserve independent checks across writes and avoid counting a faster
-response as a reduction in time to execution.
 
 ## v0.1.7 — Intake and recovery architecture
 
@@ -89,7 +143,7 @@ queue ordering or database contention to optimize inside the slot. The
 dispatcher revalidates authority and resource eligibility. Scheduled
 retirement has a bounded batch with fresh selection per action.
 
-Remaining work before broader adoption includes multiple independent slots,
+At v0.1.7 release, remaining work included multiple independent slots,
 a SQLite comparison, notification-driven wakeups, fairness under sustained
 load, same-installation upgrades and end-to-end contention and 10,000-record
 measurements. These are design targets. No default asynchronous cutover or
@@ -121,9 +175,9 @@ general deployment authorization is part of v0.1.7.
 
 ### Proposed performance targets
 
-Both columns are goals for repeated measurements on an idle host.
-For v0.1.8 apply the [performance decision](ACCEPTANCE_MATRIX.md#v018-performance-decision)
-to every design goal. The interim column tracks progress only.
+These original design goals remain long-term objectives. The interim
+column records the earlier plan. Use the v0.1.9 table above for the next
+release comparison.
 
 | Measurement | Interim goal | Design goal |
 | --- | ---: | ---: |
@@ -161,6 +215,7 @@ claim of faster execution.
 
 | Milestone | Issues | Exit criteria |
 | --- | --- | --- |
+| [v0.1.9 — Acceptance and latency](https://github.com/git-ksk/pueue-admission/milestone/15) | #89, #94–#100, #103 | Verify the nine carryovers above and record performance decisions on the release candidate. |
 | [v0.2.0 — Admission and operational improvements](https://github.com/git-ksk/pueue-admission/milestone/6) | #37, #38, #39, #43, #44 | Durable pre-launch deferral across workload classes, verifiable installation and upgrades, structured outcomes, measured fairness, dispatcher health diagnostics, and broader operational acceptance. Arbitrary third-party detached helpers remain unsupported without verified lifecycle integration. |
 
 Build on the completed #40/#42 and #41 acceptance boundaries while continuing #37/#39 and #38. Keep #61 separate from the explicitly owned direct helper already accepted in #42; never terminate an arbitrary detached process without positive ownership evidence. Keep deploy authorization and resource exclusivity intact; credential patterns must not determine execution eligibility. Each milestone requires its issue acceptance criteria, regression evidence, review and controlled rollout where applicable. Select additional native upgrade scenarios using the [risk-based release testing policy](risk-based-release-testing.md). Never automatically replay a started or ambiguous payload.
