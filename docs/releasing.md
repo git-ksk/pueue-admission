@@ -12,6 +12,18 @@ Before publishing:
 
 This is a planned process; no release or production deployment is authorized by this document.
 
+## v0.1.7 verification
+
+Target a new private installation on macOS arm64, CPython 3.14 and Pueue
+4.0.5. Use [the v0.1.7 release matrix](ACCEPTANCE_MATRIX.md#v017-release-checks).
+Verify the exact v0.1.6 ZIP and source before refusal and rollback tests.
+Run the installed performance driver with `--exercise-intake` on a fresh
+private endpoint for the restart and interrupted handoff checks. Use
+`--exercise-retirement` for the manual and batch paths. A passing hosted
+smoke check does not establish the 128-row gate. Use the
+[isolated dataset procedure](history-performance.md) and record final
+results in the release notes. Keep all native evidence private.
+
 ## v0.1.6 clean-install release evidence
 
 v0.1.6 requires a [clean isolated installation](protected-setup.md), not a compatible upgrade from v0.1.5. The prior instance is preserved or retired separately; do not import its history. See [R1–R7](ACCEPTANCE_MATRIX.md#v016-release-criteria-clean-install-breaking-change). Publication and an actual Mac cutover are separate actions.

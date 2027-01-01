@@ -174,22 +174,22 @@ jobs:
             --disable-pip-version-check --no-index --no-cache-dir --only-binary=:all: --require-hashes --no-deps \
             --find-links "$lab/wheels" -r requirements-encryption-macos-arm64.txt
           "$lab/venv/bin/python" -I -B -m pip --isolated check
-          # Exact published v0.1.5 asset, not a rebuilt substitute: the
+          # Exact published v0.1.6 asset, not a rebuilt substitute: the
           # embedded revision and tagged source tree are pinned.
-          tag=b4f31e766b2e3d7ee99da8ce7de1bb25cd0a4730
-          old=b4f31e766b2e3d7ee99da8ce7de1bb25cd0a4730
+          tag=6b1f2998647da51f94224c6307ebdba90cfedf8a
+          old=6b1f2998647da51f94224c6307ebdba90cfedf8a
           new="$(git rev-parse HEAD)"
-          old_sha=01257f8c9ef4c9d480e24d2f0e60f084edbd76ad8757caa72029a72a8a36d09e
-          test "$(git rev-parse refs/tags/v0.1.5^{commit})" = "$tag"
-          test "$(git rev-parse refs/tags/v0.1.5^{tree})" = ab942d40a9a76318a6bf214106d3202eda59743e
+          old_sha=e6071b0e43c0785972a06d0625f89f7ad192a9141b049e76f69938991b5f64d2
+          test "$(git rev-parse refs/tags/v0.1.6^{commit})" = "$tag"
+          test "$(git rev-parse refs/tags/v0.1.6^{tree})" = 56f0ca7d5a0a7b8f5049648d024a0663318543ba
           git merge-base --is-ancestor "$tag" "$new"
           verify_tag(){
-            test "$(git ls-remote --exit-code --refs https://github.com/git-ksk/pueue-admission.git refs/tags/v0.1.5 | cut -f1)" = "$tag"
+            test "$(git ls-remote --exit-code --refs https://github.com/git-ksk/pueue-admission.git refs/tags/v0.1.6 | cut -f1)" = "$tag"
           }
           verify_tag
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60 \
-            'https://github.com/git-ksk/pueue-admission/releases/download/v0.1.5/pueue-admission-0.1.5-macos-arm64-cpython3.14.zip' --output "$lab/old.zip"
-          test "$(wc -c < "$lab/old.zip" | tr -d ' ')" = 5022241
+            'https://github.com/git-ksk/pueue-admission/releases/download/v0.1.6/pueue-admission-0.1.6-macos-arm64-cpython3.14.zip' --output "$lab/old.zip"
+          test "$(wc -c < "$lab/old.zip" | tr -d ' ')" = 5325302
           test "$(shasum -a 256 "$lab/old.zip" | awk '{print $1}')" = "$old_sha"
           chmod 400 "$lab/old.zip"
           "$py" -I -B - "$PWD" "$lab/old.zip" "$old_sha" "$old" "$tag" <<'PYTHON'
@@ -197,14 +197,14 @@ jobs:
           from pathlib import Path
           repo, archive, sha, old, tag = sys.argv[1:]
           sys.path.insert(0, repo)
-          from resource_package import parse_artifact, PREVIOUS_SOURCE_FILES
+          from resource_package import parse_artifact, HISTORY_SOURCE_FILES
           manifest, files = parse_artifact(Path(archive).read_bytes(), sha, old)
-          assert manifest["version"] == "0.1.5" and manifest["revision"] == old
-          assert len(manifest["source"]) == 38 and set(manifest["source"]) == set(PREVIOUS_SOURCE_FILES)
+          assert manifest["version"] == "0.1.6" and manifest["revision"] == old
+          assert len(manifest["source"]) == 47 and set(manifest["source"]) == set(HISTORY_SOURCE_FILES)
           for name, record in manifest["source"].items():
               assert hashlib.sha256(files[name]).hexdigest() == record["sha256"]
               assert files[name] == subprocess.check_output(["git", "show", tag + ":" + name], cwd=repo)
-          print("PUBLISHED_PREVIOUS_ASSET_SOURCE_MATCH 38/38", flush=True)
+          print("PUBLISHED_PREVIOUS_ASSET_SOURCE_MATCH 47/47", flush=True)
           PYTHON
           "$py" -B resource_package.py --repo "$PWD" --revision "$new" \
             --wheelhouse "$lab/wheels" --output "$lab/new.zip"
@@ -252,4 +252,5 @@ jobs:
           HOME="$lab/cooperative-home" "${driver[@]}" --reuse "$dataset" --dataset-sha256 "$proof" > "$lab/next"
           tail -1 "$lab/next" | jq -e '.rows == 4'
           HOME="$lab/cooperative-home" "${driver[@]}" --exercise-retirement
+          HOME="$lab/cooperative-home" "${driver[@]}" --exercise-intake
           verify_tag

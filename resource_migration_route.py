@@ -197,8 +197,9 @@ def submit_args(args, login, view, review):
     kind=args[0]
     need(command and len(prefix)%2==0)
     opts=dict(zip(prefix[::2],prefix[1::2]))
-    need(len(opts)==len(prefix)//2 and set(opts)<={"--label","--disk-mib","--min-free-gib","--request-id"}
+    need(len(opts)==len(prefix)//2 and set(opts)<={"--label","--disk-mib","--min-free-gib","--request-id","--ack"}
          and bool(opts.get("--label")))
+    if "--ack" in opts:need(kind=="unit" and opts["--ack"]=="durable-v1")
     request=opts.get("--request-id")
     if kind=="deploy":
         # Current ordinary deploy has no durable request-id contract.
@@ -232,10 +233,10 @@ def command_for(args, login, view, review):
         return "resource-status",rest
     if verb=="tick":
         need(not rest);return "resource_park.py",["service-tick"]
-    if verb=="reconcile-registration":
+    if verb in ("reconcile-registration","cancel-acceptance"):
         need(len(rest)==1 and legacy.matches(legacy.REQUEST,rest[0]))
         need(not any(rec.request_id==rest[0] for rec in view.registry.records))
-        return "resource_park.py",["reconcile-registration",rest[0]]
+        return "resource_park.py",[verb,rest[0]]
     if verb=="park-status":
         need(not rest);return "resource_park.py",["status"]
     if verb=="telemetry":
@@ -339,19 +340,24 @@ def observe_batch(ids,manager,generation,verify,lock_fd):
     return 0
 
 
-def observe_request(request,manager,generation,verify,lock_fd):
+def observe_request(request,manager,generation,verify,lock_fd,*,durable=False):
     need(legacy.matches(legacy.REQUEST,request))
     verify()
     try:
-        result=run(manager,generation,"resource-status",["--json","--request-id",request],lock_fd,
+        result=run(manager,generation,"resource-status",["--json","--durable-request" if durable else "--request-id",request],lock_fd,
                    capture=True,timeout=10)
     except subprocess.TimeoutExpired:raise ObservationHeld("OBSERVER_TIMEOUT") from None
     if result.returncode!=0:raise ObservationHeld("OBSERVER_UNAVAILABLE")
     try:
         need(type(result.stdout) is bytes and len(result.stdout)<=4096)
         obj=package.strict_json(result.stdout)
-        need(type(obj) is dict and obj["lookup"] in ("MATCH","NOT_FOUND","ARCHIVED"))
+        allowed=("MATCH","NOT_FOUND","ARCHIVED")
+        if durable:
+            need(type(obj) is dict and type(obj.get("schema")) is int and obj.pop("schema")==1)
+            allowed+=("PENDING","CANCELLED")
+        need(type(obj) is dict and obj["lookup"] in allowed)
         output={"lookup":obj["lookup"]}
+        if durable:output["schema"]=1
         if obj["lookup"]=="MATCH":
             need(set(obj)=={"lookup","payload_observation"})
             receipt=obj["payload_observation"]
@@ -367,6 +373,8 @@ def observe_request(request,manager,generation,verify,lock_fd):
 
 
 def observe(args, view, manager, generation, verify,lock_fd):
+    if len(args)==3 and args[:2]==["protected","durable-request"]:
+        return observe_request(args[2],manager,generation,verify,lock_fd,durable=True)
     if len(args)==3 and args[:2]==["protected","request"]:
         return observe_request(args[2],manager,generation,verify,lock_fd)
     if len(args)>=2 and args[0]=="protected" and args[1]=="status-batch":

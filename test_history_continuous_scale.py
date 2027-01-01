@@ -58,7 +58,13 @@ class ContinuousHistoryScale(unittest.TestCase):
         return elapsed
 
     def test_c1_large_authenticated_identity_lookup_no_full_history_reads(self):
-        for count,hot_count in ((1000,0),(10000,32),(10000,64)):
+        self.check_scale(((1000,0),(10000,32),(10000,64)))
+
+    def test_quick_synthetic_history(self):
+        self.check_scale(((128,32),(200,32)))
+
+    def check_scale(self,cases):
+        for count,hot_count in cases:
             with self.subTest(count=count,hot=hot_count):
                 f,store,index,anchor,witness,terminal,hot=self.create(count,hot_count)
                 _,root=store.runtime_root();runtime=root["runtime"]

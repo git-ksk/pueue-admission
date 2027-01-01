@@ -130,7 +130,7 @@ class SnapshotTests(unittest.TestCase):
 
     def transport(self):
         t=object.__new__(delivery.NativeDelivery)
-        t.rt=Mock();t.endpoint=Mock();t.provider=self.p;t.scope=self.scope
+        t.rt=Mock();t.endpoint=Mock(fresh_intent=None);t.provider=self.p;t.scope=self.scope
         t._identity_pin=self.p.ident;t._dispatch_custody=None;t.permit=None
         t.native=Mock(return_value=(self.native,{}));t.raw=Mock(return_value={})
         t.lane=Mock(return_value=Mock())

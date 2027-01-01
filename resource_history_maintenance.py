@@ -161,6 +161,8 @@ def _manager_selection(t,now):
         authority();witness,root=h.read_root()
         policy,_=_read_policy(h,root)
         if policy is None or not policy["enabled"]:return None,"DISABLED",root,policy
+        import resource_intake
+        if resource_intake.read(t) is not None:return None,"BUSY",root,policy
         if t.rt.lease_names():return None,"BUSY",root,policy
         hi._need(not t.rt.exists_strict(park.REGISTRATION) and not park.journal_exists() and not t.rt.exists_strict(park.FREEZE))
         t.rt.check_emergency()
@@ -285,7 +287,7 @@ def actor_identity(t,values):
                        and "resource-history-maintenance" in manifest["files"])
     label="com.pueue-admission.history-maintenance."+t.endpoint.queue
     hi._need(hi._hex(t.endpoint.queue,hi._HEX32))
-    value={"Label":label,"ProgramArguments":[str(generation/"resource-history-maintenance"),"tick"],
+    value={"Label":label,"ProgramArguments":[str(generation/"resource-history-maintenance"),"batch"],
            "EnvironmentVariables":{"HOME":str(t.rt.H),"PATH":"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C"},
            "StartInterval":values["interval"],"RunAtLoad":False,"ProcessType":"Background","LowPriorityIO":True,
            "StandardOutPath":"/dev/null","StandardErrorPath":"/dev/null"}
@@ -322,18 +324,34 @@ class SafeStartDeferred(RuntimeError):
     pass
 
 
-def tick(t):
+def batch(t):
+    """One shared start budget. Reacquire all locks and reselect for each action."""
+    deadline=time.monotonic()+SAFE_START_SECONDS
+    results=[]
+    for _ in range(4):
+        if deadline-time.monotonic()<=CLEANUP_RESERVE_SECONDS:
+            break
+        result=tick(t,deadline=deadline)
+        results.append(result)
+        if result not in ("ARCHIVED","REMOVED"):
+            break
+    return results
+
+
+def tick(t,*,deadline=None):
     import resource_history_retirement as archive
     import resource_history_remove as remove
-    h=t.history_runtime;started=time.monotonic()
-    deadline=started+SAFE_START_SECONDS
+    h=t.history_runtime
+    if deadline is None:deadline=time.monotonic()+SAFE_START_SECONDS
     def before_mutation():
         # Do not start a durable transaction if the provisional cleanup
         # reserve has already elapsed. Once a journal is published, NEVER
         # alarm/cancel an atomic write or native/fsync completion on time.
         if deadline-time.monotonic()<CLEANUP_RESERVE_SECONDS:
             raise SafeStartDeferred("history maintenance safe-start budget")
-        hi._need(verify_actor() and _read_policy(h,root)==(policy,policy_pin))
+        import resource_intake
+        hi._need(verify_actor() and _read_policy(h,root)==(policy,policy_pin)
+                 and resource_intake.read(t) is None)
         return True
     with _actor_lock(t) as verify_actor:
         now=time.time()

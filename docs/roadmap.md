@@ -45,15 +45,20 @@ v0.1.6 only. The final artifact has no 128-row latency measurement.
 
 ## v0.1.7 — Intake and recovery architecture
 
-Start with the [proposed caller contract, state machine and acceptance tests](design/intake-recovery-v017.md).
-First pin existing behavior and benchmark it, then prove durable acceptance
-without native writes. Enable asynchronous registration only in an isolated
-prototype after the store survives interruption. Maintain numeric IDs for
-existing clients. Do not change the default route in this phase.
+The first implementation of the [handoff design](design/intake-recovery-v017.md)
+is an explicit [unit-only prototype](operator.md#durable-unit-receipts).
+It preserves the default numeric contract and the existing timer. It uses
+one encrypted file under the start gate to commit the payload, claim and
+cancellation identities together. With only one pending slot there is no
+queue ordering or database contention to optimize inside the slot. The
+dispatcher revalidates authority and resource eligibility. Scheduled
+retirement has a bounded batch with fresh selection per action.
 
-Keep submissions responsive as history grows and other agents compete for
-resources. Pueue remains the authoritative queue. Start with keyed work and
-preserve deploy authorization, resource exclusion and existing direct routes.
+Remaining work before broader adoption includes multiple independent slots,
+a SQLite comparison, notification-driven wakeups, fairness under sustained
+load, same-installation upgrades and end-to-end contention and 10,000-record
+measurements. These are design targets. No default asynchronous cutover or
+general deployment authorization is part of v0.1.7.
 
 ### Responsibilities to prototype
 

@@ -97,7 +97,7 @@ def exercise(f,prior,a):
     candidate=["--artifact",a.artifact,"--artifact-sha256",a.sha256,"--revision",a.revision]
     def command(prefix,action,target,extra,expected=0):
         return f.run([*prefix,action,"--target",str(target),"--confirm-offline",*extra],env=env,expected=expected)
-    command(previous,"install",old,source)
+    command(previous,"initialize",old,[*source,"--confirm-instance",str(old)])
     prior.normal.mkdir(mode=0o700)
     (prior.root/"producer-tmp").mkdir(mode=0o700)
     (prior.root/"work-private").mkdir(mode=0o700)
@@ -138,7 +138,7 @@ def exercise(f,prior,a):
     need(inventory(old)==immutable)
     # Offline rollback selects the untouched old instance, never imports
     # its registry or keys into the new one.
-    need(b"0.1.5" in command(previous,"doctor",old,[]))
+    need(b"0.1.6" in command(previous,"doctor",old,[]))
     need(inventory(old)==immutable)
     # Select only the original isolated manager. Verify its endpoint and
     # exact native history before updating the supervised daemon PID.

@@ -132,6 +132,23 @@ elif sys.argv[1:2]==["deploy"]:
                     self.assertEqual(observed["receipt"]["native_state"],"Stashed")
                 else:self.assertEqual(json.loads(out),value)
 
+    def test_versioned_durable_observation_is_explicit_and_strict(self):
+        key="never-echo-request"
+        for value,expected in (({"schema":1,"lookup":"PENDING"},0),
+                               ({"schema":1,"lookup":"CANCELLED"},0),
+                               ({"schema":True,"lookup":"PENDING"},75),
+                               ({"schema":1,"lookup":"PENDING","task_id":"1"},75),
+                               ({"schema":1,"lookup":"CANCELLED","detail":key},75),
+                               ({"lookup":"NOT_FOUND"},75)):
+            child=subprocess.CompletedProcess([],0,json.dumps(value).encode(),b"")
+            with patch.object(route,"run",return_value=child) as call:
+                code,out,err=self.call("observe","protected","durable-request",key)
+                self.assertEqual(code,expected)
+                self.assertNotIn(key,out+err)
+                self.assertEqual(call.call_args.args[2:4],("resource-status",["--json","--durable-request",key]))
+                if expected:self.assertFalse(out)
+                else:self.assertEqual(json.loads(out),value)
+
     def test_clean_selection_binds_exact_generation_and_empty_genesis(self):
         import resource_history_runtime as hr
         marker=self.activation.parent/hr.MARKER

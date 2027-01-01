@@ -294,7 +294,7 @@ and restore approved producers.
 
 ## Upgrade, rollback and removal of historical flat installations
 
-For v0.1.6 use the [clean installation and offline rollback procedure](protected-setup.md). The historical commands below cannot update a protected installation.
+For v0.1.7 use the [clean installation and offline rollback procedure](protected-setup.md). The historical commands below cannot update a protected installation.
 
 A protected activation marker/root or related protected history fences package upgrade, rollback and uninstall. Do not remove the marker/root, restore old state or deploy an older reader to work around HOLD. Compatible protected transitions remain a separate approval/implementation gate. The commands below describe the existing raw-only drained namespace lifecycle.
 
@@ -560,3 +560,62 @@ existing isolated state boundary; migration/rollback must retain it
 untouched (retention design is a separate issue). Do not manually copy a
 result between native task identities or generations. This is an isolated acceptance step for #40,
 not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
+
+## Durable unit receipts
+
+This opt-in prototype requires a fresh v0.1.7 private installation with
+`--enable-dispatch` and a working dispatcher. Use the default numeric route
+if a caller expects a task ID or the installation must serve concurrent
+producers. Verify the timer before opting in. An acceptance just after a
+periodic tick can wait the full interval before registration.
+
+Standalone example from a dedicated working directory using a new stable
+non-secret key for one request:
+
+```sh
+bin="$private_target/.local/bin"
+HOME="$private_target" "$bin/resource-submit" unit --request-id example-001 --ack durable-v1 --label smoke -- /usr/bin/true
+HOME="$private_target" "$bin/resource-status" --json --durable-request example-001
+```
+
+For a selected host use the same submission options through the existing
+facade. Observe the original deployment with
+`resource-migration-route observe protected durable-request example-001`.
+Do not use both examples to submit the same work.
+
+* A new submission returns `{"schema":1,"state":"PENDING"}` after durable
+  publication. A verified existing active registration returns MATCH
+  with a string `task_id`. Neither establishes execution success.
+* The versioned observer returns `schema` 1 and `lookup` PENDING, MATCH,
+  ARCHIVED, CANCELLED or NOT_FOUND. MATCH includes `payload_observation`
+  on the standalone path and `receipt` on the selected host. Check the
+  wrapper, actual exit code and cleanup separately. Old observers hold
+  on pending or cancelled keys. A timeout or exit 75 requires inspection.
+  Never replay based on a miss, a lost response or an uncertain attempt.
+* The single pending slot reserves space conservatively by holding **all
+  new registrations**, including deploy, and pausing retirement. Existing
+  receipts remain readable. Keep the original working directory available.
+  If it disappears before registration, the dispatcher reports
+  `pending-cwd` on an otherwise idle tick. Existing parked work can proceed.
+* With pending work, one service invocation can include a registration
+  pass (20-second producer budget) followed by a separate dispatch pass
+  (eight-second budget). Allow for both plus lock waits and startup.
+  Registration alone cannot release a worker.
+* To withdraw a proven unattempted request, use
+  `HOME="$private_target" python3 -B "$bin/resource_park.py" cancel-acceptance example-001`
+  or the selected `resource-migration-route cancel-acceptance example-001`.
+  Verify CANCELLED. The key remains retired. After 128 cancellations this
+  installation refuses new deferred requests. Numeric submissions with
+  other keys remain available. Never reset the slot.
+* An interruption before the attempt grant can leave a matching preparation
+  journal. The next tick can retire just that unattempted intent. A fully
+  committed binding can be rediscovered without issuing another add.
+  When the attempt is uncertain, freeze intake, retain the original encrypted
+  slot, keys, journal and queue, and use the existing registration recovery
+  procedure only with exact matching evidence. Missing or conflicting
+  evidence requires operator investigation and can block the installation
+  indefinitely. Do not delete files or change IDs to bypass a hold.
+
+The file `.local/state/resource-intake-v1.bin` is required even when empty.
+It contains authenticated encrypted data. Preserve it with its own private
+installation. No protection against coordinated same-owner rollback is claimed.

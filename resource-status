@@ -312,15 +312,16 @@ def batch_payload_observations(ids):
  return {'schema_version':1,'observed_at':observed_at,'consistency':BATCH_CONSISTENCY,
          'payload_observations':receipts}
 
-def request_observation(request):
+def request_observation(request,*,durable=False):
  if not rt.INSTALLED:raise ValueError("installed observer required")
  rt.activate_protected_fixture_observer()
  deadline=time.monotonic()+STATUS_OBSERVATION_SECONDS
  _status_alarm_owner()
  with task_observation_gate() as gate:
   with status_observation_budget(deadline):
-   result,ident,state=rt.SOURCE_DELIVERY.observe_request(gate,deadline,request)
+   result,ident,state=rt.SOURCE_DELIVERY.observe_request(gate,deadline,request,**({"durable":True} if durable else {}))
    value={"lookup":result}
+   if durable:value["schema"]=1
    if ident is not None:
     receipt=payload_observation(state,ident,index=payload_identity_index(state))
     if receipt["pueue_state"] is None:raise ValueError("unverified receipt")
@@ -329,10 +330,10 @@ def request_observation(request):
  return value
 
 def main():
- if sys.argv[1:3]==["--json","--request-id"]:
+ if sys.argv[1:3] in (["--json","--request-id"],["--json","--durable-request"]):
   try:
    if len(sys.argv)!=4:raise ValueError()
-   data=request_observation(sys.argv[3])
+   data=request_observation(sys.argv[3],durable=sys.argv[2]=="--durable-request")
   except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError,RecursionError,RuntimeError,OverflowError,subprocess.SubprocessError,rt.Deferred,_StatusExpired):
    print("HOLD: request observation unavailable",file=sys.stderr);return 75
   print(json.dumps(data,separators=(",",":")));return 0

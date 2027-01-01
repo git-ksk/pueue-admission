@@ -11,6 +11,7 @@ def main():
     commands=parser.add_subparsers(dest="action",required=True)
     commands.add_parser("status")
     commands.add_parser("tick")
+    commands.add_parser("batch")
     enable=commands.add_parser("enable");enable.add_argument("--confirm-retirement",required=True,action="store_true")
     for name,value in maintenance.DEFAULT.items():enable.add_argument("--"+name.replace("_","-"),type=int,default=value)
     disable=commands.add_parser("disable");disable.add_argument("--confirm-retirement",required=True,action="store_true")
@@ -25,6 +26,8 @@ def main():
             with rt.observation_gate():
                 with rt.observation_budget(deadline):value=maintenance.status(t)
             print(json.dumps(value,separators=(",",":")))
+        elif args.action=="batch":
+            print("HISTORY "+" ".join(maintenance.batch(t)))
         elif args.action=="tick":
             result=maintenance.tick(t)
             print("HISTORY "+result)
@@ -36,7 +39,7 @@ def main():
         return 0
     except (rt.LockBusy,rt.ObservationExpired):
         print("HISTORY BUSY: no action")
-        return 75 if args.action!="tick" else 0
+        return 75 if args.action not in ("tick","batch") else 0
     except (OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,OverflowError,rt.Deferred):
         print("HISTORY HOLD: preserve existing evidence; no automatic replay",file=sys.stderr)
         return 75

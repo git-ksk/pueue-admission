@@ -162,6 +162,7 @@ def main(_opaque=None):
     ap.add_argument('--fixture-protected',action='store_true',help=argparse.SUPPRESS)
     ap.add_argument('--protected-route',help=argparse.SUPPRESS)
     ap.add_argument('--parked',choices=['v2']);ap.add_argument('--request-id');ap.add_argument('--review-profile',choices=[ad.REVIEW_PROFILE])
+    ap.add_argument('--ack',choices=['durable-v1'],help='opt in to durable keyed unit receipt')
     ap.add_argument('--cloud-run-secret-refs',action='store_true',
                     help='deploy only: use owner-only Cloud Run Secret Manager reference manifest')
     ap.add_argument('--payload-home',action='append',help='protected ordinary submission only: explicitly preserve the registered login HOME for the payload')
@@ -173,6 +174,10 @@ def main(_opaque=None):
     if any(x.startswith('--cloud-run-secret-refs=') for x in argv[:split]):
         return block('Cloud Run reference option takes no inline value')
     a=ap.parse_args(argv[:split]); cmd=argv[split+1:]
+    if a.ack and (not rt.INSTALLED or _opaque is not None or a.kind!='unit' or not a.request_id
+                  or argv[:split].count('--ack')!=1 or a.review_profile or a.cloud_run_secret_refs
+                  or a.protected_worker or a.fixture_protected or a.fixture_opaque):
+        return block('durable acknowledgement requires a protected keyed unit')
     if a.payload_home is not None:
         if len(a.payload_home)!=1 or argv[:split].count('--payload-home')!=1:
             return block('invalid protected payload HOME option')
@@ -232,6 +237,7 @@ def main(_opaque=None):
                 return block('invalid protected route')
             disk=a.disk_mib if a.disk_mib is not None else ad.DEFAULT_DISK[a.kind]
             floor=a.min_free_gib if a.min_free_gib is not None else ad.DEFAULT_FLOOR[a.kind]
+            if a.ack:transport.durable_ack=True
             if a.payload_home is not None:
                 return transport.submit(a.kind,a.label,cmd,disk,float(floor),a.request_id,a.review_profile or "",
                                         a.cloud_run_secret_refs,env=transport.payload_environment(False,payload_home=a.payload_home),

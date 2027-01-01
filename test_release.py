@@ -344,7 +344,7 @@ class Release(unittest.TestCase):
                   "resource_compatible_upgrade.py","resource_registration_recovery.py",
                   "resource_history_index.py","resource_history_lookup.py","resource_history_cold.py",
                   "resource_history_runtime.py","resource_history_projection.py","resource_history_retirement.py",
-                  "resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py"}
+                  "resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py","resource_intake.py"}
         self.assertTrue(required<=set(pkg.SOURCE_FILES))
         self.assertFalse(any(n.startswith("native/") or n=="resource_keychain.py" for n in pkg.SOURCE_FILES))
         sources={n:("synthetic "+n).encode() for n in pkg.SOURCE_FILES}
@@ -389,7 +389,7 @@ class Release(unittest.TestCase):
                                         "resource_compatible_upgrade.py","resource_registration_recovery.py","resource_history_index.py",
                                         "resource_history_lookup.py","resource_history_cold.py","resource_history_runtime.py",
                                         "resource_history_projection.py","resource_history_retirement.py",
-                  "resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py"})
+                  "resource-history-maintenance","resource_history_maintenance.py","resource_history_remove.py","resource_intake.py"})
             self.assertFalse(additions.intersection(old_result))
             migrated={n:sources[n] for n in pkg.PREVIOUS_ROUTE_SOURCE_FILES}
             migrated_meta={**metadata,"version":pkg.LEGACY_VERSION,"source":pkg.source_record(migrated)}
@@ -418,7 +418,8 @@ class Release(unittest.TestCase):
             for wrong in (archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.VERSION})}),
                           archive({**migrated_entries,"package.json":pkg.canonical({**migrated_meta,"version":pkg.PREVIOUS_VERSION})}),
                           archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.LEGACY_VERSION})}),
-                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"0.1.7"})})):
+                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":pkg.HISTORY_VERSION})}),
+                          archive({**entries,"package.json":pkg.canonical({**metadata,"version":"0.1.8"})})):
                 with self.assertRaises(ValueError):pkg.parse_artifact(wrong,pkg.digest(wrong),revision)
             # Even a self-consistent manifest may not authorize a partially
             # shipped migration capability, including a maintenance-only or

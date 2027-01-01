@@ -839,7 +839,7 @@ class NativeDelivery:
                 return state,fingerprint,cold
         return state,fingerprint
 
-    def observe_request(self,gate,deadline,request):
+    def observe_request(self,gate,deadline,request,*,durable=False):
         """Read-only correlation. Never constructs a submission or invokes recovery."""
         import resource_park as park
         from resource_history_runtime import _record
@@ -854,6 +854,8 @@ class NativeDelivery:
             if any(r["phase"]=="dispatching" for r in records.values()):raise reject()
             lane=self.lane()
             alias=lane.request_alias(request.encode("ascii"))
+            import resource_intake
+            pending,cancelled=resource_intake.observed(self,gate)
             witness=h.index.current()
             check()
             evidence={"rows":{}}
@@ -866,7 +868,15 @@ class NativeDelivery:
             if entry is None:
                 if matches or targets:raise reject()
                 result="NOT_FOUND"
+                if alias in cancelled:
+                    if not durable:raise reject()
+                    result="CANCELLED"
+                if pending and pending.context.request_alias==alias:
+                    if not durable or pending.phase!="ACCEPTED":raise reject()
+                    result="PENDING"
             else:
+                if alias in cancelled:raise reject()
+                if pending and pending.context.request_alias==alias:raise reject()
                 record=h.index.resolve_alias(alias,entry["contract"]).record
                 if record is None:raise reject()
                 if record["state"]=="ARCHIVED":
@@ -1260,6 +1270,9 @@ class NativeDelivery:
         store=PrivateRecords(self.manager_root)
         if self.history_runtime is not None:
             if ctx.route!="park":self.require_commit_budget()
+            if getattr(self,"_deferred_registration",None) is not None:
+                import resource_intake
+                resource_intake.begin_reservation(self,token,ctx)
             self.history_runtime.reserve(lane,token,ctx)
         # Independent state witness precedes envelope reservation/native add.
         # Lost/partial publication on either side is a permanent HOLD.
@@ -1529,6 +1542,10 @@ class NativeDelivery:
     def submit(self,kind,label,cmd,disk,floor,request_id=None,review_profile="",cloud_refs=False,
                *,env,parallel_options=(),allow_legacy_lookup=True):
         import resource_park as park
+        import resource_intake
+        durable=getattr(self,"durable_ack",False)
+        if durable and (kind!="unit" or not request_id or not resource_intake.enabled(self)
+                        or self.history_runtime is None):raise reject()
         cwd=Path.cwd().resolve()
         if cwd in (Path("/"),self.rt.H) or not label:raise reject()
         route=("parallel" if kind=="parallel" else "park" if request_id is not None
@@ -1544,6 +1561,8 @@ class NativeDelivery:
         with self.intake_diagnostics(),self.rt.Gate(wait=30) as gate,park.tick_budget(seconds=PROTECTED_INTAKE_BUDGET_SECONDS),self.intake_observation_scope(gate):
             self.intake_stage("initial-snapshot")
             self.rt.ensure_current_config()
+            pending,cancelled=resource_intake.snapshot(self)
+            if pending and route!="park":raise reject()
             if (route in _SCOPED_INTAKE_ROUTES and (os.path.lexists(self.history/".identity-v4")
                     or os.path.lexists(self.manager_root/_MANAGER_IDENTITY))):
                 # Never scope the first-time identity publication. Existing
@@ -1571,6 +1590,7 @@ class NativeDelivery:
                 records=park.read()
                 old=park.request_outcome(request_id,kind,label,disk,float(floor),cmd,cwd,snap,records)
             if old is not None:
+                if durable:raise reject()
                 # Legacy raw request receipts have no authenticated payload
                 # HOME. Explicit separation never fabricates equality or
                 # re-registers an existing raw task under another identity.
@@ -1587,12 +1607,19 @@ class NativeDelivery:
                                 cloud_ref_digest=ref,primary_binding=primary,child_binding=child)
                 self.payload=payload
                 self.validate_payload(payload,self.ctx)
+                if self.ctx.request_alias in cancelled:raise reject()
                 if route=="park":
                     if self.history_runtime is not None:
                         if self.rt.exists_strict(park.REGISTRATION):raise reject()
                         from resource_history_lookup import DecisionKind
                         with self._intake_read_lane() as lane:
                             decision,self.ctx=self.history_runtime.decide_request(gate,lane,self.ctx)
+                        if pending and pending.context.request_alias==self.ctx.request_alias:
+                            if (not durable or pending.phase!="ACCEPTED" or pending.context!=self.ctx
+                                    or pending.payload!=payload or decision.kind is not DecisionKind.VERIFIED_MISS):
+                                raise reject()
+                            resource_intake.confirm(self,gate,pending)
+                            return self.durable_receipt()
                         if decision.kind is DecisionKind.HOT_EXISTING:
                             ident=decision.existing.binding.task_id
                         elif decision.kind is DecisionKind.ARCHIVED:
@@ -1604,13 +1631,22 @@ class NativeDelivery:
                                          separators=(",",":")),file=sys.stderr,flush=True)
                             return 75
                         elif decision.kind is DecisionKind.VERIFIED_MISS:
+                            if pending:raise reject()
                             ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)
+                            if durable and ident is resource_intake.PENDING:return self.durable_receipt()
                         else:raise reject()
                     else:ident=park.auto_intake(kind,label,disk,float(floor),cmd,cwd,snap,request_id=self.ctx.request_alias)
                     if ident is None:raise reject()
                 else:
                     bind=self.add(token,self.ctx,payload);self.release(bind,self.ctx);ident=bind.task_id
-        return self.return_id(ident)
+        return self.durable_receipt(ident) if durable else self.return_id(ident)
+
+    @staticmethod
+    def durable_receipt(ident=None):
+        value={"schema":1,"state":"PENDING" if ident is None else "MATCH"}
+        if ident is not None:value["task_id"]=ident
+        print(json.dumps(value,separators=(",",":")),flush=True)
+        return 0
 
     @staticmethod
     def return_id(ident):

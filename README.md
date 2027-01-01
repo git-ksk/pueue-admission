@@ -2,9 +2,9 @@
 
 Resource-aware admission control for local development and coding agents, built on [Pueue](https://github.com/Nukesor/pueue).
 
-**v0.1.6 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
+**v0.1.7 · isolated installations only.** Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for publication status, verified artifacts and checksums. See the [operator guide](docs/operator.md) and [protected setup](docs/protected-setup.md) for prerequisites, explicit owner activation, recovery and removal. Never install over a shared queue.
 
-v0.1.6 bounds active authenticated history reads and adds automatic terminal archive and pruning for eligible records (#45, #53). **It is a breaking change that requires a clean install**; history from v0.1.5 or earlier is not migrated. Use the [clean installation procedure](docs/protected-setup.md) and see the [release evidence](docs/releasing.md#v016-clean-install-release-evidence). Isolated acceptance and publication do not update an existing Mac installation.
+v0.1.7 adds [opt-in durable unit receipts](docs/operator.md#durable-unit-receipts) and bounded maintenance batches. Existing keyed submissions still return a numeric Pueue ID. The experimental route can acknowledge one encrypted request before Pueue registration. A pending request can delay other submissions. **Use a [clean installation](docs/protected-setup.md) with an empty private queue.** Prior state and request IDs do not transfer.
 
 ## Architecture
 
@@ -22,7 +22,7 @@ to check the original request without submitting work again.
 
 Use positional submission with `--request-id` for durable non-deploy work. A periodic dispatcher releases eligible stashes after conflict and recovery checks. Unkeyed compatibility submissions and separately authorized deploys use direct registration. Post-enqueue resource changes can still cause worker-slot waiting. Uncertain execution requires reconciliation. Actual payload exit is observed separately from native wrapper and cleanup results. A protected v2 request can explicitly opt into a directly owned sidecar using the [owned helper contract](docs/supervision-recovery.md#explicit-owned-helper); only its directly owned child is automatically terminated and reaped. Arbitrary detached grandchildren remain HOLD.
 
-See the [release roadmap](docs/roadmap.md), [v0.1.6 release evidence](docs/releasing.md#v016-clean-install-release-evidence), [releases](https://github.com/git-ksk/pueue-admission/releases), and [milestones](https://github.com/git-ksk/pueue-admission/milestones).
+See the [release roadmap](docs/roadmap.md), [v0.1.7 verification](docs/releasing.md#v017-verification), [releases](https://github.com/git-ksk/pueue-admission/releases), and [milestones](https://github.com/git-ksk/pueue-admission/milestones).
 
 ## Development and CI
 
