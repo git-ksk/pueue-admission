@@ -583,9 +583,12 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(park.read()[ident]["phase"],"dispatching")
         release=self.history/(token+".release")
         proof=release.stat().st_ino,release.read_bytes()
+        registry=self.registry_bytes()
         for _ in range(2):
             self.fresh_transport()
-            self.service()
+            self.assertEqual(self.service(),("","DISPATCH WAIT authority-hold"))
+            self.assertEqual(park.read()[ident]["phase"],"dispatching")
+            self.assertEqual(self.registry_bytes(),registry)
             self.assertEqual(calls,[ident])
             self.assertNotIn("add",self.calls)
             self.assertEqual(self.enqueued,[ident] if effect else [])

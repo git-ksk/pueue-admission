@@ -677,6 +677,7 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
                 need(not err and json.loads(out)==pending)
                 accepted.setdefault(name,time.monotonic())
             return directory
+        self.local("resource-history-maintenance",["enable","--confirm-retirement"])
         head=queue_claim(pending_keys[0])
         head.rmdir()
         for name in pending_keys[1:]:queue_claim(name)
@@ -684,12 +685,14 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         prior=self.rows(),slot.read_bytes()
         queue_claim(pending_keys[2])
         queue_claim("overflow",75)
-        self.local("resource-submit",["deploy","--label","blocked-deploy","--","/usr/bin/true"],
+        out,err=self.local("resource-submit",["deploy","--label","blocked-deploy","--","/usr/bin/true"],
                    cwd=other_work,expected=75)
+        need(not out and b"INTAKE HOLD stage=initial-snapshot" in err.splitlines())
+        out,err=self.local("resource-history-maintenance",["tick"])
+        need(not err and out.strip()==b"HISTORY PENDING_RESERVATION")
         need((self.rows(),slot.read_bytes())==prior)
-        head.mkdir(mode=0o700)
         waits=[]
-        for remaining,name in enumerate(pending_keys):
+        def advance(name,left):
             previous=set(self.rows())
             out,err=self.local("resource_park.py",["service-tick"])
             created=set(self.rows())-previous
@@ -699,10 +702,16 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
             self.terminal(task,name)
             start=int((self.root/("work-"+name)/"start-ns").read_text())/1e9
             waits.append(round(start-accepted[name],6))
-            backlog(3-remaining)
+            backlog(left)
+        advance(pending_keys[1],3)
+        queue_claim("late-arrival")
+        backlog(4)
+        head.mkdir(mode=0o700)
+        remaining=[pending_keys[0],*pending_keys[2:],"late-arrival"]
+        for index,name in enumerate(remaining):advance(name,3-index)
         need(min(waits)>0 and all((self.root/("work-"+name)/"executions").read_bytes()==b"run\n"
-             for name in pending_keys))
-        print(json.dumps(dict(restored_order=True,claims=4,maximum_ack_to_start=max(waits))),flush=True)
+             for name in accepted))
+        print(json.dumps(dict(restored_order=True,bypasses=1,claims=len(accepted),maximum_ack_to_start=max(waits))),flush=True)
         before=self.rows(),slot.read_bytes(),self.receipt(ident)
         self.local("resource_park.py",["freeze"])
         submit(["unit","--ack","durable-v1","--request-id","frozen-new",*extra[3:]],75)
