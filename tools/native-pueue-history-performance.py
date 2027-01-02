@@ -49,7 +49,7 @@ def numeric_ack(out,err):
     return out[:-1].decode("ascii")
 
 
-PROFILE_STAGES=("intake-start","submission-gate","preparation-deadline","initial-snapshot","context","precommit-budget","registration-journal","pre-add-snapshot",
+PROFILE_STAGES=("intake-start","reserved-pressure","submission-gate","preparation-deadline","initial-snapshot","context","precommit-budget","registration-journal","pre-add-snapshot",
                 "reservation","native-add","native-bind","post-bind-snapshot","registry-commit",
                 "index-commit","commit-confirmation","journal-retire")
 PROFILE_OPERATIONS=("activation_wait","activation_hold","submission_wait","submission_hold","producer_budget","unfinished_direct","release","native","verify_hot","hot_pairs","_partition")
@@ -660,7 +660,7 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
             work.mkdir(mode=0o700)
             out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",key,
                 "--label","pressure","--",PY,"-I","-B","-c",START_PROBE],cwd=work,expected=expected)
-            if expected:need(not out)
+            if expected:need(not out and b"INTAKE HOLD stage=reserved-pressure" in err.splitlines())
             else:need(not err and json.loads(out)=={"schema":1,"state":"PENDING"})
             return work
         def finish(key):
@@ -685,7 +685,12 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
             before=self.rows()
             report=status()
             need(report["hot"]==111 and report["reserved_pressure"] and report["pending_claims"]==1)
-            submit(action+"-denied",75)
+            slot=self.state/"resource-intake-v2.bin"
+            prior=slot.read_bytes()
+            denied=action+"-denied"
+            submit(denied,75)
+            need(slot.read_bytes()==prior and status()["pending_claims"]==1)
+            need(json.loads(self.local("resource-status",["--json","--durable-request",denied])[0])["lookup"]=="NOT_FOUND")
             need(history("tick")==b"HISTORY PENDING_RESERVATION" and self.rows()==before)
             need(json.loads(self.local("resource-status",["--json","--durable-request",missing])[0])["lookup"]=="PENDING")
             if action=="restore":
@@ -1125,7 +1130,7 @@ def measure(a,save):
             # without VERIFIED is unknown, even if the native job finished.
             folder=a.cache_dir or root.parent
             need(not folder.resolve().is_relative_to(root.resolve()))
-            f.trial_path=folder/("trials-"+a.dataset_sha256+".jsonl")
+            f.trial_path=folder/("trials-"+a.dataset_sha256+"-"+os.urandom(8).hex()+".jsonl")
             exclusive_file(f.trial_path,canonical(dict(schema=1,candidate=a.revision,artifact=a.sha256,
                 dataset=a.dataset_sha256,rows=count,repetitions=a.repeat_headroom or 1))+b"\n")
             sync_dir(folder)

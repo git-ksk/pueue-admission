@@ -125,7 +125,7 @@ checks with one active row exclude process startup and native transport.
 ### Evidence and interrupted runs
 
 Numeric repeats and durable measurements create an owner-private
-`trials-<digest>.jsonl` beside the cache receipt or beside the dataset for
+`trials-<digest>-<nonce>.jsonl` beside the cache receipt or beside the dataset for
 explicit reuse. Keep the file private. Each STARTED event must have a
 matching VERIFIED result. A missing or truncated completion leaves the effect
 unknown. Preserve the evidence and consumed receipt. Never replace a failed

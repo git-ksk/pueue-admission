@@ -361,6 +361,16 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         self.assertEqual(len(seen),2)
         self.unchanged(self.before)
 
+    def test_missing_index_diagnostic_does_not_rebuild(self):
+        before=self.capture()
+        self.index.unlink()
+        with rt.observation_gate() as gate:
+            result=park.recovery_status(self.transport,gate)
+        self.assertEqual(result["phase"],"REGISTRY_UNVERIFIED")
+        self.assertFalse(self.index.exists())
+        self.assertEqual(self.queue,before["queue"])
+        self.assertEqual(self.calls.count("add"),before["add"])
+
     def test_registry_published_but_index_missing_is_diagnostic_only(self):
         write=rt.write_lease
         def interrupted(path,*args,**kwargs):

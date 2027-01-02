@@ -1130,7 +1130,7 @@ def recovery_status(transport,gate):
  if gate.fd is None:raise rt.Deferred("missing observation gate")
  pins=journals()
  try:records,witness=_dispatch_registry(leases=False)
- except rt.Deferred:
+ except (rt.Deferred,FileNotFoundError):
   if journals()!=pins or gate.fd is None:raise rt.Deferred("recovery evidence changed")
   return {"schema":1,"phase":"REGISTRY_UNVERIFIED","dispatching":None,
           "registration_journal":any(pins),"oldest_registration_age_seconds":None,

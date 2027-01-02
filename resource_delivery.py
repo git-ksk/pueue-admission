@@ -286,7 +286,7 @@ class NativeDelivery:
 
     def intake_stage(self,stage):
         # Constant, privacy-safe failure diagnostics. No request ID/argv/tokens.
-        if stage not in ("submission-gate","preparation-deadline","pending-capacity","precommit-budget","initial-snapshot","context","registration-journal","pre-add-snapshot",
+        if stage not in ("reserved-pressure","submission-gate","preparation-deadline","pending-capacity","precommit-budget","initial-snapshot","context","registration-journal","pre-add-snapshot",
                          "reservation","native-add","native-bind","post-bind-snapshot",
                          "registry-commit","index-commit","commit-confirmation","journal-retire"):raise reject()
         if getattr(self,"_intake_active",False):

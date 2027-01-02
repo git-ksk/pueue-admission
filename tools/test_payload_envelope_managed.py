@@ -74,6 +74,14 @@ class ManagedTests(unittest.TestCase):
         rebuilt.enter(bound,self.attempt)
         return rebuilt.consume(bound,self.payload,self.attempt)
 
+    def test_continuity_reads_are_bounded_per_scan(self):
+        from unittest.mock import patch
+        for i in range(1,6):
+            self.register(self.context(str(i).encode()),self.binding(str(i)*32,str(i)))
+        with patch.object(self.lane,"_continuity",wraps=self.lane._continuity) as reads:
+            self.assertEqual(len(self.lane.current_projection()),5)
+            self.assertEqual(reads.call_count,3)
+
     def test_nonprojecting_scan_rejects_in_place_drift(self):
         from unittest.mock import patch
         bound=self.register()

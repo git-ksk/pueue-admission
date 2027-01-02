@@ -795,7 +795,11 @@ class RuntimeHistory:
     def check_pending_capacity(self,lane,claims):
         from resource_history_maintenance import check_new_admission
         witness,root,pairs=self.verify_hot(lane)
-        check_new_admission(self,root,count=len(claims))
+        import resource_runtime as rt
+        try:check_new_admission(self,root,count=len(claims))
+        except rt.Deferred:
+            self.transport.intake_stage("reserved-pressure")
+            raise
         self.index.check_reservations(witness,pairs,[(c.token,_record(lane,c.context)) for c in claims])
 
     def check_telemetry_cutoff(self,cold,now):

@@ -678,7 +678,9 @@ class ManagedContext:
         KeyRef(self.identity_key_id,self.identity_key_version).record()
         KeyRef(self.key_id,self.key_version).record()
         if self.identity_key_id==self.key_id: raise reject()
-        return asdict(self)
+        # All fields above are validated immutable scalars. Do not deep
+        # copy each one every time we authenticate a record.
+        return {name:getattr(self,name) for name in ManagedContext.__dataclass_fields__}
 
 
 def decode_managed_context(raw):
@@ -807,10 +809,13 @@ class ManagedLane(EnvelopeLane):
 
     def _validate_scope(self,ctx):
         ctx.record()
+        self._check_scope_identity(ctx)
+        self._continuity()
+
+    def _check_scope_identity(self,ctx):
         if (ctx.owner!=self.scope.owner or ctx.deployment!=self.scope.deployment
                 or KeyRef(ctx.identity_key_id,ctx.identity_key_version)!=self._identity_ref):
             raise reject()
-        self._continuity()
 
     def _commitment(self,ref,key):
         self._identity_current()
@@ -864,6 +869,7 @@ class ManagedLane(EnvelopeLane):
             names=os.listdir(directory)
             seen={};intents={};bounds={};artifacts={};reservations={};bindings={}
             before=self._history_pin(names)
+            self._continuity()
             for name in names:
                 if name==".identity-v4": continue
                 if name.startswith(".generation-"):
@@ -878,7 +884,10 @@ class ManagedLane(EnvelopeLane):
                 elif re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.bound)",name):
                     raw=self._read_record(name,directory=directory)
                     ctx=self.decode_context(raw["context"])
-                    self._validate_scope(ctx)
+                    # decode_context validated all scalar types. Each tag
+                    # checks current custody. Recheck the pinned identity
+                    # file at both ends of this single read-only scan.
+                    self._check_scope_identity(ctx)
                     if name.endswith(".intent"):
                         if (set(raw)!={"schema","token","context"} or type(raw["schema"]) is not int or raw["schema"]!=4
                                 or type(raw["token"]) is not str or not _TOKEN.fullmatch(raw["token"])
@@ -920,13 +929,10 @@ class ManagedLane(EnvelopeLane):
             if proposed_token is not None and proposed_token in set(intents)|set(bounds)|set(artifacts)|set(reservations):
                 raise reject()
             for token,ctx in bounds.items():
-                if token not in intents or _json(ctx.record())!=_json(intents[token].record()) or "sealed" not in artifacts.get(token,()):
+                if token not in intents or ctx!=intents[token] or "sealed" not in artifacts.get(token,()):
                     raise reject()
             if set(artifacts)-set(bounds): raise reject()
-            if project:
-                # No cached records escape this read. The same scan checked
-                # scope, generation, unique intent, reservation and binding.
-                self._continuity()
+            self._continuity()
             if self._history_pin(names)!=before:raise reject()
             if project:
                 return [(token,ctx,bindings.get(token)) for token,ctx in intents.items()]
