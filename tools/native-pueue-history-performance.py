@@ -551,6 +551,14 @@ class HistoryFixture(Fixture):
         backlog(1)
         proof=slot.read_bytes()
         need(all(v not in proof for v in (key.encode(),b"fresh-async-label",b"executions")))
+        self.stage="fixed-maintenance-reservation"
+        (self.root/"maintenance-fixture").write_bytes(b"isolated\n")
+        maintenance_fixture["configure_dummy"](self)
+        def check_reservation():
+            maintenance_fixture["MaintenanceFixture"].command(self,"pending",expected=75)
+            backlog(1)
+            need(not self.rows() and slot.read_bytes()==proof)
+        check_reservation()
         self.stage="durable-restart"
         authority=json.loads((self.q/"worker-authority.json").read_bytes())
         self.stop()
@@ -563,6 +571,7 @@ class HistoryFixture(Fixture):
             need(refused.returncode==1 and b"preserve compatible generation" in refused.stderr
                  and os.readlink(link)==active and slot.read_bytes()==proof)
         self.restore({**authority,"starts":self.starts,"rows":digest(canonical({}))})
+        check_reservation()
         need(lookup("PENDING")=={"schema":1,"lookup":"PENDING"})
         self.local("resource-status",["--json","--request-id",key],expected=75)
         submit(args,75)
