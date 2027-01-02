@@ -106,7 +106,7 @@ class PendingScale(unittest.TestCase):
         before=self.capture()
         # Generation scans, HOT verification, metadata pins and shard reads.
         limits={"new":(8,5,20,4),"duplicate":(6,3,14,1),"changed":(6,3,14,1),
-                "hit":(2,1,5,3),"miss":(2,1,5,1)}
+                "hit":(2,1,5,3),"miss":(2,1,5,1),"cancel":(5,4,12,2)}
         def measured(route,operation):
             with ExitStack() as scope:
                 counters=[]
@@ -118,10 +118,9 @@ class PendingScale(unittest.TestCase):
                 result=operation()
                 reads=tuple(counter.call_count for counter in counters)
                 print("SYNTHETIC_READS",count,route,reads,flush=True)
-                if route in limits:
-                    for actual,limit in zip(reads,limits[route]):
-                        self.assertGreater(actual,0,route)
-                        self.assertLessEqual(actual,limit,route)
+                for actual,limit in zip(reads,limits[route],strict=True):
+                    self.assertGreater(actual,0,route)
+                    self.assertLessEqual(actual,limit,route)
                 return result
         receipt=measured("new",lambda:self.submit("new-unit"))
         self.assertEqual((receipt[0],json.loads(receipt[1]),receipt[2]),(0,{"schema":1,"state":"PENDING"},""))
@@ -141,6 +140,54 @@ class PendingScale(unittest.TestCase):
             self.assertEqual(t.observe_request(gate,time.monotonic()+4,"new-unit",durable=True)[0],"CANCELLED")
         self.assertEqual(self.capture(),before)
 
+        if count>=1000:
+            self.contended_submissions(count)
+            self.assertEqual(self.capture(),before)
+
+    def contended_submissions(self,count):
+        # One real flock collision per new identity. This isolates submission
+        # wait/hold from CLI activation and from the read-counter instrumentation.
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from contextlib import contextmanager
+        import resource_runtime as rt
+        samples=[]
+        lock=rt.lock
+        def holder():
+            with lock(rt.START):
+                ready.set()
+                self.assertTrue(collided.wait(5))
+        @contextmanager
+        def timed(path):
+            nonlocal entered
+            if path!=rt.START:
+                with lock(path) as fd:yield fd
+                return
+            if entered is None:entered=time.monotonic()
+            with ExitStack() as stack:
+                try:fd=stack.enter_context(lock(path))
+                except rt.LockBusy:
+                    collided.set()
+                    raise
+                acquired=time.monotonic()
+                yield fd
+                samples.append((round(acquired-entered,6),round(time.monotonic()-acquired,6)))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for n in range(3):
+                ready,collided=Event(),Event()
+                entered=None
+                future=pool.submit(holder)
+                self.assertTrue(ready.wait(5))
+                with patch.object(rt,"lock",timed):
+                    rc,out,err=self.submit("competing-"+str(n))
+                future.result(timeout=5)
+                self.assertEqual((rc,json.loads(out),err),(0,{"schema":1,"state":"PENDING"},""))
+                with rt.Gate(wait=0):pass
+        self.assertEqual(len(samples),3)
+        self.assertEqual(len(intake.inventory(self.transport)[0]),3)
+        print("SYNTHETIC_CONTENTION",count,"wait_hold_seconds",samples,flush=True)
+
+    def test_reads_medium(self):self.read_profile(1000)
     def test_reads_small(self):self.read_profile(3)
     def test_reads_large(self):self.read_profile(10000)
 
