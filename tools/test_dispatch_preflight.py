@@ -213,6 +213,31 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
         self.assertEqual(self.registry_bytes(),statuses);self.assertEqual(self.enqueued,[])
 
+    def test_compound_after_index_commit_and_controller_contention(self):
+        from pathlib import Path
+        ident,token=self.parked(0,3)
+        self.interrupt_first_dispatch(ident,token)
+        original=Path.unlink
+        def interrupt(path,*args,**kwargs):
+            if path==park.REGISTRATION:raise OSError("interrupted before journal retirement")
+            return original(path,*args,**kwargs)
+        with patch.object(park,"_require_no_dispatch_owner"),patch.object(Path,"unlink",interrupt):
+            with self.assertRaisesRegex(rt.Deferred,"registration uncertain"):
+                self.submit_capacity(self.request)
+        self.assertEqual(park.read()["16"]["phase"],"parked")
+        before=self.journal.read_bytes(),self.index.read_bytes(),self.registry_bytes()
+        with rt.lock(rt.S/"resource-park-controller.lock"):
+            self.assertEqual(self.service(),("","DISPATCH WAIT lock-busy"))
+        for _ in range(2):
+            self.fresh_transport()
+            self.assertEqual(self.service(),("","DISPATCH WAIT compound-recovery-hold"))
+            with rt.observation_gate() as gate:
+                self.assertEqual(park.recovery_status(self.transport,gate)["phase"],"COMPOUND_HOLD")
+            self.assertEqual((self.journal.read_bytes(),self.index.read_bytes(),self.registry_bytes()),before)
+            self.assertEqual(self.calls.count("add"),1)
+            self.assertEqual(self.enqueued,[])
+            self.absent_release(token)
+
     def test_capacity_does_not_block_reconcile_of_an_already_accepted_journal(self):
         from test_registration_recovery import RecoveryTests
         ident,token=self.capacity_fixture(32)

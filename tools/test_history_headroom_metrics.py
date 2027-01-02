@@ -316,6 +316,12 @@ class ReusableHistoryTests(unittest.TestCase):
             with self.subTest(more=more),contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
                 args(required+more)
 
+    def test_retained_rows_are_counted_once(self):
+        p=dict(identities=10000,hot=1,native=3,retained=2,removed=9997)
+        M["verify_population"](p,3)
+        for k in p:
+            with self.assertRaises(RuntimeError):M["verify_population"]({**p,k:p[k]+1},3)
+
     def test_manifest_rejects_format_instance_and_tree_changes_before_start(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory(prefix="pahome-",dir="/tmp") as folder:
@@ -324,13 +330,13 @@ class ReusableHistoryTests(unittest.TestCase):
             a=SimpleNamespace(artifact=binary,sha256=M["digest"](binary.read_bytes()),revision="a"*40)
             state=root/"evidence";state.write_bytes(b"original");state.chmod(0o600)
             pins=M["identity"](f,a)
-            data={**pins,"files":M["tree_digest"](root),"count":128}
+            data={**pins,"files":M["tree_digest"](root),"count":128,"population":M["hot_population"](128)}
             raw=M["canonical"](data);sha=M["digest"](raw)
             seal=root/M["SEAL"];M["exclusive_file"](seal,raw)
             check=M["load_manifest"]
             self.assertEqual(check(f,a,sha),data)
             with self.assertRaises(RuntimeError):check(f,a,"0"*64)
-            for key,bad in (("format","older"),("revision","b"*40),("instance",[]),("count",True)):
+            for key,bad in (("format","older"),("revision","b"*40),("instance",[]),("count",True),("population",M["hot_population"](127)):
                 altered=M["canonical"]({**data,key:bad});seal.write_bytes(altered)
                 with self.assertRaises(RuntimeError):check(f,a,M["digest"](altered))
             seal.write_bytes(raw);state.write_bytes(b"tampered")

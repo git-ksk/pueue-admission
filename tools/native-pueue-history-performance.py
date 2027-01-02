@@ -777,11 +777,11 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         self.stop()
         print(json.dumps({"capacity_restored":3,"executions":12,"native_before_batch":9,"batch":actions}))
 
-    def audit(self,a,count):
+    def audit(self,a,count,*,population=None):
         rows=self.rows()
         need(len(rows)==count and all(row["status"]["Done"]["result"]=="Success" for row in rows.values()))
         value=self.run([PY,"-I","-B","-c",AUDIT,str((self.manager/".local/bin").resolve()),
-                        str(self.normal),str(count),a.sha256,a.revision])
+                        str(self.normal),str(count),a.sha256,a.revision,json.dumps(population or hot_population(count))])
         need(value.strip()==b"VERIFIED" and self.rows()==rows)
         return digest(canonical(rows))
 
@@ -800,12 +800,14 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         exclusive_file(tmp,canonical(data));os.replace(tmp,auth);sync_dir(self.q)
         need(json.loads(auth.read_bytes())==data)
 
-    def seal(self,a,count):
-        rows=self.audit(a,count)
+    def seal(self,a,count,*,population=None):
+        if population is None:population=hot_population(count)
+        verify_population(population,count)
+        rows=self.audit(a,count,population=population)
         authority=json.loads((self.q/"worker-authority.json").read_bytes())
         need(self.child.pid==authority["pid"] and self.client==authority["client"])
         self.stop()
-        manifest={**identity(self,a),"rows":rows,"count":count,"starts":self.starts,
+        manifest={**identity(self,a),"rows":rows,"count":count,"population":population,"starts":self.starts,
                   "pid":authority["pid"],"queue":authority["queue"],"files":tree_digest(self.root)}
         data=canonical(manifest);exclusive_file(self.root/SEAL,data);sync_dir(self.root)
         need(load_manifest(self,a,digest(data))==manifest)
@@ -930,15 +932,34 @@ rt.activate_protected_fixture_observer();t=rt.SOURCE_DELIVERY
 with rt.lock(rt.S/'resource-park-controller.lock') as controller,rt.Gate() as gate:
  rt.check_emergency()
  assert not rt.lease_names() and not park.journal_exists() and not rt.exists_strict(park.REGISTRATION)
- assert t.endpoint.activation['schema']==3 and t.history_runtime.index.audit()==count
+ import json
+ population=json.loads(sys.argv[4])
+ runtime=t.history_runtime.read_root()[1]["runtime"]
+ assert t.endpoint.activation['schema']==3 and t.history_runtime.index.audit()==population["identities"]
+ assert runtime["pair_count"]==population["identities"] and runtime["native_count"]==count
+ assert runtime["hot"]["count"]==population["hot"] and runtime["cold"]["count"]==population["retained"]
+ assert runtime["removed_count"]==population["removed"] and not runtime["aborted_count"] and not runtime["raw"]["count"]
  obs=t.capture_dispatch(gate,controller)
- assert len(obs.state['tasks'])==len(obs.evidence['rows'])==count
+ assert len(obs.evidence["rows"])==population["hot"]
+ if not population["retained"]:assert len(obs.state["tasks"])==count
  park._registration_queue_proof(obs.state,park.read(),obs.fingerprint)
  obs.check()
 print('VERIFIED')
 """
 SEAL="fixture-seal.json"
-FORMAT="fresh-v6-started-1"
+FORMAT="fresh-v6-started-2"
+
+def hot_population(count):
+    return dict(identities=count,hot=count,native=count,retained=0,removed=0)
+
+def verify_population(data,count):
+    # Fresh fixture only. Every HOT identity is bound, retained rows count
+    # towards both native and archived populations, removed ones only once.
+    need(type(data) is dict and set(data)==set(hot_population(count))
+         and all(type(n) is int and n>=0 for n in data.values())
+         and data["hot"]+data["retained"]==data["native"]==count
+         and data["native"]+data["removed"]==data["identities"])
+
 
 def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
@@ -1005,6 +1026,7 @@ def load_manifest(f,a,expected):
     need(raw==canonical(data) and all(data[k]==v for k,v in pins.items())
          and type(data["count"]) is int and 1<=data["count"]<256
          and data["files"]==tree_digest(f.root))
+    verify_population(data.get("population"),data["count"])
     return data
 
 @contextlib.contextmanager
@@ -1123,6 +1145,7 @@ def measure(a,save):
             f.profile_stages=a.profile_stages
         manifest=load_manifest(f,a,a.dataset_sha256)
         count=manifest["count"];need(count+(2*a.repeat_headroom if a.repeat_headroom else 1)<256)
+        need(manifest["population"]==hot_population(count))  # this workflow is the all-HOT comparison
         if a.grow_to:need(count<a.grow_to)
         if a.repeat_headroom:need(count>=128)
         if a.measure_durable or a.repeat_headroom:
@@ -1137,7 +1160,7 @@ def measure(a,save):
         # Consume the receipt before startup. A failed or ambiguous attempt
         # cannot be retried with this token, even after a process crash.
         (root/SEAL).rename(root/("consumed-"+a.dataset_sha256));sync_dir(root)
-        f.restore(manifest);need(f.audit(a,count)==manifest["rows"])
+        f.restore(manifest);need(f.audit(a,count,population=manifest["population"])==manifest["rows"])
         if a.grow_to:
             f.populate(a.grow_to-count,start=count)
             receipt=f.seal(a,a.grow_to)

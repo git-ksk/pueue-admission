@@ -37,6 +37,7 @@ class PendingScale(unittest.TestCase):
         for _,record in cold:
             record["binding"]["queue"]=self.scope.deployment
             record["terminal_facts"]=schema.fact(record)
+        cold[0][1]["alias"]=lane.request_alias(b"archived-key")
         runtime=root["runtime"]
         runtime.update(removed_count=len(cold),aborted_count=0,retirement=None,pair_count=count,
                        projection=projection.archive_bootstrap(time.time(),(
@@ -72,7 +73,22 @@ class PendingScale(unittest.TestCase):
         self.assertEqual(self.submit("new-unit"),(rc,out,err))
         self.assertEqual(self.capture(),before)
         self.assertEqual(self.lookup("prior-fixture-key"),("MATCH","10001"))
-        print("SYNTHETIC_INTAKE",count,round(elapsed,6),"hot=1 native=1")
+        import resource_runtime as rt
+        metrics={}
+        for key,expected in (("new-unit","PENDING"),("archived-key","ARCHIVED"),
+                            ("prior-fixture-key","MATCH"),("missing-key","NOT_FOUND")):
+            started=time.monotonic()
+            with rt.observation_gate() as gate:
+                self.assertEqual(self.transport.observe_request(gate,started+4,key,durable=True)[0],expected)
+            metrics[expected]=round(time.monotonic()-started,6)
+        self.assertEqual(self.capture(),before)
+        with rt.Gate() as gate:intake.cancel(self.transport,gate,"new-unit")
+        started=time.monotonic()
+        with rt.observation_gate() as gate:
+            self.assertEqual(self.transport.observe_request(gate,started+4,"new-unit",durable=True)[0],"CANCELLED")
+        metrics["CANCELLED"]=round(time.monotonic()-started,6)
+        self.assertEqual(self.capture(),before)
+        print("SYNTHETIC_INTAKE",count,round(elapsed,6),"hot=1 native=1",metrics)
 
     def test_same_bytes_replacement_during_lookup(self):
         from resource_payload import PayloadUnavailable
