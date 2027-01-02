@@ -336,7 +336,7 @@ class ReusableHistoryTests(unittest.TestCase):
             check=M["load_manifest"]
             self.assertEqual(check(f,a,sha),data)
             with self.assertRaises(RuntimeError):check(f,a,"0"*64)
-            for key,bad in (("format","older"),("revision","b"*40),("instance",[]),("count",True),("population",M["hot_population"](127)):
+            for key,bad in (("format","older"),("revision","b"*40),("instance",[]),("count",True),("population",M["hot_population"](127))):
                 altered=M["canonical"]({**data,key:bad});seal.write_bytes(altered)
                 with self.assertRaises(RuntimeError):check(f,a,M["digest"](altered))
             seal.write_bytes(raw);state.write_bytes(b"tampered")
