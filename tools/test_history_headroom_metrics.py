@@ -180,6 +180,30 @@ class HistoryHeadroomMetrics(unittest.TestCase):
             self.assertEqual(seen[-4][1],"build")
             self.assertFalse(hasattr(f,"headroom_repeat_results"))
 
+    def test_partial_measurements_survive_failure_and_interrupt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            f=object.__new__(Fixture)
+            f.trial_path=Path(folder)/"events"
+            M["exclusive_file"](f.trial_path,b"")
+            seen=[]
+            f.rows=lambda:dict.fromkeys(range(128+len(seen)))
+            f.local=lambda program,argv:(GOOD_GUARD,b"")
+            def run(route,*args,**kwargs):
+                seen.append(route)
+                if len(seen)==4:raise RuntimeError("private")
+                return {"seconds":1},1,1 if route=="unit" else None
+            f.run_current_route=run
+            with self.assertRaises(RuntimeError):f.repeat_headroom(3)
+            def stop():raise KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt):f.trial("durable",1,132,stop)
+            raw=f.trial_path.read_text()
+            self.assertNotIn("private",raw)
+            self.assertEqual([json.loads(line)["outcome"] for line in raw.splitlines()],
+                             ["STARTED","VERIFIED"]*3+["STARTED","FAILED_EFFECT_UNKNOWN","STARTED"])
+            f.trial_path.chmod(0o644)
+            with self.assertRaises(Exception):f.trial("unit",1,133,lambda:seen.append("unexpected"))
+            self.assertEqual(len(seen),4)
+
     def test_repeat_order_unique_modes_actual_count_and_summary(self):
         f=object.__new__(Fixture)
         seen=[]

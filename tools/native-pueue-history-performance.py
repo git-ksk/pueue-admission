@@ -269,6 +269,20 @@ class HistoryFixture(Fixture):
                  **({"intake_profile":self.last_route_wall["intake_profile"]}
                     if "intake_profile" in self.last_route_wall else {})},intake,dispatcher)
 
+    def trial(self,route,ordinal,rows,operation):
+        path=getattr(self,"trial_path",None)
+        if path is None:return operation()
+        fields=dict(route=route,ordinal=ordinal,prior_rows=rows)
+        append_event(path,dict(fields,outcome="STARTED"))
+        try:
+            result=operation()
+        except Exception:
+            append_event(path,dict(fields,outcome="FAILED_EFFECT_UNKNOWN"))
+            raise
+        proof=result if route=="durable" else result[0]
+        append_event(path,dict(fields,outcome="VERIFIED",measurements=proof))
+        return result
+
     def repeat_headroom(self,count):
         # Optional extra actual jobs only: alternate direct deploy and keyed
         # unit with unique modes/keys. Never re-enqueue a direct response.
@@ -283,8 +297,9 @@ class HistoryFixture(Fixture):
                 out,err=self.local('resource-guard',['check'])
                 host=guard_sample(out,err)
                 mode='headroom-repeat-'+route+'-'+str(i)
-                proof,intake,tick=self.run_current_route(route,group,mode,
-                                  expected_prior=initial+len(results))
+                prior=initial+len(results)
+                proof,intake,tick=self.trial(route,i,prior,lambda:
+                    self.run_current_route(route,group,mode,expected_prior=prior))
                 times[route].append(intake)
                 if tick is not None:dispatch.append(tick)
                 results.append({"route":route,"repetition":i,"guard":host,**proof})
@@ -747,6 +762,20 @@ def exclusive_file(path,raw):
     with path.open("xb") as stream:
         os.fchmod(stream.fileno(),0o600);stream.write(raw);stream.flush();os.fsync(stream.fileno())
 
+def append_event(path,event):
+    raw=canonical(event)+b"\n"
+    fd=os.open(path,os.O_WRONLY|os.O_NOFOLLOW|os.O_APPEND|os.O_NONBLOCK)
+    try:
+        st=os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+             and stat.S_IMODE(st.st_mode)==0o600 and st.st_size<1024*1024)
+        need(os.write(fd,raw)==len(raw))
+        os.fsync(fd)
+        need(os.path.samestat(st,path.lstat()))
+    finally:
+        os.close(fd)
+
+
 def sync_dir(path):
     fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:os.fsync(fd)
@@ -900,6 +929,15 @@ def measure(a,save):
         count=manifest["count"];need(count+(2*a.repeat_headroom if a.repeat_headroom else 1)<256)
         if a.grow_to:need(count<a.grow_to)
         if a.repeat_headroom:need(count>=128)
+        if a.measure_durable or a.repeat_headroom:
+            # Keep the evidence outside the sealed population. A STARTED
+            # without VERIFIED is unknown, even if the native job finished.
+            folder=a.cache_dir or root.parent
+            need(not folder.resolve().is_relative_to(root.resolve()))
+            f.trial_path=folder/("trials-"+a.dataset_sha256+".jsonl")
+            exclusive_file(f.trial_path,canonical(dict(schema=1,candidate=a.revision,artifact=a.sha256,
+                dataset=a.dataset_sha256,rows=count,repetitions=a.repeat_headroom or 1))+b"\n")
+            sync_dir(folder)
         # Consume the receipt before startup. A failed or ambiguous attempt
         # cannot be retried with this token, even after a process crash.
         (root/SEAL).rename(root/("consumed-"+a.dataset_sha256));sync_dir(root)
@@ -910,7 +948,7 @@ def measure(a,save):
             if save:save(receipt)
             return
         f.round_prefix="round-"+str(count)+"-"
-        if a.measure_durable:result=f.measure_durable(count)
+        if a.measure_durable:result=f.trial("durable",1,count,lambda:f.measure_durable(count))
         elif a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)
         else:
             result=f.run_current_route("unit","unit","keyed",expected_prior=count)[0]
