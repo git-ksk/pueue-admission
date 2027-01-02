@@ -65,13 +65,15 @@ def producer(root, mode):
          patch.object(ConfiguredEndpoint,"call",call):
         if mode=="pending":
             import resource_intake
+            import resource_migration_route as route
             read=resource_intake.read
             seen=[]
             def inspect(t):
                 claim=read(t)
                 seen.append(claim is not None)
                 return claim
-            with patch.object(resource_intake,"read",inspect),patch.object(
+            with patch.object(route,"login_home",return_value=root/"synthetic-login-home-canary"),patch.object(
+                    resource_intake,"read",inspect),patch.object(
                     maintenance.FixedMaintenance,"reserve",side_effect=AssertionError("spent reservation")) as reserve:
                 result=maintenance.main(["tick"])
             need(result==75 and seen==[True] and not reserve.called)
