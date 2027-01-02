@@ -404,7 +404,7 @@ class HistoryFixture(Fixture):
         return {"scope":"durable_unit","accepted_seconds":accepted,
                 "registration_and_dispatch_seconds":service,"executions":1,**timing,**latencies}
 
-    def exercise_wake(self):
+    def exercise_wake(self,mode):
         """Explicit opt-in, single disposable GUI agent on a synthetic login."""
         import plistlib
         self.stage="wake-declaration"
@@ -416,6 +416,9 @@ class HistoryFixture(Fixture):
              and action=="wake-tick" and agent["EnvironmentVariables"]["HOME"]==str(self.manager)
              and agent["WatchPaths"]==[str(self.state/"resource-intake-v2.bin")]
              and agent["ThrottleInterval"]==3 and agent["StartInterval"]==30)
+        if mode=="timer":del agent["WatchPaths"]
+        elif mode=="notification":del agent["StartInterval"]
+        else:need(mode=="combined")
         label="com.pueue-admission.test."+os.urandom(16).hex()
         domain="gui/"+str(os.getuid())
         target=domain+"/"+label
@@ -443,8 +446,8 @@ class HistoryFixture(Fixture):
         key="wake-probe"
         work=self.root/("work-"+key)
         work.mkdir(mode=0o700)
-        need(ctl("bootstrap",domain,str(plist))==0)
         try:
+            need(ctl("bootstrap",domain,str(plist))==0)
             self.stage="wake-idle"
             wait_for(lambda lines:"DISPATCH WAIT idle" in lines and any(x.startswith("EXIT ") for x in lines))
             need(not self.rows())
@@ -464,22 +467,33 @@ class HistoryFixture(Fixture):
             self.terminal(ident,key)
             receipt=self.receipt(ident)
             need(receipt["payload_exit_code"]==0 and receipt["cleanup_fence"]=="NO_FENCE_OBSERVED")
-            times=[float(line.split()[1]) for line in lines if line.startswith("ENTER ")]
-            latency=probe_latency((work/"start-ns").read_bytes(),start,next(t for t in times if t>=start),time.monotonic())
-            self.stage="wake-fallback"
-            count=len(lines)
-            lines=wait_for(lambda lines:len(lines)>count and "DISPATCH WAIT idle" in lines[count:]
-                           and lines[-1].startswith("EXIT ") and time.monotonic()-ack>=33,75)
+            dispatch=lines.index("DISPATCH "+ident)
+            entry=max(i for i in range(dispatch) if lines[i].startswith("ENTER "))
+            need(not any(x.startswith("EXIT ") for x in lines[entry:dispatch]))
+            entered=float(lines[entry].split()[1])
+            latency=probe_latency((work/"start-ns").read_bytes(),start,entered,time.monotonic())
+            exits=[x.split() for x in lines[dispatch:] if x.startswith("EXIT ")]
+            need(exits and len(exits[0])==5)
+            latency.update(service_seconds=round(float(exits[0][1])-entered,6),
+                           cpu_seconds=round(float(exits[0][2]),6),
+                           in_blocks=int(exits[0][3]),out_blocks=int(exits[0][4]))
+            self.stage="wake-idle-check"
+            # A quiet window can show looping even when a later timer is absent.
+            time.sleep(8)
+            lines=wait_for(lambda lines:lines and lines[-1].startswith("EXIT "),15)
             need(len(self.rows())==1 and (work/"executions").read_bytes()==b"run\n"
                  and lines.count("DISPATCH "+ident)==1)
             events=[x for x in lines if x.startswith("ENTER ")]
-            need(3<=len(events)<=8 and not any(x.startswith("DISPATCH HOLD") for x in lines))
+            need(2<=len(events)<=4 and not any(x.startswith("DISPATCH HOLD") for x in lines))
         finally:
-            need(ctl("bootout",target)==0)
+            # The random label was absent before bootstrap. Even if its reply
+            # was lost, unload only this fixture's service in this GUI domain.
+            if ctl("print",target)==0:
+                need(ctl("bootout",target)==0)
             wait_for(lambda _:ctl("print",target)!=0,10)
             need(ctl("print",domain)==0 and ctl("print",target)!=0)
         self.stop()
-        print(json.dumps(dict(latency,ack_seconds=round(ack-start,6),invocations=len(events),
+        print(json.dumps(dict(latency,mode=mode,ack_seconds=round(ack-start,6),invocations=len(events),
               idle_waits=lines.count("DISPATCH WAIT idle"),executions=1,removed=True)),flush=True)
 
     def exercise_intake(self):
@@ -949,7 +963,7 @@ def history_args(argv=None):
     choice=p.add_mutually_exclusive_group(required=True)
     choice.add_argument("--create",type=int,choices=(3,128,200))
     choice.add_argument("--exercise-retirement",action="store_true")
-    choice.add_argument("--exercise-wake",action="store_true",help="temporarily load a disposable GUI LaunchAgent")
+    choice.add_argument("--exercise-wake",choices=("combined","notification","timer"),help="temporarily load a disposable GUI LaunchAgent")
     choice.add_argument("--exercise-intake",action="store_true")
     choice.add_argument("--baseline-keyed",action="store_true",
                         help="one synchronous keyed unit on an empty disposable queue")
@@ -988,7 +1002,7 @@ def measure(a,save):
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if a.exercise_wake:
-            f.prepare(a);f.exercise_wake()
+            f.prepare(a);f.exercise_wake(a.exercise_wake)
             return
         if a.exercise_intake:
             f.prepare(a);f.exercise_intake()

@@ -74,6 +74,20 @@ class ManagedTests(unittest.TestCase):
         rebuilt.enter(bound,self.attempt)
         return rebuilt.consume(bound,self.payload,self.attempt)
 
+    def test_nonprojecting_scan_rejects_in_place_drift(self):
+        from unittest.mock import patch
+        bound=self.register()
+        path=self.history/(bound.token+".bound")
+        pin=self.lane._history_pin
+        calls=[]
+        def mutate(names):
+            calls.append(True)
+            if len(calls)==2:path.write_bytes(b"corrupt")
+            return pin(names)
+        with patch.object(self.lane,"_history_pin",side_effect=mutate),self.assertRaises(PayloadUnavailable):
+            self.lane._current()
+        self.assertEqual(len(calls),2)
+
     def test_replaced_directory_after_scan_is_rejected(self):
         from unittest.mock import patch
         self.register()

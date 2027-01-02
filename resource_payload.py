@@ -863,8 +863,7 @@ class ManagedLane(EnvelopeLane):
         try:
             names=os.listdir(directory)
             seen={};intents={};bounds={};artifacts={};reservations={};bindings={}
-            if project:
-                before=self._history_pin(names)
+            before=self._history_pin(names)
             for name in names:
                 if name==".identity-v4": continue
                 if name.startswith(".generation-"):
@@ -928,8 +927,8 @@ class ManagedLane(EnvelopeLane):
                 # No cached records escape this read. The same scan checked
                 # scope, generation, unique intent, reservation and binding.
                 self._continuity()
-                with self.store._directory() as fd:
-                    if self._history_pin(os.listdir(fd))!=before:raise reject()
+            if self._history_pin(names)!=before:raise reject()
+            if project:
                 return [(token,ctx,bindings.get(token)) for token,ctx in intents.items()]
             return {"key_id":ref.key_id,"version":ref.version,"proof":proof}
         except (OSError,TypeError,ValueError,KeyError,RecursionError,AttributeError):
