@@ -131,6 +131,36 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         self.queue["tasks"]["16"]["created_at"]=datetime.now().astimezone().isoformat()
         with self.assertRaises((ValueError,RuntimeError,rt.Deferred)):self.lookup("prior-fixture-key")
 
+    def test_writer_publication_excludes_activation_and_observation(self):
+        import resource_protected as protected
+        from concurrent.futures import ThreadPoolExecutor
+        # Stop the actual index writer at each publication. A reader using
+        # the old ordering observes an incomplete snapshot. The serialized
+        # entry cannot open it. Bound this fixture's second gate to zero.
+        replace=hi._replace
+        gate=rt.Gate
+        seen=set()
+        def compete():
+            with self.assertRaises(hi.HistoryHeld):self.b3.index.current()
+            with self.assertRaises(rt.Deferred),rt.observation_gate():pass
+            with patch.object(rt,"Gate",side_effect=lambda wait:gate(wait=0)),patch.object(
+                    protected,"InstalledTransport",side_effect=AssertionError("entered before commit")),patch.object(
+                    rt,"SOURCE_DELIVERY",None),redirect_stderr(io.StringIO()) as errors,self.assertRaises(rt.LockBusy):
+                protected.activate(rt,ad,producer=True)
+            self.assertEqual(errors.getvalue(),"INTAKE HOLD stage=activation-gate\n")
+        def boundary(fd,name,*args):
+            replace(fd,name,*args)
+            kind="shard" if name.startswith("shard-") else name
+            if kind in ("shard",hi.ROOT,hi.ANCHOR) and kind not in seen:
+                seen.add(kind)
+                pool.submit(compete).result(timeout=3)
+        with ThreadPoolExecutor(max_workers=1) as pool,patch.object(hi,"_replace",side_effect=boundary):
+            self.assertEqual(self.submit("contended"),(0,"17\n",""))
+        self.assertEqual(seen,{"shard",hi.ROOT,hi.ANCHOR})
+        self.assertEqual(self.lookup("contended"),("MATCH","17"))
+        self.assertEqual(self.calls.count("add"),2)
+        with rt.Gate():pass
+
     def test_native_reuse_during_lookup(self):
         self.fresh_transport()
         lookup=self.b3.index.lookup_alias
