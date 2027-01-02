@@ -82,7 +82,14 @@ class PendingScale(unittest.TestCase):
                 self.assertEqual(self.transport.observe_request(gate,started+4,key,durable=True)[0],expected)
             metrics[expected]=round(time.monotonic()-started,6)
         self.assertEqual(self.capture(),before)
-        with rt.Gate() as gate:intake.cancel(self.transport,gate,"new-unit")
+        transition=intake.transition
+        def cancel_write(t,*args,**kwargs):
+            self.assertIsNone(t._dispatch_custody)
+            self.assertIsNone(t._intake_observation)
+            return transition(t,*args,**kwargs)
+        with rt.Gate() as gate,patch.object(intake,"transition",side_effect=cancel_write) as write:
+            intake.cancel(self.transport,gate,"new-unit")
+            write.assert_called_once()
         started=time.monotonic()
         with rt.observation_gate() as gate:
             self.assertEqual(self.transport.observe_request(gate,started+4,"new-unit",durable=True)[0],"CANCELLED")

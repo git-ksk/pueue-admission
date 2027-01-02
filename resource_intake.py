@@ -313,11 +313,18 @@ def cancel(t, gate, request):
     if (claim is None or claim.phase != "ACCEPTED" or park.journal_exists()
             or t.rt.exists_strict(park.REGISTRATION)):
         raise reject()
-    t.snapshot()
-    t.unfinished_direct()
-    t.preflight_token(claim.token)
-    decision,_ = t.history_runtime.decide_request(gate,lane,claim.context)
-    if decision.kind is not DecisionKind.VERIFIED_MISS:
+    # The controller and start gate exclude publishers. Use the same
+    # per-read custody and lineage scopes as intake, dropping all views
+    # before writing the cancellation. Keep the original tick alarm.
+    with t.intake_observation_scope(gate):
+        t.snapshot()
+        t.unfinished_direct(scoped=True)
+        with t._intake_read_lane() as current:
+            t.preflight_token(claim.token,lane=current)
+            decision,_ = t.history_runtime.decide_request(gate,current,claim.context)
+        if decision.kind is not DecisionKind.VERIFIED_MISS:
+            raise reject()
+    if park.journal_exists() or t.rt.exists_strict(park.REGISTRATION):
         raise reject()
     transition(t,gate,claim,None,cancel=True)
 

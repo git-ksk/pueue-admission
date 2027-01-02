@@ -159,10 +159,19 @@ class HistoryFixture(Fixture):
         # product retry window. Timeout is failure and must not replay intake.
         timeout=INTAKE_OBSERVATION_SECONDS if program=="resource-submit" else 60
         need(not profile or program=="resource-submit")
-        result=subprocess.run([PY,"-I","-B","-c",PROFILE_ENTRY if profile else ENTRY,str((self.manager/".local/bin").resolve()),str(self.normal),program,*args],
+        traced=getattr(self,"profile_stages",False) and args==["service-tick"] and program=="resource_park.py"
+        entry=PHASE_ENTRY if traced else PROFILE_ENTRY if profile else ENTRY
+        result=subprocess.run([PY,"-I","-B","-c",entry,str((self.manager/".local/bin").resolve()),str(self.normal),program,*args],
             env=self.runtime,cwd=cwd or self.root,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
         self.absent(result.stdout+result.stderr)
         stderr=result.stderr
+        if traced:
+            stderr,marker,raw=stderr.rpartition(b"SERVICE_PROFILE ")
+            need(marker and len(raw)<2048)
+            values=json.loads(raw)
+            need(set(values)=={"controller_wait","selection","registration","dispatch","release","enqueue"}
+                 and all(finite_wall(s) is not None for s in values.values()))
+            self.service_profile=values
         if profile and PROFILE_TAG in stderr:
             self.last_route_wall["intake_profile"],stderr=take_profile(stderr)
         need(result.returncode==expected)
@@ -374,9 +383,10 @@ class HistoryFixture(Fixture):
         work.mkdir(mode=0o700)
         before=self.rows()
         need(len(before)==count)
+        self.last_route_wall={}
         started=time.monotonic()
         out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",key,
-            "--label","compatible-fixture","--",PY,"-I","-B","-c",START_PROBE],cwd=work)
+            "--label","compatible-fixture","--",PY,"-I","-B","-c",START_PROBE],cwd=work,profile=self.profile_stages)
         accepted=elapsed_seconds(time.monotonic()-started,INTAKE_OBSERVATION_SECONDS)
         need(not err and json.loads(out)=={"schema":1,"state":"PENDING"} and self.rows()==before)
         start=time.monotonic()
@@ -401,6 +411,8 @@ class HistoryFixture(Fixture):
             if status=="MATCH":expected["payload_observation"]=receipt
             need(not err and key.encode() not in out and json.loads(out)==expected
                  and latencies[metric] is not None and self.rows()==after)
+        if self.profile_stages:
+            timing.update(intake_profile=self.last_route_wall["intake_profile"],service_profile=self.service_profile)
         return {"scope":"durable_unit","accepted_seconds":accepted,
                 "registration_and_dispatch_seconds":service,"executions":1,**timing,**latencies}
 
@@ -848,6 +860,35 @@ def completed():
 print("ENTER",time.monotonic(),flush=True)
 atexit.register(completed)
 """
+PHASE_ENTRY=ENTRY.split("sys.argv[0]=")[0]+"""
+import atexit,contextlib,json,time,resource_park as park,resource_runtime as rt
+from resource_delivery import NativeDelivery,ConfiguredEndpoint
+times={}
+def measure(name,fn,*args,**kwargs):
+    start=time.monotonic()
+    try:return fn(*args,**kwargs)
+    finally:
+        assert name not in times
+        times[name]=round(time.monotonic()-start,6)
+lock=rt.lock
+@contextlib.contextmanager
+def observed_lock(path,*args,**kwargs):
+    start=time.monotonic()
+    with lock(path,*args,**kwargs) as held:
+        if path==rt.S/"resource-park-controller.lock":
+            times["controller_wait"]=round(time.monotonic()-start,6)
+        yield held
+rt.lock=observed_lock
+select,register,release,call=park._tick_locked,park._register_pending,NativeDelivery.release,ConfiguredEndpoint.call
+park._tick_locked=lambda *a,**kw:measure("dispatch" if kw.get("after_registration") else "selection",select,*a,**kw)
+park._register_pending=lambda *a,**kw:measure("registration",register,*a,**kw)
+NativeDelivery.release=lambda *a,**kw:measure("release",release,*a,**kw)
+def native(self,args,**kw):
+    if args[0]=="enqueue":return measure("enqueue",call,self,args,**kw)
+    return call(self,args,**kw)
+ConfiguredEndpoint.call=native
+atexit.register(lambda:print("SERVICE_PROFILE "+json.dumps(times),file=sys.stderr,flush=True))
+"""+ENTRY[ENTRY.index("sys.argv[0]="):]
 PROFILE_ENTRY=ENTRY.split("sys.argv[0]=")[0]+"""
 import contextlib,functools,json,time
 from resource_delivery import NativeDelivery,PROTECTED_INTAKE_BUDGET_SECONDS
@@ -1091,7 +1132,7 @@ def history_args(argv=None):
     a=p.parse_args(argv)
     if a.grow_to and (not (a.cache_dir or a.reuse) or a.profile_stages or a.repeat_headroom or a.measure_durable):
         p.error("grow a verified dataset separately from measurements")
-    if a.measure_durable and (a.repeat_headroom or a.profile_stages or not (a.reuse or a.cache_dir)):
+    if a.measure_durable and (a.repeat_headroom or not (a.reuse or a.cache_dir)):
         p.error("measure durable separately with a verified dataset")
     if (a.reuse is not None)!=(a.dataset_sha256 is not None):p.error("reuse requires an external dataset digest")
     if bool(a.cache_dir)!=bool(a.seed_count):p.error("cache-dir and seed-count must be used together")
