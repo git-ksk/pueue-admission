@@ -77,6 +77,20 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(list(self.path.parent.iterdir()),[self.path])
         self.assertIsNone(slot.read(self.t))
 
+    def test_attempt_and_cancellation_before_and_after_replace(self):
+        self.change(None,self.claim)
+        attempted=replace(self.claim,phase="ATTEMPTED")
+        for updated in (attempted,None):
+            with patch.object(os,"replace",side_effect=OSError),self.assertRaises(OSError):
+                self.change(self.claim,updated,cancel=updated is None)
+            self.assertEqual(slot.snapshot(self.t),(self.claim,()))
+            self.assertEqual(list(self.path.parent.iterdir()),[self.path])
+        with patch.object(slot.pkg,"sync_dir",side_effect=OSError),self.assertRaises(OSError):
+            self.change(self.claim,attempted)
+        self.assertEqual(slot.snapshot(self.t),(attempted,()))
+        with self.assertRaises(PayloadUnavailable):self.change(self.claim,attempted)
+        with self.assertRaises(PayloadUnavailable):self.change(attempted,None,cancel=True)
+
     def test_cancel_and_attempt_race_has_one_durable_winner(self):
         import resource_runtime as rt
         from concurrent.futures import ThreadPoolExecutor
