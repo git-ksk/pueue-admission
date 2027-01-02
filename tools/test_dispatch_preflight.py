@@ -545,7 +545,13 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(park.read()[ident]["phase"],"dispatching")
         self.assertEqual(self.enqueued,[ident])
         self.assertTrue((self.history/(token+".release")).exists())
-        self.assertNotIn("add",self.calls)
+        release=self.history/(token+".release")
+        before=release.stat().st_ino,release.read_bytes()
+        for _ in range(2):
+            self.service()
+            self.assertEqual(self.enqueued,[ident])
+            self.assertEqual((release.stat().st_ino,release.read_bytes()),before)
+            self.assertNotIn("add",self.calls)
 
     def test_confirmed_enqueue_target_inode_drift_holds(self):self._post_ack_drift("target")
 

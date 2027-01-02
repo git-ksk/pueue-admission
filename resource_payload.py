@@ -6,7 +6,7 @@ Production custody and installed delivery remain unavailable by default.
 import base64
 import hashlib
 import hmac
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from typing import Protocol
@@ -392,11 +392,11 @@ class EnvelopeLane:
         identity = [virtual_row.get(k) for k in ("created_at", "group", "path", "command")]
         return hmac.new(self._native_key, _json(identity), hashlib.sha256).hexdigest()
 
-    def _read_record(self, name, maximum=4096):
+    def _read_record(self, name, maximum=4096, *, directory=None):
         if type(name) is not str or not re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.(?:bound|release|attempt-observed|entered|reserved|direct-returned)|\.generation-[1-9][0-9]{0,9})", name):
             raise reject()
         try:
-            with self.store._directory() as fd:
+            with (self.store._directory() if directory is None else nullcontext(directory)) as fd:
                 handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                 with os.fdopen(handle, "rb") as src:
                     info = os.fstat(src.fileno())
@@ -841,18 +841,34 @@ class ManagedLane(EnvelopeLane):
         authoritative for the minimum observed generation. Entire-directory
         rollback by the same UID is outside this storage contract.
         """
+        # One private descriptor per scan, never shared with another
+        # snapshot or writer. Reject replacement or metadata drift even
+        # for non-projecting lineage checks.
+        try:
+            with self.store._directory() as fd:
+                before=os.fstat(fd)
+                result=self._scan_generation(fd,current,proposed_token,project)
+                with self.store._directory() as fresh:
+                    after=os.fstat(fresh)
+                    if (not os.path.samestat(before,after) or before.st_ctime_ns!=after.st_ctime_ns
+                            or before.st_mtime_ns!=after.st_mtime_ns):
+                        raise reject()
+                return result
+        except OSError:
+            raise reject() from None
+
+    def _scan_generation(self,directory,current,proposed_token,project):
         ref=KeyRef(current.key_id,current.version)
         proof=self._commitment(ref,current.key)
         try:
-            with self.store._directory() as fd:
-                names=os.listdir(fd)
+            names=os.listdir(directory)
             seen={};intents={};bounds={};artifacts={};reservations={};bindings={}
             if project:
                 before=self._history_pin(names)
             for name in names:
                 if name==".identity-v4": continue
                 if name.startswith(".generation-"):
-                    raw=self._read_record(name)
+                    raw=self._read_record(name,directory=directory)
                     if (type(raw) is not dict or set(raw)!={"key_id","version","proof"}
                             or type(raw["proof"]) is not str or not _SHA.fullmatch(raw["proof"])):
                         raise reject()
@@ -861,7 +877,7 @@ class ManagedLane(EnvelopeLane):
                     if name!=".generation-"+str(observed.version): raise reject()
                     actual=raw["proof"]
                 elif re.fullmatch(r"(?:[0-9a-f]{64}\.intent|[0-9a-f]{32}\.bound)",name):
-                    raw=self._read_record(name)
+                    raw=self._read_record(name,directory=directory)
                     ctx=self.decode_context(raw["context"])
                     self._validate_scope(ctx)
                     if name.endswith(".intent"):
@@ -880,7 +896,7 @@ class ManagedLane(EnvelopeLane):
                     observed=KeyRef(ctx.key_id,ctx.key_version)
                     actual=ctx.key_proof
                 elif re.fullmatch(r"[0-9a-f]{32}\.reserved",name):
-                    raw=self._read_record(name)
+                    raw=self._read_record(name,directory=directory)
                     if (type(raw) is not dict or set(raw)!={"schema","token","request_alias","contract"}
                             or type(raw["schema"]) is not int or raw["schema"]!=4
                             or type(raw["token"]) is not str or name!=raw["token"]+".reserved"

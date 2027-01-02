@@ -74,6 +74,18 @@ class ManagedTests(unittest.TestCase):
         rebuilt.enter(bound,self.attempt)
         return rebuilt.consume(bound,self.payload,self.attempt)
 
+    def test_replaced_directory_after_scan_is_rejected(self):
+        from unittest.mock import patch
+        self.register()
+        scan=self.lane._scan_generation
+        def replace_dir(*args):
+            result=scan(*args)
+            self.history.rename(self.root/"previous")
+            self.history.mkdir(mode=0o700)
+            return result
+        with patch.object(self.lane,"_scan_generation",side_effect=replace_dir),self.assertRaises(PayloadUnavailable):
+            self.lane.current_projection()
+
     def test_bytes_native_scope_and_once(self):
         bound=self.register()
         self.assertEqual(self.reopen().inspect(bound),self.payload)
