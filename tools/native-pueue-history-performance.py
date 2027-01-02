@@ -292,12 +292,15 @@ class HistoryFixture(Fixture):
         append_event(path,dict(fields,outcome="VERIFIED",measurements=proof))
         return result
 
-    def repeat_headroom(self,count):
+    def repeat_headroom(self,count,*,small=False):
         # Optional extra actual jobs only: alternate direct deploy and keyed
         # unit with unique modes/keys. Never re-enqueue a direct response.
         self.stage='history-current-headroom-repeat-preflight'
         initial=len(self.rows())
-        repeat_capacity(count,initial)
+        if small:
+            need(initial==3 and count==3)
+            expected=6
+        else:expected=repeat_capacity(count,initial)
         results=[];self.headroom_repeat_results=results
         times={'deploy':[], 'unit':[]};dispatch=[]
         for i in range(1,count+1):
@@ -312,7 +315,7 @@ class HistoryFixture(Fixture):
                 times[route].append(intake)
                 if tick is not None:dispatch.append(tick)
                 results.append({"route":route,"repetition":i,"guard":host,**proof})
-        need(len(results)==repeat_capacity(count,initial) and len(dispatch)==count
+        need(len(results)==expected and len(dispatch)==count
              and len(self.rows())==initial+len(results))
         groups={"deploy":{"intake":timing_headroom(times['deploy']),"dispatcher":None},
                 "unit":{"intake":timing_headroom(times['unit']),
@@ -1128,12 +1131,15 @@ def history_args(argv=None):
     choice.add_argument("--cache-dir",type=Path,help="private receipt directory, created once")
     p.add_argument("--seed-count",type=int,choices=(3,128,200))
     p.add_argument("--dataset-sha256")
+    p.add_argument("--small-series",action="store_true",help="three numeric pairs from three terminal rows, outside R6")
     p.add_argument("--repeat-headroom",type=int,choices=(3,4,5))
     p.add_argument("--profile-stages",action="store_true")
     p.add_argument("--measure-durable",action="store_true")
     p.add_argument("--grow-to",type=int,choices=(128,200),
                    help="append only the missing real terminal rows to a verified fixture")
     a=p.parse_args(argv)
+    if a.small_series and (not a.cache_dir or a.seed_count!=3 or a.measure_durable or a.grow_to or a.repeat_headroom):
+        p.error("small series requires a separate three-row cache")
     if a.grow_to and (not (a.cache_dir or a.reuse) or a.profile_stages or a.repeat_headroom or a.measure_durable):
         p.error("grow a verified dataset separately from measurements")
     if a.measure_durable and (a.repeat_headroom or not (a.reuse or a.cache_dir)):
@@ -1193,14 +1199,15 @@ def measure(a,save):
         need(manifest["population"]==hot_population(count))  # this workflow is the all-HOT comparison
         if a.grow_to:need(count<a.grow_to)
         if a.repeat_headroom:need(count>=128)
-        if a.measure_durable or a.repeat_headroom:
+        if a.small_series:need(count==3)
+        if a.measure_durable or a.repeat_headroom or a.small_series:
             # Keep the evidence outside the sealed population. A STARTED
             # without VERIFIED is unknown, even if the native job finished.
             folder=a.cache_dir or root.parent
             need(not folder.resolve().is_relative_to(root.resolve()))
             f.trial_path=folder/("trials-"+a.dataset_sha256+"-"+os.urandom(8).hex()+".jsonl")
             exclusive_file(f.trial_path,canonical(dict(schema=1,candidate=a.revision,artifact=a.sha256,
-                dataset=a.dataset_sha256,rows=count,repetitions=a.repeat_headroom or 1))+b"\n")
+                dataset=a.dataset_sha256,rows=count,repetitions=3 if a.small_series else a.repeat_headroom or 1))+b"\n")
             sync_dir(folder)
         # Consume the receipt before startup. A failed or ambiguous attempt
         # cannot be retried with this token, even after a process crash.
@@ -1213,6 +1220,7 @@ def measure(a,save):
             return
         f.round_prefix="round-"+str(count)+"-"
         if a.measure_durable:result=f.trial("durable",1,count,lambda:f.measure_durable(count))
+        elif a.small_series:result=f.repeat_headroom(3,small=True)
         elif a.repeat_headroom:result=f.repeat_headroom(a.repeat_headroom)
         else:
             result=f.run_current_route("unit","unit","keyed",expected_prior=count)[0]

@@ -122,6 +122,14 @@ Growth appends real native work. Retain the original seed argument.
 Do not repair a failed run by editing the receipt. Synthetic 10,000-key
 checks with one active row exclude process startup and native transport.
 
+For a small numeric comparison use a separate fresh cache with
+`--seed-count 3 --small-series`. This runs exactly three deploy/unit
+pairs and never qualifies for R6. For separate phase timings combine
+`--profile-stages` with `--measure-durable` on an isolated cache. Controller
+wait, selection, registration and dispatch are separate intervals. Release
+includes enqueue and both are part of dispatch. The outer wall clock also
+includes startup and exit. Keep profiles out of uninstrumented comparisons.
+
 ### Evidence and interrupted runs
 
 Numeric repeats and durable measurements create an owner-private
