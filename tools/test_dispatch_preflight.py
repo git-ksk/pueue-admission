@@ -569,6 +569,31 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(self.service(),("","DISPATCH WAIT frozen"))
         self.assertEqual(self.enqueued,[ident])
 
+    def _enqueue_reply_fault(self,effect):
+        ident,token=self.parked(0,3)
+        native=self.endpoint.call.side_effect
+        calls=[]
+        def lost(args):
+            if args[0]!="enqueue":return native(args)
+            calls.append(args[1])
+            if effect:native(args)
+            raise OSError("synthetic uncertain reply")
+        self.endpoint.call.side_effect=lost
+        self.assertEqual(self.service()[0],"")
+        self.assertEqual(park.read()[ident]["phase"],"dispatching")
+        release=self.history/(token+".release")
+        proof=release.stat().st_ino,release.read_bytes()
+        for _ in range(2):
+            self.fresh_transport()
+            self.service()
+            self.assertEqual(calls,[ident])
+            self.assertNotIn("add",self.calls)
+            self.assertEqual(self.enqueued,[ident] if effect else [])
+            self.assertEqual((release.stat().st_ino,release.read_bytes()),proof)
+
+    def test_lost_enqueue_before_possible_effect(self):self._enqueue_reply_fault(False)
+    def test_lost_enqueue_after_possible_effect(self):self._enqueue_reply_fault(True)
+
     def _post_ack_drift(self,mode):
         ident,token=self.parked(0,3)
         endpoint=self.endpoint.call.side_effect

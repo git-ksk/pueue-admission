@@ -661,6 +661,48 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         submit(extra,75)
         need(set(self.rows())=={ident,parked}|added and (older_work/"executions").read_bytes()==b"run\n")
         backlog(0)
+        self.stage="restored-priority"
+        # No controller progress while the first claim is unavailable.
+        # Fill all slots, confirm a duplicate at capacity, then restore it.
+        pending_keys=["restored-head","waiting-one","waiting-two","waiting-three"]
+        accepted={}
+        def queue_claim(name,expected=0):
+            directory=self.root/("work-"+name)
+            directory.mkdir(mode=0o700,exist_ok=True)
+            out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",name,
+                "--label","priority","--",PY,"-I","-B","-c",START_PROBE],cwd=directory,expected=expected)
+            if expected:
+                need(not out and b"INTAKE HOLD stage=pending-capacity" in err.splitlines())
+            else:
+                need(not err and json.loads(out)==pending)
+                accepted.setdefault(name,time.monotonic())
+            return directory
+        head=queue_claim(pending_keys[0])
+        head.rmdir()
+        for name in pending_keys[1:]:queue_claim(name)
+        backlog(4)
+        prior=self.rows(),slot.read_bytes()
+        queue_claim(pending_keys[2])
+        queue_claim("overflow",75)
+        self.local("resource-submit",["deploy","--label","blocked-deploy","--","/usr/bin/true"],
+                   cwd=other_work,expected=75)
+        need((self.rows(),slot.read_bytes())==prior)
+        head.mkdir(mode=0o700)
+        waits=[]
+        for remaining,name in enumerate(pending_keys):
+            previous=set(self.rows())
+            out,err=self.local("resource_park.py",["service-tick"])
+            created=set(self.rows())-previous
+            need(len(created)==1 and not err)
+            task=created.pop()
+            need(out.strip()==("DISPATCH "+task).encode())
+            self.terminal(task,name)
+            start=int((self.root/("work-"+name)/"start-ns").read_text())/1e9
+            waits.append(round(start-accepted[name],6))
+            backlog(3-remaining)
+        need(min(waits)>0 and all((self.root/("work-"+name)/"executions").read_bytes()==b"run\n"
+             for name in pending_keys))
+        print(json.dumps(dict(restored_order=True,claims=4,maximum_ack_to_start=max(waits))),flush=True)
         before=self.rows(),slot.read_bytes(),self.receipt(ident)
         self.local("resource_park.py",["freeze"])
         submit(["unit","--ack","durable-v1","--request-id","frozen-new",*extra[3:]],75)
