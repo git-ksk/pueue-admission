@@ -274,10 +274,16 @@ def sync_dir(path):
     finally:os.close(fd)
 
 
-def write_file(path,raw,mode):
+def write_file(path,raw,mode,*,staging=False):
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,"wb") as f:
-        f.write(raw);f.flush();os.fchmod(f.fileno(),mode);os.fsync(f.fileno())
+        try:
+            f.write(raw);f.flush();os.fchmod(f.fileno(),mode);os.fsync(f.fileno())
+            if staging:return os.fstat(fd)
+        except BaseException:
+            if staging and os.path.samestat(os.fstat(fd),path.lstat()):
+                path.unlink()
+            raise
 
 
 def populate(folder,raw,external_sha,revision):

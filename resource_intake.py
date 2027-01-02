@@ -260,16 +260,20 @@ def transition(t, gate, prior, after, *, cancel=False):
         updated=tuple(after if c==prior else c for c in claims if c!=prior or after is not None)
     raw = seal(t, t.endpoint.activation_raw, updated, aliases)
     tmp = path.with_name(NAME + "." + os.urandom(16).hex())
-    pkg.write_file(tmp, raw, 0o600)
+    owned=pkg.write_file(tmp, raw, 0o600,staging=True)
     try:
-        if inventory(t) != expected or gate.fd is None:
+        if inventory(t) != expected or gate.fd is None or not os.path.samestat(owned,tmp.lstat()):
             raise reject()
         os.replace(tmp, path)
-        pkg.sync_dir(path.parent)
-        if inventory(t) != (updated, aliases):
-            raise reject()
-    finally:
-        tmp.unlink(missing_ok=True)
+    except BaseException:
+        try:
+            if os.path.samestat(owned,tmp.lstat()):tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    pkg.sync_dir(path.parent)
+    if inventory(t) != (updated, aliases):
+        raise reject()
 
 
 def accept(t, gate, token):

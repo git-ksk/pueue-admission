@@ -52,6 +52,36 @@ class SlotTests(unittest.TestCase):
             with self.assertRaises(OSError):self.change(None,self.claim)
         self.assertEqual(self.path.read_bytes(),before)
 
+    def test_staging_fsync_failure_and_collision_preserve_prior_state(self):
+        before=self.path.read_bytes()
+        with patch.object(os,"fsync",side_effect=OSError),self.assertRaises(OSError):
+            self.change(None,self.claim)
+        self.assertEqual(list(self.path.parent.iterdir()),[self.path])
+        collision=self.path.with_name(slot.NAME+"."+"ab"*16)
+        collision.write_bytes(b"unrelated")
+        with patch.object(os,"urandom",side_effect=lambda n:b"\xab"*n),self.assertRaises(FileExistsError):
+            self.change(None,self.claim)
+        self.assertEqual(collision.read_bytes(),b"unrelated")
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_cancel_and_attempt_race_has_one_durable_winner(self):
+        import resource_runtime as rt
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.change(None,self.claim)
+        barrier=Barrier(2,timeout=5)
+        attempted=replace(self.claim,phase="ATTEMPTED")
+        def compete(cancel):
+            barrier.wait()
+            with rt.Gate(wait=5) as gate:
+                try:slot.transition(self.t,gate,self.claim,None if cancel else attempted,cancel=cancel)
+                except PayloadUnavailable:return False
+                return True
+        with patch.object(rt,"START",self.t.rt.S/"start"),ThreadPoolExecutor(2) as pool:
+            results=list(pool.map(compete,(True,False)))
+        self.assertEqual(sum(results),1)
+        self.assertEqual(slot.snapshot(self.t),(None,("a"*64,)) if results[0] else (attempted,()))
+
     def test_unsynced_cancellation_never_observed_as_final(self):
         self.change(None,self.claim)
         with patch.object(slot.pkg,"sync_dir",side_effect=OSError):

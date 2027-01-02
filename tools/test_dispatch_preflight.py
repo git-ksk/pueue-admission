@@ -528,6 +528,22 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(park.read()[ident]["phase"],"dispatching")
         self.assertEqual(self.service(),("","DISPATCH WAIT authority-hold"))
         self.assertEqual(self.enqueued,[]);self.assertNotIn("add",self.calls)
+        before=self.registry_bytes(),self.index.read_bytes()
+        with rt.observation_gate() as gate:
+            report=park.recovery_status(self.transport,gate)
+            self.assertEqual(report["phase"],"DISPATCH_UNCERTAIN")
+            self.assertNotIn(token,json.dumps(report))
+            witness=park._dispatch_witness
+            def changed(**kwargs):
+                value=witness(**kwargs)
+                if not getattr(changed,"once",False):
+                    changed.once=True
+                    park.save(ident,park.read()[ident])
+                return value
+            with patch.object(park,"_dispatch_witness",side_effect=changed):
+                report=park.recovery_status(self.transport,gate)
+            self.assertEqual(report["phase"],"REGISTRY_UNVERIFIED")
+        self.assertEqual((self.registry_bytes(),self.index.read_bytes()),before)
 
     def test_confirmed_enqueue_records_dispatched_despite_unrelated_post_ack_lease_drift(self):
         ident,token=self.parked(0,3)
