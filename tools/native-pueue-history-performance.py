@@ -52,7 +52,7 @@ def numeric_ack(out,err):
 PROFILE_STAGES=("intake-start","submission-gate","preparation-deadline","initial-snapshot","context","precommit-budget","registration-journal","pre-add-snapshot",
                 "reservation","native-add","native-bind","post-bind-snapshot","registry-commit",
                 "index-commit","commit-confirmation","journal-retire")
-PROFILE_OPERATIONS=("producer_budget","unfinished_direct","release","native","verify_hot","hot_pairs","_partition")
+PROFILE_OPERATIONS=("activation_wait","activation_hold","submission_wait","submission_hold","producer_budget","unfinished_direct","release","native","verify_hot","hot_pairs","_partition")
 PROFILE_TAG=b"R6_PROFILE "
 maintenance_fixture=runpy.run_path(str(HERE.with_name("native-pueue-fixed-maintenance.py")))
 def require_disk_floor_denial(stdout,stderr):
@@ -591,6 +591,13 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         need(json.loads(submit(durable))=={"schema":1,"state":"MATCH","task_id":ident})
         need(not self.tick_history() and set(self.rows())=={ident}
              and (work/"executions").read_bytes()==b"run\n")
+        self.stage="durable-older-parked"
+        older="older-parked"
+        older_work=self.root/("work-"+older)
+        older_work.mkdir(mode=0o700)
+        parked=numeric_ack(*self.local("resource-submit",["unit","--request-id",older,"--label","older",
+            "--",PY,"-I","-B","-c",START_PROBE],cwd=older_work))
+        need(self.rows()[parked]["status"]=={"Stashed":{"enqueue_at":None}})
         self.stage="durable-cancel"
         key="gone-cwd"
         work=self.root/("work-"+key)
@@ -598,6 +605,9 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         extra=["unit","--request-id",key,"--label","gone","--","/usr/bin/true"]
         need(json.loads(submit(["unit","--ack","durable-v1",*extra[1:]]))==pending)
         work.rmdir()
+        out,err=self.local("resource_park.py",["wake-tick"])
+        need(not err and out.strip()==("DISPATCH "+parked).encode())
+        self.terminal(parked,older)
         out,err=self.local("resource_park.py",["wake-tick"])
         need(not out and b"pending-cwd" in err)
         other="independent-unit"
@@ -617,10 +627,12 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
             for future in futures:
                 out,err=future.result()
                 need(not err and json.loads(out)==pending)
-        need(set(self.rows())=={ident})
+        need(set(self.rows())=={ident,parked})
         backlog(2)
-        next_tick=self.tick_history()
-        added=set(self.rows())-{ident}
+        out,err=self.local("resource_park.py",["service-tick"])
+        need(not err)
+        next_tick=out.strip().decode()
+        added=set(self.rows())-{ident,parked}
         need(len(added)==1 and next_tick=="DISPATCH "+next(iter(added)))
         self.terminal(next(iter(added)),other)
         need(lookup("PENDING")=={"schema":1,"lookup":"PENDING"})
@@ -628,7 +640,7 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         need(lookup("CANCELLED")=={"schema":1,"lookup":"CANCELLED"})
         work.mkdir(mode=0o700)
         submit(extra,75)
-        need(set(self.rows())=={ident}|added)
+        need(set(self.rows())=={ident,parked}|added and (older_work/"executions").read_bytes()==b"run\n")
         backlog(0)
         before=self.rows(),slot.read_bytes(),self.receipt(ident)
         self.local("resource_park.py",["freeze"])
@@ -636,7 +648,7 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         need((self.rows(),slot.read_bytes(),self.receipt(ident))==before)
         self.stop()
         print(json.dumps({"accepted_seconds":round(latency,6),"restart":True,
-                          "registrations":1,"executions":1,"independent_executions":1}),flush=True)
+                          "registrations":1,"executions":1,"independent_executions":1,"older_parked_executions":1}),flush=True)
 
     def exercise_pressure(self):
         """Two policy-boundary exits on one disposable 110-row population."""
@@ -843,6 +855,19 @@ def emit():
     for rows in proof.values():
         for name,(count,seconds) in rows.items():rows[name]=(count,round(seconds,6))
     print("R6_PROFILE "+json.dumps(proof,separators=(",",":"),allow_nan=False),file=sys.stderr,flush=True)
+import resource_runtime as runtime
+gate_init,gate_close=runtime.Gate.__init__,runtime.Gate.close
+def timed_init(self,*args,**kwargs):
+    begin=time.perf_counter()
+    gate_init(self,*args,**kwargs)
+    self.profile_name="activation" if started is None else "submission"
+    self.profile_start=time.perf_counter()
+    accumulate(operations,self.profile_name+"_wait",begin,self.profile_start)
+def timed_close(self):
+    active=self.fd is not None
+    gate_close(self)
+    if active:accumulate(operations,self.profile_name+"_hold",self.profile_start,time.perf_counter())
+runtime.Gate.__init__,runtime.Gate.close=timed_init,timed_close
 original_diagnostics=NativeDelivery.intake_diagnostics
 @contextlib.contextmanager
 def diagnostics(self):

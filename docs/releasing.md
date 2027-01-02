@@ -12,6 +12,17 @@ Before publishing:
 
 This is a planned process; no release or production deployment is authorized by this document.
 
+## v0.1.9 verification
+
+Use [milestone 15](https://github.com/git-ksk/pueue-admission/milestone/15) and
+[the release checklist](https://github.com/git-ksk/pueue-admission/issues/103).
+Repeat the [acceptance matrix](ACCEPTANCE_MATRIX.md#v018-release-checks)
+with the published v0.1.8 ZIP and tagged source as the predecessor. Apply the
+additional R01–R12 checks in the issues, including zero to one possible
+executions after uncertain enqueue and zero before any possible release.
+Use the [private dataset procedure](history-performance.md) for the current
+candidate. The previous performance exception expired with v0.1.8.
+
 ## v0.1.8 verification
 
 Before publication reconcile the [v0.1.8 milestone](https://github.com/git-ksk/pueue-admission/milestone/14),

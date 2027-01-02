@@ -2,7 +2,14 @@
 
 Notable user-facing changes will be recorded here. The project follows [Semantic Versioning](https://semver.org/) for published releases; the 0.x series is initial development.
 
-## [0.1.8] — Bounded durable intake (candidate)
+## [0.1.9] — Unreleased
+
+- Recover an interrupted dispatch before registering another job. Inspect aggregate recovery state without replay and distinguish fairness holds from resource waits.
+- Bound the two producer gate acquisitions by one deadline. Recheck the intake file and native queue before returning a lookup.
+- Separate maintenance activity, last successful action, reserved capacity and oldest eligible age.
+- Keep the clean-install boundary. No automatic activation, transfer of requests or migration of history.
+
+## [0.1.8] — Bounded durable intake
 
 - Use a clean private installation. Drain outstanding receipts on the previous instance before cutover. No import or in-place upgrade.
 - Queue up to four opt-in durable units and observe aggregate counts. A missing working directory can be skipped before an attempt. An uncertain native add still blocks replay.

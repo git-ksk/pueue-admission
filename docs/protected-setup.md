@@ -1,9 +1,9 @@
-# Protected v0.1.8 clean installation (isolated target only)
+# Protected v0.1.9 clean installation (isolated target only)
 
 This procedure creates a new independent private queue. It does not migrate or
 change your existing Pueue daemon, default configuration, history or keys.
 Check [GitHub Releases](https://github.com/git-ksk/pueue-admission/releases) for
-publication status and the reviewed v0.1.8 artifact. Obtain the full Git revision
+publication status and the reviewed v0.1.9 artifact. Obtain the full Git revision
 and checksum independently before using it; a repository checkout or candidate
 archive alone does not establish publication.
 
@@ -14,7 +14,7 @@ every Running, Queued, Paused, Stashed and revoked task. Resolve each pending
 registration, lease and cleanup fence with the old manager. Leave a shared
 queue untouched. An unresolved task or ambiguous external effect blocks cutover.
 
-A v0.1.7 or v0.1.8 installation can have an accepted request without a native row.
+A v0.1.7, v0.1.8 or v0.1.9 installation can have an accepted request without a native row.
 Stop producers first. Check outstanding [durable receipts](operator.md#durable-unit-receipts).
 Resolve them before switching, uninstalling or rolling back. Preserve the
 encrypted intake file and its cancellation history with the original state.
@@ -111,7 +111,7 @@ It never prints either key. The new private installation has its own queue and
 epoch; this is not a history migration, and numeric task IDs from an older
 queue do not establish identity in this one. On any interruption, preserve
 all evidence and inspect the outcome; do not delete state or retry setup
-blindly. There is no compatible upgrade into v0.1.8. `--enable-dispatch` explicitly
+blindly. There is no compatible upgrade into v0.1.9. `--enable-dispatch` explicitly
 allows automatic parked intake; the owner separately schedules the existing
 `resource_park.py service-tick` against this exact private HOME. Omit this option
 if parked intake is not wanted. No timer or launchd installation is automatic.
@@ -201,7 +201,7 @@ the owner's launchd domain. Enablement alone never loads a service.
 `resource-history-maintenance disable --confirm-retirement` stops new retirement
 transactions. Unload only that instance's declaration.
 
-The scheduled v0.1.8 actor runs `batch`, reselecting under fresh locks
+The scheduled v0.1.9 actor runs `batch`, reselecting under fresh locks
 before each operation. It stops after four operations or when too little
 of the shared twelve-second start budget remains for safe cleanup.
 An already-started transaction must finish safely. A manual `tick` still
@@ -235,3 +235,14 @@ selection or removing the selector holds the pinned instance. Never replace
 its pin to resolve a mismatch. Schema 1 and 2 cannot select a fresh instance.
 The old legacy quarantine fence still applies to the facade. No protected
 history or payload keys are imported. Standalone installs need no selector.
+
+The signed health sample records observation time in `last.time` and the
+last completed archive or removal in `last.last_success`. The selected
+row's age and `oldest_eligible_age_seconds` describe the pre-action scan.
+A null age means eligibility was unavailable or no candidate was found.
+`PENDING_RESERVATION` defers maintenance even after workers exit.
+Check `pending_claims` and `reserved_pressure` when HOT still appears below
+the limit. An attempted claim can already be bound, so reserved pressure
+is unknown until that handoff is resolved. Restore a missing working
+directory or use the authorized cancellation procedure for an unattempted
+request. Keep the reservation until confirmed.
