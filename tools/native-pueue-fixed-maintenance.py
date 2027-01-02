@@ -63,7 +63,32 @@ def producer(root, mode):
     # packaged worker is executed normally by the actual private daemon.
     with patch.object(rt.HOST,"disk_free_bytes",return_value=9*2**30), \
          patch.object(ConfiguredEndpoint,"call",call):
+        if mode=="pending":
+            import resource_intake
+            import resource_migration_route as route
+            read=resource_intake.read
+            seen=[]
+            def inspect(t):
+                claim=read(t)
+                seen.append(claim is not None)
+                return claim
+            with patch.object(route,"login_home",return_value=root/"synthetic-login-home-canary"),patch.object(
+                    resource_intake,"read",inspect),patch.object(
+                    maintenance.FixedMaintenance,"reserve",side_effect=AssertionError("spent reservation")) as reserve:
+                result=maintenance.main(["tick"])
+            need(result==75 and seen==[True] and not reserve.called)
+            return result
         return maintenance.main(["tick"])
+
+
+def configure_dummy(self):
+    policy_root=self.state/"resource-maintenance-v1";policy_root.mkdir(mode=0o700)
+    pin=json.loads((self.state/"resource-protected-delivery-v1.json").read_text())
+    policy=policy_root/"policy.py";policy.write_bytes(DUMMY);policy.chmod(0o600)
+    meta=policy_root/"policy.json"
+    meta.write_text(json.dumps({"schema":1,"deployment":pin["deployment"],"queue_config":pin["queue_config"],
+                                "manager_config":pin["manager_config"],"policy_sha256":hashlib.sha256(DUMMY).hexdigest()}));meta.chmod(0o600)
+    return policy_root,policy
 
 
 class MaintenanceFixture(Fixture):
@@ -88,12 +113,7 @@ class MaintenanceFixture(Fixture):
         before=self.rows()
         self.direct("tick",expected=75);need(self.rows()==before)
         self.stage="configure-dummy"
-        policy_root=self.state/"resource-maintenance-v1";policy_root.mkdir(mode=0o700)
-        pin=json.loads((self.state/"resource-protected-delivery-v1.json").read_text())
-        policy=policy_root/"policy.py";policy.write_bytes(DUMMY);policy.chmod(0o600)
-        meta=policy_root/"policy.json"
-        meta.write_text(json.dumps({"schema":1,"deployment":pin["deployment"],"queue_config":pin["queue_config"],
-                                    "manager_config":pin["manager_config"],"policy_sha256":hashlib.sha256(DUMMY).hexdigest()}));meta.chmod(0o600)
+        policy_root,policy=configure_dummy(self)
         self.stage="denials"
         self.direct("clean","0"*32,expected=75)
         self.direct("tick","--","/usr/bin/true",expected=75)

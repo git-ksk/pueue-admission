@@ -551,6 +551,14 @@ class HistoryFixture(Fixture):
         backlog(1)
         proof=slot.read_bytes()
         need(all(v not in proof for v in (key.encode(),b"fresh-async-label",b"executions")))
+        self.stage="fixed-maintenance-reservation"
+        (self.root/"maintenance-fixture").write_bytes(b"isolated\n")
+        maintenance_fixture["configure_dummy"](self)
+        def check_reservation():
+            maintenance_fixture["MaintenanceFixture"].command(self,"pending",expected=75)
+            backlog(1)
+            need(not self.rows() and slot.read_bytes()==proof)
+        check_reservation()
         self.stage="durable-restart"
         authority=json.loads((self.q/"worker-authority.json").read_bytes())
         self.stop()
@@ -563,6 +571,7 @@ class HistoryFixture(Fixture):
             need(refused.returncode==1 and b"preserve compatible generation" in refused.stderr
                  and os.readlink(link)==active and slot.read_bytes()==proof)
         self.restore({**authority,"starts":self.starts,"rows":digest(canonical({}))})
+        check_reservation()
         need(lookup("PENDING")=={"schema":1,"lookup":"PENDING"})
         self.local("resource-status",["--json","--request-id",key],expected=75)
         submit(args,75)
@@ -661,6 +670,64 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         submit(extra,75)
         need(set(self.rows())=={ident,parked}|added and (older_work/"executions").read_bytes()==b"run\n")
         backlog(0)
+        self.stage="restored-priority"
+        # No controller progress while the first claim is unavailable.
+        # Fill all slots, confirm a duplicate at capacity, then restore it.
+        pending_keys=["restored-head","waiting-one","waiting-two","waiting-three"]
+        accepted={}
+        holds=[]
+        def queue_claim(name,expected=0):
+            directory=self.root/("work-"+name)
+            directory.mkdir(mode=0o700,exist_ok=True)
+            self.last_route_wall={}
+            out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",name,
+                "--label","priority","--",PY,"-I","-B","-c",START_PROBE],cwd=directory,expected=expected,
+                profile=not expected)
+            if not expected:
+                ops=self.last_route_wall["intake_profile"]["operations"]
+                holds.append({k:ops[k][1] for k in ("activation_wait","activation_hold","submission_wait","submission_hold")})
+            if expected:
+                need(not out and b"INTAKE HOLD stage=pending-capacity" in err.splitlines())
+            else:
+                need(not err and json.loads(out)==pending)
+                accepted.setdefault(name,time.monotonic())
+            return directory
+        self.local("resource-history-maintenance",["enable","--confirm-retirement"])
+        head=queue_claim(pending_keys[0])
+        head.rmdir()
+        for name in pending_keys[1:]:queue_claim(name)
+        backlog(4)
+        prior=self.rows(),slot.read_bytes()
+        queue_claim(pending_keys[2])
+        queue_claim("overflow",75)
+        out,err=self.local("resource-submit",["deploy","--label","blocked-deploy","--","/usr/bin/true"],
+                   cwd=other_work,expected=75)
+        need(not out and b"INTAKE HOLD stage=initial-snapshot" in err.splitlines())
+        out,err=self.local("resource-history-maintenance",["tick"])
+        need(not err and out.strip()==b"HISTORY PENDING_RESERVATION")
+        need((self.rows(),slot.read_bytes())==prior)
+        waits=[]
+        def advance(name,left):
+            previous=set(self.rows())
+            out,err=self.local("resource_park.py",["service-tick"])
+            created=set(self.rows())-previous
+            need(len(created)==1 and not err)
+            task=created.pop()
+            need(out.strip()==("DISPATCH "+task).encode())
+            self.terminal(task,name)
+            start=int((self.root/("work-"+name)/"start-ns").read_text())/1e9
+            waits.append(round(start-accepted[name],6))
+            backlog(left)
+        advance(pending_keys[1],3)
+        queue_claim("late-arrival")
+        backlog(4)
+        head.mkdir(mode=0o700)
+        remaining=[pending_keys[0],*pending_keys[2:],"late-arrival"]
+        for index,name in enumerate(remaining):advance(name,3-index)
+        need(min(waits)>0 and all((self.root/("work-"+name)/"executions").read_bytes()==b"run\n"
+             for name in accepted))
+        print(json.dumps(dict(restored_order=True,bypasses=1,claims=len(accepted),
+              maximum_ack_to_start=max(waits),instrumented_gate_seconds=holds)),flush=True)
         before=self.rows(),slot.read_bytes(),self.receipt(ident)
         self.local("resource_park.py",["freeze"])
         submit(["unit","--ack","durable-v1","--request-id","frozen-new",*extra[3:]],75)

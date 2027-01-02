@@ -192,6 +192,23 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         with self.assertRaises(rt.Deferred):self.lookup("prior-fixture-key")
         self.unchanged(held)
 
+    def test_slow_add_reply_binds_once_across_restart(self):
+        original=self.endpoint.call.side_effect
+        def slow(args):
+            result=original(args)
+            if args[0]=="add":
+                # The effect is visible but the original caller still owns the gate.
+                with self.assertRaises(rt.Deferred),rt.observation_gate():pass
+                delivery.time.sleep(0.25)
+            return result
+        with patch.object(self.endpoint.call,"side_effect",slow):
+            self.assertEqual(self.submit("slow-response"),(0,"17\n",""))
+        before=self.capture()
+        self.fresh_transport()
+        self.assertEqual(self.submit("slow-response"),(0,"17\n",""))
+        self.unchanged(before)
+        self.assertEqual((before["add"],before["enqueue"]),(2,0))
+
     def test_normal_keyed_bind_and_same_id_no_duplicate(self):
         self.assertEqual(self.submit('new-fixture-key'),(0,'17\n',''))
         self.assert_prior_unchanged();before=self.capture()
