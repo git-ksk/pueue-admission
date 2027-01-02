@@ -362,7 +362,7 @@ def reconcile(t, gate, deadline):
     t.rt.check_emergency()
     t.ctx, t.payload = ctx, payload
     try:
-        with t.intake_observation_scope(gate):
+        with t.intake_observation_scope(gate,deadline=deadline):
             snap = t.snapshot()
             t.unfinished_direct(scoped=True)
             with t._intake_read_lane() as lane:

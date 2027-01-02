@@ -31,6 +31,13 @@ class RetirementSelection(unittest.TestCase):
         self.assertEqual((result.ident,reason),("3","READY"))
         self.assertEqual(self.choose(eligible=lambda *args:False),(None,"NO_ELIGIBLE_TERMINAL"))
 
+    def test_oldest_eligible_age_is_independent_of_removal_priority(self):
+        for ident,age in (("2",300),("3",600)):
+            self.tasks[ident]["status"]["Done"]["end"]=datetime.fromtimestamp(self.now-age,timezone.utc).isoformat()
+        cold={"1":self.hot.pop("1")}
+        choice,_=actor.choose(self.tasks,self.hot,cold,"4",(),lambda op,i,*args:i!="3",self.now)
+        self.assertEqual((choice.ident,choice.age_seconds,choice.oldest_eligible_age_seconds),("1",60,300))
+
     def test_busy_across_repeated_ticks(self):
         for status in ("Paused","Queued","Running"):
             self.tasks["4"]["status"]={status:{}}
@@ -103,6 +110,12 @@ class RetirementSelection(unittest.TestCase):
                     self.assertFalse(status["stale"])
                     self.assertEqual(status["last"]["reason"],"BUDGET")
                     self.assertEqual(status["last"]["consecutive_deferred"],count)
+                for reason in ("BUSY","BUSY","PENDING_RESERVATION","NO_ELIGIBLE_TERMINAL"):
+                    actor._health(h,root,reason,None,self.now)
+                    status=actor.status(t)
+                    self.assertEqual(status["last"]["last_success"],self.now-1)
+                    self.assertIsNone(status["last"]["oldest_eligible_age_seconds"])
+                self.assertEqual(status["last"]["consecutive_deferred"],0)
                 clock.return_value+=2*actor.INTERVAL+1
                 self.assertTrue(actor.status(t)["stale"])
                 scope.return_value=nullcontext(lambda:False)

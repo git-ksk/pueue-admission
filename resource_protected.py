@@ -263,6 +263,7 @@ def activate(rt,ad,worker_spec=None,*,producer=False):
         stage="activation-gate"
         try:
             with rt.Gate(wait=30):
+                if time.monotonic()>=deadline:raise rt.LockBusy()
                 stage="activation-authority"
                 if not selected(rt):raise reject()
                 transport=InstalledTransport(rt,ad)

@@ -49,7 +49,7 @@ def numeric_ack(out,err):
     return out[:-1].decode("ascii")
 
 
-PROFILE_STAGES=("intake-start","initial-snapshot","context","precommit-budget","registration-journal","pre-add-snapshot",
+PROFILE_STAGES=("intake-start","submission-gate","preparation-deadline","initial-snapshot","context","precommit-budget","registration-journal","pre-add-snapshot",
                 "reservation","native-add","native-bind","post-bind-snapshot","registry-commit",
                 "index-commit","commit-confirmation","journal-retire")
 PROFILE_OPERATIONS=("producer_budget","unfinished_direct","release","native","verify_hot","hot_pairs","_partition")

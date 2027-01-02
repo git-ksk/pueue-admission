@@ -46,7 +46,7 @@ class EntryTests(unittest.TestCase):
         t=Mock(rt=rt)
         with patch.object(rt,"INSTALLED",True),patch.object(rt,"SOURCE_DELIVERY",None),patch.object(
                 protected,"selected",return_value=True),patch.object(protected,"InstalledTransport",return_value=t),patch.object(
-                rt,"Gate") as gate,patch.object(protected.time,"monotonic",side_effect=[10,38,40,41]):
+                rt,"Gate") as gate,patch.object(protected.time,"monotonic",side_effect=[10,36,38,40,41]):
             protected.activate(rt,ad,producer=True)
             with self.assertRaises(rt.LockBusy):delivery.NativeDelivery.producer_gate(t)
             gate.assert_called_with(wait=2)

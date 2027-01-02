@@ -342,6 +342,12 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         self.assertEqual(self.calls.count('add'),2)
         self.assertEqual(self.calls.count('enqueue'),1)
 
+    def test_registration_cannot_restart_budget_after_slow_initial_read(self):
+        with rt.Gate() as gate,self.transport.intake_observation_scope(gate,deadline=delivery.time.monotonic()+11):
+            with self.assertRaisesRegex(rt.Deferred,"insufficient registration time"):
+                self.transport.require_commit_budget()
+        self.unchanged(self.before)
+
     def test_final_registry_read_can_exhaust_commit_budget(self):
         check=park._require_no_dispatch_owner
         seen=[]

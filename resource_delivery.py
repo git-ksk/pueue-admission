@@ -251,10 +251,11 @@ class NativeDelivery:
             view.close()
 
     @contextlib.contextmanager
-    def intake_observation_scope(self,gate):
+    def intake_observation_scope(self,gate,*,deadline=None):
         if getattr(self,"_intake_observation",None) is not None or gate.fd is None:raise reject()
         pin=(gate,os.getpid(),threading.get_ident())
         self._intake_deadline=time.monotonic()+PROTECTED_INTAKE_BUDGET_SECONDS
+        if deadline is not None:self._intake_deadline=min(self._intake_deadline,deadline)
         self._intake_observation=pin
         try:yield
         finally:
@@ -285,7 +286,7 @@ class NativeDelivery:
 
     def intake_stage(self,stage):
         # Constant, privacy-safe failure diagnostics. No request ID/argv/tokens.
-        if stage not in ("pending-capacity","precommit-budget","initial-snapshot","context","registration-journal","pre-add-snapshot",
+        if stage not in ("submission-gate","preparation-deadline","pending-capacity","precommit-budget","initial-snapshot","context","registration-journal","pre-add-snapshot",
                          "reservation","native-add","native-bind","post-bind-snapshot",
                          "registry-commit","index-commit","commit-confirmation","journal-retire"):raise reject()
         if getattr(self,"_intake_active",False):
@@ -843,7 +844,9 @@ class NativeDelivery:
         deadline=getattr(self,"_producer_gate_deadline",None)
         remaining=30 if deadline is None else deadline-time.monotonic()
         if remaining<=0:
+            self.intake_stage("preparation-deadline")
             raise self.rt.LockBusy()
+        self.intake_stage("submission-gate")
         gate=self.rt.Gate(wait=remaining)
         if deadline is not None and time.monotonic()>=deadline:
             gate.close()
