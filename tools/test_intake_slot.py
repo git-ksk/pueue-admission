@@ -64,6 +64,19 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(collision.read_bytes(),b"unrelated")
         self.assertEqual(self.path.read_bytes(),before)
 
+    def test_failed_staging_close_leaves_no_partial_claim(self):
+        import contextlib
+        original=os.fdopen
+        @contextlib.contextmanager
+        def close_error(fd,mode,*args,**kwargs):
+            with original(fd,mode,*args,**kwargs) as stream:
+                yield stream
+            if mode=="wb":raise OSError("synthetic close fault")
+        with patch.object(os,"fdopen",close_error),self.assertRaisesRegex(OSError,"synthetic close fault"):
+            self.change(None,self.claim)
+        self.assertEqual(list(self.path.parent.iterdir()),[self.path])
+        self.assertIsNone(slot.read(self.t))
+
     def test_cancel_and_attempt_race_has_one_durable_winner(self):
         import resource_runtime as rt
         from concurrent.futures import ThreadPoolExecutor

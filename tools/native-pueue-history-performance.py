@@ -153,13 +153,13 @@ def repeat_capacity(count, prior_rows):
     return 2*count
 
 class HistoryFixture(Fixture):
-    def local(self,program,args,*,cwd=None,expected=0,profile=False):
+    def local(self,program,args,*,cwd=None,expected=0,profile=False,traced=False):
         need(program in ("resource-submit","resource_park.py","resource-status","resource-guard","resource-history-maintenance"))
         # The test subprocess has a separate observation ceiling, not a
         # product retry window. Timeout is failure and must not replay intake.
         timeout=INTAKE_OBSERVATION_SECONDS if program=="resource-submit" else 60
         need(not profile or program=="resource-submit")
-        traced=getattr(self,"profile_stages",False) and args==["service-tick"] and program=="resource_park.py"
+        need(not traced or (args==["service-tick"] and program=="resource_park.py" and self.profile_stages))
         entry=PHASE_ENTRY if traced else PROFILE_ENTRY if profile else ENTRY
         result=subprocess.run([PY,"-I","-B","-c",entry,str((self.manager/".local/bin").resolve()),str(self.normal),program,*args],
             env=self.runtime,cwd=cwd or self.root,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
@@ -390,7 +390,7 @@ class HistoryFixture(Fixture):
         accepted=elapsed_seconds(time.monotonic()-started,INTAKE_OBSERVATION_SECONDS)
         need(not err and json.loads(out)=={"schema":1,"state":"PENDING"} and self.rows()==before)
         start=time.monotonic()
-        out,err=self.local("resource_park.py",["service-tick"])
+        out,err=self.local("resource_park.py",["service-tick"],traced=self.profile_stages)
         service=finite_wall(time.monotonic()-start)
         rows=self.rows()
         new=set(rows)-set(before)

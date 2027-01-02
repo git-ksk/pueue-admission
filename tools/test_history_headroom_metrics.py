@@ -106,6 +106,20 @@ class HistoryHeadroomMetrics(unittest.TestCase):
             with self.subTest(count=count,prior=prior),self.assertRaises(RuntimeError):
                 capacity(count,prior)
 
+    def test_profile_on_numeric_tick_does_not_require_a_second_registration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            f=Fixture(Path(folder),"/client","/daemon")
+            f.profile_stages=True
+            result=subprocess.CompletedProcess([],0,b"DISPATCH 1\n",b"")
+            with patch.object(subprocess,"run",return_value=result) as run:
+                self.assertEqual(f.tick_history(),"DISPATCH 1")
+                self.assertIn(M["ENTRY"],run.call_args.args[0])
+                values=dict.fromkeys(("controller_wait","selection","registration","dispatch","release","enqueue"),1)
+                result.stderr=b"SERVICE_PROFILE "+json.dumps(values).encode()+b"\n"
+                f.local("resource_park.py",["service-tick"],traced=True)
+                self.assertIn(M["PHASE_ENTRY"],run.call_args.args[0])
+                self.assertEqual(f.service_profile,values)
+
     def test_tick_preserves_command_and_captures_raw_elapsed(self):
         f=object.__new__(Fixture)
         seen=[]
