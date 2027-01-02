@@ -20,7 +20,7 @@ import sys
 import sysconfig
 import zipfile
 
-VERSION="0.1.8"
+VERSION="0.1.9"
 HISTORY_VERSION="0.1.6"
 PREVIOUS_VERSION="0.1.5"
 HISTORICAL_UPGRADE_VERSION="0.1.4"
@@ -245,7 +245,7 @@ def parse_artifact(raw,expected_sha,revision):
     version=recorded.get("version") if type(recorded) is dict else None
     # Exact historical inventory/version pairs only. Never infer a version
     # from a subset or allow an unknown provider/metadata schema.
-    inventories=((SOURCE_FILES,) if version in (VERSION,"0.1.7") else
+    inventories=((SOURCE_FILES,) if version in (VERSION,"0.1.8","0.1.7") else
                  (HISTORY_SOURCE_FILES,) if version==HISTORY_VERSION else
                  (PREVIOUS_SOURCE_FILES,) if version in (PREVIOUS_VERSION,HISTORICAL_UPGRADE_VERSION,HISTORICAL_PREVIOUS_VERSION,HISTORICAL_FULL_VERSION) else
                  (PREVIOUS_ROUTE_SOURCE_FILES,RELEASED_SOURCE_FILES) if version==LEGACY_VERSION else ())
@@ -274,10 +274,21 @@ def sync_dir(path):
     finally:os.close(fd)
 
 
-def write_file(path,raw,mode):
+def write_file(path,raw,mode,*,staging=False):
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,"wb") as f:
-        f.write(raw);f.flush();os.fchmod(f.fileno(),mode);os.fsync(f.fileno())
+    owned=None
+    try:
+        with os.fdopen(fd,"wb") as f:
+            if staging:owned=os.fstat(fd)
+            f.write(raw);f.flush();os.fchmod(f.fileno(),mode);os.fsync(f.fileno())
+    except BaseException:
+        if owned is not None:
+            try:
+                if os.path.samestat(owned,path.lstat()):path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    return owned
 
 
 def populate(folder,raw,external_sha,revision):

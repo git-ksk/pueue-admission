@@ -234,7 +234,7 @@ class Fixture:
                             env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
             lines=result.splitlines()
             need(b"File custody: "+expected.encode("ascii") in lines)
-            need(b"Version 0.1.8 revision "+revision.encode("ascii")+b" artifact SHA256 "+sha.encode("ascii") in lines)
+            need(b"Version 0.1.9 revision "+revision.encode("ascii")+b" artifact SHA256 "+sha.encode("ascii") in lines)
         self.stage="doctor-before-prepare"
         doctor("NOT_PREPARED")
         self.run([setup,"prepare","--confirm-private"])
@@ -253,7 +253,7 @@ class Fixture:
 from pathlib import Path
 g=Path(sys.argv[1]);sys.path.insert(0,str(g))
 import resource_package as pkg
-if pkg.verify_generation(g)["version"]=="0.1.8":
+if pkg.verify_generation(g)["version"]=="0.1.9":
     import resource_runtime as rt,resource_history_index as hi,resource_migration_route as route
     normal=rt.H.parent/"synthetic-login-home-canary"
     assert rt.H==Path.home() and rt.H.parent.name.startswith("pahome-") and normal.is_dir()
@@ -266,7 +266,7 @@ if pkg.verify_generation(g)["version"]=="0.1.8":
         raw,_=hi._read(fd,hi.MANIFEST,hi.MANIFEST_LIMIT)
         manifest=h.index._decode(hi.MANIFEST,w.epoch,raw)
         assert hi._sha(raw)==r["manifest_sha256"] and manifest["schema"]==2 and manifest["kind"]=="fresh"
-        assert manifest["source_version"]=="0.1.8" and manifest["pairs"]==0 and manifest["native_tail"] is None
+        assert manifest["source_version"]=="0.1.9" and manifest["pairs"]==0 and manifest["native_tail"] is None
     assert (rt.S/"resource-history-fresh-required-v1.json").is_file()
     # Bind the already verified empty manager to a disposable host selector.
     # The rest of this lifecycle uses the pinned route, including restart,

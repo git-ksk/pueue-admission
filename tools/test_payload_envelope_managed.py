@@ -74,6 +74,40 @@ class ManagedTests(unittest.TestCase):
         rebuilt.enter(bound,self.attempt)
         return rebuilt.consume(bound,self.payload,self.attempt)
 
+    def test_continuity_reads_are_bounded_per_scan(self):
+        from unittest.mock import patch
+        for i in range(1,6):
+            self.register(self.context(str(i).encode()),self.binding(str(i)*32,str(i)))
+        with patch.object(self.lane,"_continuity",wraps=self.lane._continuity) as reads:
+            self.assertEqual(len(self.lane.current_projection()),5)
+            self.assertEqual(reads.call_count,3)
+
+    def test_nonprojecting_scan_rejects_in_place_drift(self):
+        from unittest.mock import patch
+        bound=self.register()
+        path=self.history/(bound.token+".bound")
+        pin=self.lane._history_pin
+        calls=[]
+        def mutate(names):
+            calls.append(True)
+            if len(calls)==2:path.write_bytes(b"corrupt")
+            return pin(names)
+        with patch.object(self.lane,"_history_pin",side_effect=mutate),self.assertRaises(PayloadUnavailable):
+            self.lane._current()
+        self.assertEqual(len(calls),2)
+
+    def test_replaced_directory_after_scan_is_rejected(self):
+        from unittest.mock import patch
+        self.register()
+        scan=self.lane._scan_generation
+        def replace_dir(*args):
+            result=scan(*args)
+            self.history.rename(self.root/"previous")
+            self.history.mkdir(mode=0o700)
+            return result
+        with patch.object(self.lane,"_scan_generation",side_effect=replace_dir),self.assertRaises(PayloadUnavailable):
+            self.lane.current_projection()
+
     def test_bytes_native_scope_and_once(self):
         bound=self.register()
         self.assertEqual(self.reopen().inspect(bound),self.payload)

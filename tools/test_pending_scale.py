@@ -37,6 +37,7 @@ class PendingScale(unittest.TestCase):
         for _,record in cold:
             record["binding"]["queue"]=self.scope.deployment
             record["terminal_facts"]=schema.fact(record)
+        cold[0][1]["alias"]=lane.request_alias(b"archived-key")
         runtime=root["runtime"]
         runtime.update(removed_count=len(cold),aborted_count=0,retirement=None,pair_count=count,
                        projection=projection.archive_bootstrap(time.time(),(
@@ -72,8 +73,45 @@ class PendingScale(unittest.TestCase):
         self.assertEqual(self.submit("new-unit"),(rc,out,err))
         self.assertEqual(self.capture(),before)
         self.assertEqual(self.lookup("prior-fixture-key"),("MATCH","10001"))
-        print("SYNTHETIC_INTAKE",count,round(elapsed,6),"hot=1 native=1")
+        import resource_runtime as rt
+        metrics={}
+        for key,expected in (("new-unit","PENDING"),("archived-key","ARCHIVED"),
+                            ("prior-fixture-key","MATCH"),("missing-key","NOT_FOUND")):
+            started=time.monotonic()
+            with rt.observation_gate() as gate:
+                self.assertEqual(self.transport.observe_request(gate,started+4,key,durable=True)[0],expected)
+            metrics[expected]=round(time.monotonic()-started,6)
+        self.assertEqual(self.capture(),before)
+        transition=intake.transition
+        def cancel_write(t,*args,**kwargs):
+            self.assertIsNone(t._dispatch_custody)
+            self.assertIsNone(t._intake_observation)
+            return transition(t,*args,**kwargs)
+        with rt.Gate() as gate,patch.object(intake,"transition",side_effect=cancel_write) as write:
+            intake.cancel(self.transport,gate,"new-unit")
+            write.assert_called_once()
+        started=time.monotonic()
+        with rt.observation_gate() as gate:
+            self.assertEqual(self.transport.observe_request(gate,started+4,"new-unit",durable=True)[0],"CANCELLED")
+        metrics["CANCELLED"]=round(time.monotonic()-started,6)
+        self.assertEqual(self.capture(),before)
+        print("SYNTHETIC_INTAKE",count,round(elapsed,6),"hot=1 native=1",metrics)
 
+    def test_same_bytes_replacement_during_lookup(self):
+        from resource_payload import PayloadUnavailable
+        self.populate(3)
+        path=self.state/intake.NAME
+        lookup=self.b3.index.lookup_alias
+        def replace(alias):
+            tmp=path.with_suffix(".new")
+            tmp.write_bytes(path.read_bytes())
+            tmp.chmod(0o600)
+            tmp.replace(path)
+            return lookup(alias)
+        with patch.object(self.b3.index,"lookup_alias",side_effect=replace),self.assertRaises(PayloadUnavailable):
+            self.lookup("missing-fixture-key")
+
+    def test_1000(self):self.exercise(1000)
     def test_small(self):self.exercise(3)
     def test_128(self):self.exercise(128)
     def test_200(self):self.exercise(200)

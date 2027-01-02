@@ -121,3 +121,29 @@ for i in 1 2 3; do "${driver[@]}" "${cache[@]}" --measure-durable || break; done
 Growth appends real native work. Retain the original seed argument.
 Do not repair a failed run by editing the receipt. Synthetic 10,000-key
 checks with one active row exclude process startup and native transport.
+
+For a small numeric comparison use a separate fresh cache with
+`--seed-count 3 --small-series`. This runs exactly three deploy/unit
+pairs and never qualifies for R6. For separate phase timings combine
+`--profile-stages` with `--measure-durable` on an isolated cache. Controller
+wait, selection, registration and dispatch are separate intervals. Release
+includes enqueue and both are part of dispatch. The outer wall clock also
+includes startup and exit. Keep profiles out of uninstrumented comparisons.
+
+### Evidence and interrupted runs
+
+Numeric repeats and durable measurements create an owner-private
+`trials-<digest>-<nonce>.jsonl` beside the cache receipt or beside the dataset for
+explicit reuse. Keep the file private. Each STARTED event must have a
+matching VERIFIED result. A missing or truncated completion leaves the effect
+unknown. Preserve the evidence and consumed receipt. Never replace a failed
+sample. Fewer than three verified trials per route leaves the comparison
+incomplete. Instrumented gate wait and hold measurements are separate.
+
+The optional `--exercise-wake` modes `notification`, `timer` and `combined`
+require permission to load and remove a disposable GUI LaunchAgent. Each
+uses a synthetic login and an isolated daemon. Only the timer case removes
+WatchPaths. Only the notification case removes StartInterval. Measure child
+start from the probe and distinguish it from a successful service exit.
+`--exercise-pressure` seeds 110 new terminal jobs and tests restoration
+and cancellation separately under default policy. Neither test consumes R6.

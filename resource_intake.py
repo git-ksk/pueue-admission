@@ -193,6 +193,18 @@ def confirm(t, gate, claim):
         raise reject()
 
 
+def observation_pin(t):
+    if not enabled(t):
+        return None
+    from resource_runtime import observation_identity
+    path=t.rt.S / NAME
+    before=observation_identity(path.lstat())
+    digest=hashlib.sha256(pkg.private_file(path,LIMIT,0o600)).digest()
+    if before!=observation_identity(path.lstat()):
+        raise reject()
+    return before,digest
+
+
 def observed(t, gate, alias=None):
     """Do not report a cancellation or absence after an unsynced rename."""
     expected=inventory(t)
@@ -248,16 +260,20 @@ def transition(t, gate, prior, after, *, cancel=False):
         updated=tuple(after if c==prior else c for c in claims if c!=prior or after is not None)
     raw = seal(t, t.endpoint.activation_raw, updated, aliases)
     tmp = path.with_name(NAME + "." + os.urandom(16).hex())
-    pkg.write_file(tmp, raw, 0o600)
+    owned=pkg.write_file(tmp, raw, 0o600,staging=True)
     try:
-        if inventory(t) != expected or gate.fd is None:
+        if inventory(t) != expected or gate.fd is None or not os.path.samestat(owned,tmp.lstat()):
             raise reject()
         os.replace(tmp, path)
-        pkg.sync_dir(path.parent)
-        if inventory(t) != (updated, aliases):
-            raise reject()
-    finally:
-        tmp.unlink(missing_ok=True)
+    except BaseException:
+        try:
+            if os.path.samestat(owned,tmp.lstat()):tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    pkg.sync_dir(path.parent)
+    if inventory(t) != (updated, aliases):
+        raise reject()
 
 
 def accept(t, gate, token):
@@ -297,11 +313,18 @@ def cancel(t, gate, request):
     if (claim is None or claim.phase != "ACCEPTED" or park.journal_exists()
             or t.rt.exists_strict(park.REGISTRATION)):
         raise reject()
-    t.snapshot()
-    t.unfinished_direct()
-    t.preflight_token(claim.token)
-    decision,_ = t.history_runtime.decide_request(gate,lane,claim.context)
-    if decision.kind is not DecisionKind.VERIFIED_MISS:
+    # The controller and start gate exclude publishers. Use the same
+    # per-read custody and lineage scopes as intake, dropping all views
+    # before writing the cancellation. Keep the original tick alarm.
+    with t.intake_observation_scope(gate):
+        t.snapshot()
+        t.unfinished_direct(scoped=True)
+        with t._intake_read_lane() as current:
+            t.preflight_token(claim.token,lane=current)
+            decision,_ = t.history_runtime.decide_request(gate,current,claim.context)
+        if decision.kind is not DecisionKind.VERIFIED_MISS:
+            raise reject()
+    if park.journal_exists() or t.rt.exists_strict(park.REGISTRATION):
         raise reject()
     transition(t,gate,claim,None,cancel=True)
 
@@ -350,7 +373,7 @@ def reconcile(t, gate, deadline):
     t.rt.check_emergency()
     t.ctx, t.payload = ctx, payload
     try:
-        with t.intake_observation_scope(gate):
+        with t.intake_observation_scope(gate,deadline=deadline):
             snap = t.snapshot()
             t.unfinished_direct(scoped=True)
             with t._intake_read_lane() as lane:

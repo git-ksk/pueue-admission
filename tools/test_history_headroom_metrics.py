@@ -106,6 +106,20 @@ class HistoryHeadroomMetrics(unittest.TestCase):
             with self.subTest(count=count,prior=prior),self.assertRaises(RuntimeError):
                 capacity(count,prior)
 
+    def test_profile_on_numeric_tick_does_not_require_a_second_registration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            f=Fixture(Path(folder),"/client","/daemon")
+            f.profile_stages=True
+            result=subprocess.CompletedProcess([],0,b"DISPATCH 1\n",b"")
+            with patch.object(subprocess,"run",return_value=result) as run:
+                self.assertEqual(f.tick_history(),"DISPATCH 1")
+                self.assertIn(M["ENTRY"],run.call_args.args[0])
+                values=dict.fromkeys(("controller_wait","selection","registration","dispatch","release","enqueue"),1)
+                result.stderr=b"SERVICE_PROFILE "+json.dumps(values).encode()+b"\n"
+                f.local("resource_park.py",["service-tick"],traced=True)
+                self.assertIn(M["PHASE_ENTRY"],run.call_args.args[0])
+                self.assertEqual(f.service_profile,values)
+
     def test_tick_preserves_command_and_captures_raw_elapsed(self):
         f=object.__new__(Fixture)
         seen=[]
@@ -179,6 +193,30 @@ class HistoryHeadroomMetrics(unittest.TestCase):
                  ["direct-review","direct-build","direct-heavy","direct-emulator","direct-simulator"])
             self.assertEqual(seen[-4][1],"build")
             self.assertFalse(hasattr(f,"headroom_repeat_results"))
+
+    def test_partial_measurements_survive_failure_and_interrupt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            f=object.__new__(Fixture)
+            f.trial_path=Path(folder)/"events"
+            M["exclusive_file"](f.trial_path,b"")
+            seen=[]
+            f.rows=lambda:dict.fromkeys(range(128+len(seen)))
+            f.local=lambda program,argv:(GOOD_GUARD,b"")
+            def run(route,*args,**kwargs):
+                seen.append(route)
+                if len(seen)==4:raise RuntimeError("private")
+                return {"seconds":1},1,1 if route=="unit" else None
+            f.run_current_route=run
+            with self.assertRaises(RuntimeError):f.repeat_headroom(3)
+            def stop():raise KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt):f.trial("durable",1,132,stop)
+            raw=f.trial_path.read_text()
+            self.assertNotIn("private",raw)
+            self.assertEqual([json.loads(line)["outcome"] for line in raw.splitlines()],
+                             ["STARTED","VERIFIED"]*3+["STARTED","FAILED_EFFECT_UNKNOWN","STARTED"])
+            f.trial_path.chmod(0o644)
+            with self.assertRaises(Exception):f.trial("unit",1,133,lambda:seen.append("unexpected"))
+            self.assertEqual(len(seen),4)
 
     def test_repeat_order_unique_modes_actual_count_and_summary(self):
         f=object.__new__(Fixture)
@@ -281,7 +319,9 @@ class ReusableHistoryTests(unittest.TestCase):
         self.assertEqual(args(required+["--cache-dir","/tmp/test","--seed-count","3","--grow-to","200"]).grow_to,200)
         self.assertEqual(args(required+["--reuse","path","--dataset-sha256","digest"]).reuse,Path("path"))
         self.assertEqual(args(required+["--cache-dir","/tmp/test","--seed-count","128","--repeat-headroom","3"]).seed_count,128)
-        for more in ([],["--reuse","path"],["--create","128","--reuse","path"],
+        self.assertTrue(args(required+["--cache-dir","path","--seed-count","3","--small-series"]).small_series)
+        for more in ([],["--reuse","path"],["--create","3","--small-series"],
+                     ["--cache-dir","path","--seed-count","128","--small-series"],["--create","128","--reuse","path"],
                      ["--create","3","--grow-to","128"],
                      ["--cache-dir","path","--seed-count","200","--grow-to","200"],
                      ["--cache-dir","path","--seed-count","3","--grow-to","128","--measure-durable"],
@@ -292,6 +332,12 @@ class ReusableHistoryTests(unittest.TestCase):
             with self.subTest(more=more),contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
                 args(required+more)
 
+    def test_retained_rows_are_counted_once(self):
+        p=dict(identities=10000,hot=1,native=3,retained=2,removed=9997)
+        M["verify_population"](p,3)
+        for k in p:
+            with self.assertRaises(RuntimeError):M["verify_population"]({**p,k:p[k]+1},3)
+
     def test_manifest_rejects_format_instance_and_tree_changes_before_start(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory(prefix="pahome-",dir="/tmp") as folder:
@@ -300,13 +346,13 @@ class ReusableHistoryTests(unittest.TestCase):
             a=SimpleNamespace(artifact=binary,sha256=M["digest"](binary.read_bytes()),revision="a"*40)
             state=root/"evidence";state.write_bytes(b"original");state.chmod(0o600)
             pins=M["identity"](f,a)
-            data={**pins,"files":M["tree_digest"](root),"count":128}
+            data={**pins,"files":M["tree_digest"](root),"count":128,"population":M["hot_population"](128)}
             raw=M["canonical"](data);sha=M["digest"](raw)
             seal=root/M["SEAL"];M["exclusive_file"](seal,raw)
             check=M["load_manifest"]
             self.assertEqual(check(f,a,sha),data)
             with self.assertRaises(RuntimeError):check(f,a,"0"*64)
-            for key,bad in (("format","older"),("revision","b"*40),("instance",[]),("count",True)):
+            for key,bad in (("format","older"),("revision","b"*40),("instance",[]),("count",True),("population",M["hot_population"](127))):
                 altered=M["canonical"]({**data,key:bad});seal.write_bytes(altered)
                 with self.assertRaises(RuntimeError):check(f,a,M["digest"](altered))
             seal.write_bytes(raw);state.write_bytes(b"tampered")

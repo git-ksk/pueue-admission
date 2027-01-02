@@ -97,13 +97,25 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual((self.registry_bytes(),self.index.read_bytes(),json.dumps(self.queue,sort_keys=True)),before)
         self.assertFalse(self.journal.exists())
 
+    def test_pending_does_not_preempt_interrupted_dispatch(self):
+        ident,token=self.parked(0,3)
+        self.interrupt_first_dispatch(ident,token)
+        with patch("resource_intake.read",return_value=object()), \
+             patch("resource_intake.reconcile",side_effect=AssertionError("second owner")):
+            self.assertEqual(self.service(),("","DISPATCH WAIT pre-release-intent-recovered"))
+        self.assertEqual(park.read()[ident]["phase"],"parked")
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.enqueued,[])
+
     def test_capacity_31_with_arrival_has_room_to_recover(self):
         ident,token=self.capacity_fixture(31)
         self.interrupt_first_dispatch(ident,token)
-        self.assertEqual(self.submit_capacity(self.request),"16")
-        self.assert_capacity_refused()
+        with self.assertRaisesRegex(rt.Deferred,"dispatch recovery required"):
+            self.submit_capacity(self.request)
+        self.assertFalse(self.journal.exists())
         self.assertEqual(self.service(),("","DISPATCH WAIT pre-release-intent-recovered"))
         self.assertEqual(self.enqueued,[])
+        self.assertEqual(self.submit_capacity(self.request),"16")
         self.assertEqual(self.service(),("DISPATCH "+ident,""))
         self.assertEqual(self.enqueued,[ident]);self.assertEqual(self.calls.count("add"),1)
 
@@ -127,7 +139,7 @@ class DispatchPreflight(unittest.TestCase):
         self.interrupt_first_dispatch(ident,token)
         # Simulate the one extra ID admitted by the previous parked-only
         # limit, but write it through the real producer and custody.
-        with patch.object(park,"MAX_PARKED",park.MAX_PARKED+1):
+        with patch.object(park,"MAX_PARKED",park.MAX_PARKED+1),patch.object(park,"_require_no_dispatch_owner"):
             self.assertEqual(self.submit_capacity(self.request),"16")
         self.fresh_transport()
         return ident,token
@@ -201,6 +213,31 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
         self.assertEqual(self.registry_bytes(),statuses);self.assertEqual(self.enqueued,[])
 
+    def test_compound_after_index_commit_and_controller_contention(self):
+        from pathlib import Path
+        ident,token=self.parked(0,3)
+        self.interrupt_first_dispatch(ident,token)
+        original=Path.unlink
+        def interrupt(path,*args,**kwargs):
+            if path==park.REGISTRATION:raise OSError("interrupted before journal retirement")
+            return original(path,*args,**kwargs)
+        with patch.object(park,"_require_no_dispatch_owner"),patch.object(Path,"unlink",interrupt):
+            with self.assertRaisesRegex(rt.Deferred,"registration uncertain"):
+                self.submit_capacity(self.request)
+        self.assertEqual(park.read()["16"]["phase"],"parked")
+        before=self.journal.read_bytes(),self.index.read_bytes(),self.registry_bytes()
+        with rt.lock(rt.S/"resource-park-controller.lock"):
+            self.assertEqual(self.service(),("","DISPATCH WAIT lock-busy"))
+        for _ in range(2):
+            self.fresh_transport()
+            self.assertEqual(self.service(),("","DISPATCH WAIT compound-recovery-hold"))
+            with rt.observation_gate() as gate:
+                self.assertEqual(park.recovery_status(self.transport,gate)["phase"],"COMPOUND_HOLD")
+            self.assertEqual((self.journal.read_bytes(),self.index.read_bytes(),self.registry_bytes()),before)
+            self.assertEqual(self.calls.count("add"),1)
+            self.assertEqual(self.enqueued,[])
+            self.absent_release(token)
+
     def test_capacity_does_not_block_reconcile_of_an_already_accepted_journal(self):
         from test_registration_recovery import RecoveryTests
         ident,token=self.capacity_fixture(32)
@@ -209,11 +246,19 @@ class DispatchPreflight(unittest.TestCase):
         # Prior release accepted the native add, then stopped before registry
         # commit. Explicit #63 reconciliation must not be treated as intake.
         with patch.object(park,"MAX_PARKED",park.MAX_PARKED+1), \
-             patch.object(park,"save",side_effect=OSError("synthetic write interruption")):
+             patch.object(park,"_require_no_dispatch_owner"),patch.object(park,"save",side_effect=OSError("synthetic write interruption")):
             with self.assertRaisesRegex(rt.Deferred,"registration uncertain"):
                 self.submit_capacity(self.request)
         self.assertTrue(self.journal.exists())
-        self.assertEqual(self.service(),("","DISPATCH HOLD authority"))
+        before=self.journal.read_bytes(),self.registry_bytes()
+        for _ in range(2):
+            self.assertEqual(self.service(),("","DISPATCH WAIT compound-recovery-hold"))
+            with rt.Gate() as gate:
+                report=park.recovery_status(self.transport,gate)
+            self.assertEqual(report["phase"],"COMPOUND_HOLD")
+            self.assertNotIn(token,json.dumps(report))
+            self.assertEqual((self.journal.read_bytes(),self.registry_bytes()),before)
+            self.assertEqual(self.enqueued,[])
         RecoveryTests.recover(self)
         self.assertEqual(len(park._reserved_stashes(park.read())),33)
         self.assertEqual(self.service(),("","DISPATCH WAIT pre-release-intent-recovered"))
@@ -483,6 +528,22 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(park.read()[ident]["phase"],"dispatching")
         self.assertEqual(self.service(),("","DISPATCH WAIT authority-hold"))
         self.assertEqual(self.enqueued,[]);self.assertNotIn("add",self.calls)
+        before=self.registry_bytes(),self.index.read_bytes()
+        with rt.observation_gate() as gate:
+            report=park.recovery_status(self.transport,gate)
+            self.assertEqual(report["phase"],"DISPATCH_UNCERTAIN")
+            self.assertNotIn(token,json.dumps(report))
+            witness=park._dispatch_witness
+            def changed(**kwargs):
+                value=witness(**kwargs)
+                if not getattr(changed,"once",False):
+                    changed.once=True
+                    park.save(ident,park.read()[ident])
+                return value
+            with patch.object(park,"_dispatch_witness",side_effect=changed):
+                report=park.recovery_status(self.transport,gate)
+            self.assertEqual(report["phase"],"REGISTRY_UNVERIFIED")
+        self.assertEqual((self.registry_bytes(),self.index.read_bytes()),before)
 
     def test_confirmed_enqueue_records_dispatched_despite_unrelated_post_ack_lease_drift(self):
         ident,token=self.parked(0,3)
@@ -525,7 +586,13 @@ class DispatchPreflight(unittest.TestCase):
         self.assertEqual(park.read()[ident]["phase"],"dispatching")
         self.assertEqual(self.enqueued,[ident])
         self.assertTrue((self.history/(token+".release")).exists())
-        self.assertNotIn("add",self.calls)
+        release=self.history/(token+".release")
+        before=release.stat().st_ino,release.read_bytes()
+        for _ in range(2):
+            self.service()
+            self.assertEqual(self.enqueued,[ident])
+            self.assertEqual((release.stat().st_ino,release.read_bytes()),before)
+            self.assertNotIn("add",self.calls)
 
     def test_confirmed_enqueue_target_inode_drift_holds(self):self._post_ack_drift("target")
 

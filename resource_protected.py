@@ -259,12 +259,16 @@ def activate(rt,ad,worker_spec=None,*,producer=False):
         # The initial root witness must not race a publisher. Release this
         # gate before payload preparation. submit acquires its own gate and
         # revalidates mutable state before any admission or publication.
+        deadline=time.monotonic()+30
         stage="activation-gate"
         try:
             with rt.Gate(wait=30):
+                if time.monotonic()>=deadline:raise rt.LockBusy()
                 stage="activation-authority"
                 if not selected(rt):raise reject()
-                return InstalledTransport(rt,ad)
+                transport=InstalledTransport(rt,ad)
+                transport._producer_gate_deadline=deadline
+                return transport
         except Exception:
             print("INTAKE HOLD stage="+stage,file=sys.stderr,flush=True)
             raise

@@ -27,7 +27,7 @@ INTERVAL=180
 DEFAULT={"hot_high":96,"hot_hard":112,"native_high":112,"native_hard":128,"interval":INTERVAL}
 SAFE_START_SECONDS=12
 CLEANUP_RESERVE_SECONDS=4
-_STATUS_REASONS=("ARCHIVED","REMOVED","DISABLED","BUSY","NO_ELIGIBLE_TERMINAL","HOLD","BUDGET")
+_STATUS_REASONS=("ARCHIVED","REMOVED","DISABLED","BUSY","PENDING_RESERVATION","NO_ELIGIBLE_TERMINAL","HOLD","BUDGET")
 
 def _policy_values(value):
     hi._need(hi._shape(value,tuple(DEFAULT))
@@ -96,6 +96,7 @@ class Choice:
     ident:str=field(repr=False)
     token:str=field(repr=False)
     age_seconds:int
+    oldest_eligible_age_seconds:int
 
 def choose(tasks,hot_by_id,cold_by_id,tail,blocked,eligible,now):
     """Pure candidate selection; caller independently reproves the one choice."""
@@ -116,17 +117,24 @@ def choose(tasks,hot_by_id,cold_by_id,tail,blocked,eligible,now):
     # Retained removal first to bound unavoidable native status reads.
     # Both sorts use validated native IDs, oldest first; no cold archive
     # file or payload is opened merely to choose a candidate.
+    selected=None
+    oldest=None
     for operation,values in (("remove",cold_by_id),("archive",hot_by_id)):
         for ident in sorted(values,key=int):
             token=values[ident]
             hi._need(hi._hex(token,hi._HEX32))
             row=tasks[ident]
             if ident==tail or int(ident) in inbound or token in blocked or set(row["status"])!={"Done"}:continue
-            if eligible(operation,ident,token,row) is not True:continue
             end=row["status"]["Done"].get("end")
             hi._stamp(end);ended=datetime.fromisoformat(end).timestamp()
             hi._need(hi._finite_time(ended) and ended<=now)
-            return Choice(operation,ident,token,int(now-ended)),"READY"
+            # Check additional candidates only if they could increase the age.
+            age=int(now-ended)
+            if oldest is not None and age<=oldest:continue
+            if eligible(operation,ident,token,row) is not True:continue
+            oldest=age
+            if selected is None:selected=(operation,ident,token,age)
+    if selected is not None:return Choice(*selected,oldest),"READY"
     return None,"NO_ELIGIBLE_TERMINAL"
 
 @contextlib.contextmanager
@@ -164,7 +172,7 @@ def _manager_selection(t,now):
         policy,_=_read_policy(h,root)
         if policy is None or not policy["enabled"]:return None,"DISABLED",root,policy
         import resource_intake
-        if resource_intake.read(t) is not None:return None,"BUSY",root,policy
+        if resource_intake.read(t) is not None:return None,"PENDING_RESERVATION",root,policy
         if t.rt.lease_names():return None,"BUSY",root,policy
         hi._need(not t.rt.exists_strict(park.REGISTRATION) and not park.journal_exists() and not t.rt.exists_strict(park.FREEZE))
         t.rt.check_emergency()
@@ -239,22 +247,27 @@ def _manager_selection(t,now):
                      and verify_output_quiescent(t,output_check)==output_digest and authority() is True)
     return choice,reason,root,policy
 
-def _health(history,root,result,age,now):
+def _health(history,root,result,age,now,oldest=None):
     """Advisory only; never authority for a native write or retry."""
     hi._need(result in _STATUS_REASONS and (age is None or hi._integer(age)) and hi._finite_time(now))
     domain=b"history-retirement-health-v1"
     with PrivateRecords(history.root)._directory() as fd:
-        prior=pin=None;deferred=0
+        prior=pin=success=None;deferred=0
         if not hi._absent(fd,HEALTH):
             raw,pin=hi._read(fd,HEALTH,LIMIT);previous=hi._parse(raw)
-            hi._need(hi._shape(previous,("data","tag")) and hi._shape(previous["data"],("schema","epoch","time","reason","age_seconds","consecutive_deferred"))
+            hi._need(hi._shape(previous,("data","tag")) and hi._shape(previous["data"],("schema","epoch","time","reason","age_seconds","consecutive_deferred","last_success","oldest_eligible_age_seconds"))
                      and raw==_signed(history,domain,previous["data"]))
             prior=previous["data"]
             hi._need(prior["epoch"]==root["epoch"] and hi._integer(prior["consecutive_deferred"])
                      and hi._finite_time(prior["time"]) and now>=prior["time"])
             deferred=prior["consecutive_deferred"]
+            success=prior["last_success"]
+            hi._need(success is None or hi._finite_time(success) and success<=prior["time"])
+        hi._need(oldest is None or hi._integer(oldest))
+        if result in ("ARCHIVED","REMOVED"):success=now
         data={"schema":1,"epoch":root["epoch"],"time":now,"reason":result,"age_seconds":age,
-              "consecutive_deferred":0 if result in ("ARCHIVED","REMOVED","DISABLED") else min(hi.MAX_SEQ,deferred+1)}
+              "last_success":success,"oldest_eligible_age_seconds":oldest,
+              "consecutive_deferred":0 if result in ("ARCHIVED","REMOVED","DISABLED","NO_ELIGIBLE_TERMINAL") else min(hi.MAX_SEQ,deferred+1)}
         raw=_signed(history,domain,data)
         if prior is None:hi._publish_new(fd,HEALTH,raw)
         else:hi._replace(fd,HEALTH,raw,pin)
@@ -271,6 +284,16 @@ def status(t):
                      and raw==_signed(h,b"history-retirement-health-v1",value["data"]))
             result["last"]={k:v for k,v in value["data"].items() if k!="epoch"}
             hi._same_file(fd,HEALTH,pin)
+    import resource_intake
+    if resource_intake.enabled(t):
+        claims,_=resource_intake.inventory(t)
+        result["pending_claims"]=len(claims)
+        # An ATTEMPTED claim may already be counted in HOT. Do not
+        # double-count it or imply the next registration has authority.
+        result["reserved_pressure"]=None
+        if result["enabled"] and all(c.phase=="ACCEPTED" for c in claims):
+            result["reserved_pressure"]=any(result[k]+len(claims)>=policy["limits"][k+"_hard"]
+                                            for k in ("hot","native"))
     # A busy gate or unavailable authority can prevent even the advisory
     # timeout write. Never present an old sample as proof of a live actor.
     last=result["last"]
@@ -388,10 +411,10 @@ def tick(t,*,deadline=None):
         except SafeStartDeferred:
             # The callback is called by the writer immediately before the
             # journal, never after a possible native/write action.
-            _health(h,root,"BUDGET",choice.age_seconds,time.time())
+            _health(h,root,"BUDGET",choice.age_seconds,time.time(),choice.oldest_eligible_age_seconds)
             return "BUDGET"
         _,after=h.read_root();hi._need(after["epoch"]==root["epoch"])
-        try:_health(h,after,result,choice.age_seconds,time.time())
+        try:_health(h,after,result,choice.age_seconds,time.time(),choice.oldest_eligible_age_seconds)
         except (OSError,ValueError,TypeError,KeyError,RuntimeError):
             # Advisory health publication is not the archive/remove result.
             # Existing index state has already proved the completed action.

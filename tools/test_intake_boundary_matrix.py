@@ -131,6 +131,45 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         self.queue["tasks"]["16"]["created_at"]=datetime.now().astimezone().isoformat()
         with self.assertRaises((ValueError,RuntimeError,rt.Deferred)):self.lookup("prior-fixture-key")
 
+    def test_writer_publication_excludes_activation_and_observation(self):
+        import resource_protected as protected
+        from concurrent.futures import ThreadPoolExecutor
+        # Stop the actual index writer at each publication. A reader using
+        # the old ordering observes an incomplete snapshot. The serialized
+        # entry cannot open it. Bound this fixture's second gate to zero.
+        replace=hi._replace
+        gate=rt.Gate
+        seen=set()
+        def compete():
+            with self.assertRaises(hi.HistoryHeld):self.b3.index.current()
+            with self.assertRaises(rt.Deferred),rt.observation_gate():pass
+            with patch.object(rt,"Gate",side_effect=lambda wait:gate(wait=0)),patch.object(
+                    protected,"InstalledTransport",side_effect=AssertionError("entered before commit")),patch.object(
+                    rt,"SOURCE_DELIVERY",None),redirect_stderr(io.StringIO()) as errors,self.assertRaises(rt.LockBusy):
+                protected.activate(rt,ad,producer=True)
+            self.assertEqual(errors.getvalue(),"INTAKE HOLD stage=activation-gate\n")
+        def boundary(fd,name,*args):
+            replace(fd,name,*args)
+            kind="shard" if name.startswith("shard-") else name
+            if kind in ("shard",hi.ROOT,hi.ANCHOR) and kind not in seen:
+                seen.add(kind)
+                pool.submit(compete).result(timeout=3)
+        with ThreadPoolExecutor(max_workers=1) as pool,patch.object(hi,"_replace",side_effect=boundary):
+            self.assertEqual(self.submit("contended"),(0,"17\n",""))
+        self.assertEqual(seen,{"shard",hi.ROOT,hi.ANCHOR})
+        self.assertEqual(self.lookup("contended"),("MATCH","17"))
+        self.assertEqual(self.calls.count("add"),2)
+        with rt.Gate():pass
+
+    def test_native_reuse_during_lookup(self):
+        self.fresh_transport()
+        lookup=self.b3.index.lookup_alias
+        def mutate(alias):
+            self.queue["tasks"]["16"]["created_at"]=datetime.now().astimezone().isoformat()
+            return lookup(alias)
+        with patch.object(self.b3.index,"lookup_alias",side_effect=mutate),self.assertRaises(PayloadUnavailable):
+            self.lookup("prior-fixture-key")
+
     def test_lookup_rejects_ambiguous_mapping_missing_custody_and_expiry(self):
         records=park.read()
         records["17"]=copy.deepcopy(records["16"])
@@ -332,6 +371,49 @@ class IntakeBoundaryMatrix(unittest.TestCase):
         self.assert_prior_unchanged()
         self.assertEqual(self.calls.count('add'),2)
         self.assertEqual(self.calls.count('enqueue'),1)
+
+    def test_registration_cannot_restart_budget_after_slow_initial_read(self):
+        with rt.Gate() as gate,self.transport.intake_observation_scope(gate,deadline=delivery.time.monotonic()+11):
+            with self.assertRaisesRegex(rt.Deferred,"insufficient registration time"):
+                self.transport.require_commit_budget()
+        self.unchanged(self.before)
+
+    def test_final_registry_read_can_exhaust_commit_budget(self):
+        check=park._require_no_dispatch_owner
+        seen=[]
+        def slow(records):
+            check(records)
+            seen.append(True)
+            if len(seen)==2:self.transport._intake_deadline=delivery.time.monotonic()+11
+        with patch.object(park,"_require_no_dispatch_owner",side_effect=slow):
+            with self.assertRaisesRegex(rt.Deferred,"insufficient registration time"):
+                self.submit("slow-final-read")
+        self.assertEqual(len(seen),2)
+        self.unchanged(self.before)
+
+    def test_missing_index_diagnostic_does_not_rebuild(self):
+        before=self.capture()
+        self.index.unlink()
+        with rt.observation_gate() as gate:
+            result=park.recovery_status(self.transport,gate)
+        self.assertEqual(result["phase"],"REGISTRY_UNVERIFIED")
+        self.assertFalse(self.index.exists())
+        self.assertEqual(self.queue,before["queue"])
+        self.assertEqual(self.calls.count("add"),before["add"])
+
+    def test_registry_published_but_index_missing_is_diagnostic_only(self):
+        write=rt.write_lease
+        def interrupted(path,*args,**kwargs):
+            if path==park.INDEX:raise OSError("interruption")
+            return write(path,*args,**kwargs)
+        with patch.object(rt,"write_lease",side_effect=interrupted),self.assertRaisesRegex(rt.Deferred,"registration uncertain"):
+            self.submit("index-fault")
+        before=self.capture()
+        with rt.observation_gate() as gate:
+            result=park.recovery_status(self.transport,gate)
+        self.assertEqual(result["phase"],"REGISTRY_UNVERIFIED")
+        self.assertTrue(result["registration_journal"])
+        self.unchanged(before)
 
     def test_low_remaining_budget_never_publishes_first_intent(self):
         t=self.transport

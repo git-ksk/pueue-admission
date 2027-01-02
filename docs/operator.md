@@ -294,7 +294,7 @@ and restore approved producers.
 
 ## Upgrade, rollback and removal of historical flat installations
 
-For v0.1.8 use the [clean installation and offline rollback procedure](protected-setup.md). The historical commands below cannot update a protected installation.
+For v0.1.9 use the [clean installation and offline rollback procedure](protected-setup.md). The historical commands below cannot update a protected installation.
 
 A protected activation marker/root or related protected history fences package upgrade, rollback and uninstall. Do not remove the marker/root, restore old state or deploy an older reader to work around HOLD. Compatible protected transitions remain a separate approval/implementation gate. The commands below describe the existing raw-only drained namespace lifecycle.
 
@@ -563,7 +563,7 @@ not a deployed fix or a diagnosis of the real TestFlight cleanup incident.
 
 ## Durable unit receipts
 
-This opt-in prototype requires a fresh v0.1.8 private installation with
+This opt-in prototype requires a fresh v0.1.9 private installation with
 `--enable-dispatch` and a working dispatcher. Use the default numeric route
 if a caller expects a task ID or the installation must serve concurrent
 producers. Verify the timer before opting in. An acceptance just after a
@@ -657,3 +657,23 @@ space, but 128 cancellations permanently disable new durable claims for
 that installation. Keep the old installation intact and use an independent
 clean installation for a new identity namespace after safe drainage.
 EMPTY still requires queue, lease and journal inspection.
+
+### Recovery and contention in v0.1.9
+
+For a selected host run `resource-migration-route observe protected recovery-status`.
+On a standalone installation run
+`HOME="$private_target" /opt/homebrew/bin/python3 -B "$bin/resource_park.py" recovery-status`.
+The aggregate is advisory. The age refers to registration creation.
+An empty pending list alone cannot rule out a release in progress.
+
+- For `REGISTRY_UNVERIFIED`, preserve the registry, index and journals. Inspect the matching registration before attempting any documented reconciliation.
+- For `COMPOUND_HOLD`, stop producers, preserve both owners and compare the registration journal with the exact binding and native row. Resolve only a proven registration via the existing procedure before inspecting the dispatch owner. Hold on conflicting evidence.
+- For `DISPATCH_UNCERTAIN`, check the release witness, task identity and exit receipt. A lost enqueue reply may mean a child already started. Never enqueue again. Automatic rollback to parked requires independent proof that release did not occur.
+- `BYPASS_LIMIT` means the older blocked job already has eight younger dispatches. Later jobs wait for the head to progress even when their own resources might suffice.
+
+Activation and submission gate acquisition share a 30-second deadline including
+preparation. After acquisition, the intake budget is 20 seconds with 12 seconds
+reserved before commit. An external 30-second observation can expire during
+publication. Treat missing output as unknown. Inspect the original key before
+any further action. Gate diagnostics distinguish activation, preparation
+expiry and submission contention. None authorizes a resend.

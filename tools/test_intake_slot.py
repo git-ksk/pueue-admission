@@ -52,6 +52,63 @@ class SlotTests(unittest.TestCase):
             with self.assertRaises(OSError):self.change(None,self.claim)
         self.assertEqual(self.path.read_bytes(),before)
 
+    def test_staging_fsync_failure_and_collision_preserve_prior_state(self):
+        before=self.path.read_bytes()
+        with patch.object(os,"fsync",side_effect=OSError),self.assertRaises(OSError):
+            self.change(None,self.claim)
+        self.assertEqual(list(self.path.parent.iterdir()),[self.path])
+        collision=self.path.with_name(slot.NAME+"."+"ab"*16)
+        collision.write_bytes(b"unrelated")
+        with patch.object(os,"urandom",side_effect=lambda n:b"\xab"*n),self.assertRaises(FileExistsError):
+            self.change(None,self.claim)
+        self.assertEqual(collision.read_bytes(),b"unrelated")
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_failed_staging_close_leaves_no_partial_claim(self):
+        import contextlib
+        original=os.fdopen
+        @contextlib.contextmanager
+        def close_error(fd,mode,*args,**kwargs):
+            with original(fd,mode,*args,**kwargs) as stream:
+                yield stream
+            if mode=="wb":raise OSError("synthetic close fault")
+        with patch.object(os,"fdopen",close_error),self.assertRaisesRegex(OSError,"synthetic close fault"):
+            self.change(None,self.claim)
+        self.assertEqual(list(self.path.parent.iterdir()),[self.path])
+        self.assertIsNone(slot.read(self.t))
+
+    def test_attempt_and_cancellation_before_and_after_replace(self):
+        self.change(None,self.claim)
+        attempted=replace(self.claim,phase="ATTEMPTED")
+        for updated in (attempted,None):
+            with patch.object(os,"replace",side_effect=OSError),self.assertRaises(OSError):
+                self.change(self.claim,updated,cancel=updated is None)
+            self.assertEqual(slot.snapshot(self.t),(self.claim,()))
+            self.assertEqual(list(self.path.parent.iterdir()),[self.path])
+        with patch.object(slot.pkg,"sync_dir",side_effect=OSError),self.assertRaises(OSError):
+            self.change(self.claim,attempted)
+        self.assertEqual(slot.snapshot(self.t),(attempted,()))
+        with self.assertRaises(PayloadUnavailable):self.change(self.claim,attempted)
+        with self.assertRaises(PayloadUnavailable):self.change(attempted,None,cancel=True)
+
+    def test_cancel_and_attempt_race_has_one_durable_winner(self):
+        import resource_runtime as rt
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.change(None,self.claim)
+        barrier=Barrier(2,timeout=5)
+        attempted=replace(self.claim,phase="ATTEMPTED")
+        def compete(cancel):
+            barrier.wait()
+            with rt.Gate(wait=5) as gate:
+                try:slot.transition(self.t,gate,self.claim,None if cancel else attempted,cancel=cancel)
+                except PayloadUnavailable:return False
+                return True
+        with patch.object(rt,"START",self.t.rt.S/"start"),ThreadPoolExecutor(2) as pool:
+            results=list(pool.map(compete,(True,False)))
+        self.assertEqual(sum(results),1)
+        self.assertEqual(slot.snapshot(self.t),(None,("a"*64,)) if results[0] else (attempted,()))
+
     def test_unsynced_cancellation_never_observed_as_final(self):
         self.change(None,self.claim)
         with patch.object(slot.pkg,"sync_dir",side_effect=OSError):
@@ -94,7 +151,7 @@ class SlotTests(unittest.TestCase):
              patch.object(park.rt,"Gate",return_value=contextlib.nullcontext(self.gate)), \
              patch.object(park.rt,"ensure_current_config"),patch.object(park.rt,"exists_strict",return_value=False), \
              patch.object(park.markers,"present",return_value=False),patch.object(park,"journal_exists",return_value=False), \
-             patch.object(park,"_tick_locked",side_effect=core),patch.object(slot,"reconcile",side_effect=register):
+             patch.object(park,"read",return_value={}),patch.object(park,"_tick_locked",side_effect=core),patch.object(slot,"reconcile",side_effect=register):
             self.assertEqual(park.tick(),"7")
             self.assertEqual(calls,["register","release"])
             with patch.object(slot,"reconcile",side_effect=park.TickExpired),self.assertRaises(park.TickExpired):

@@ -144,7 +144,7 @@ def exercise(f,prior,a):
     need(inventory(old)==immutable)
     # Offline rollback selects the untouched old instance, never imports
     # its registry or keys into the new one.
-    need(b"0.1.7" in command(previous,"doctor",old,[]))
+    need(b"0.1.8" in command(previous,"doctor",old,[]))
     need(inventory(old)==immutable)
     # Select only the original isolated manager. Verify its endpoint and
     # exact native history before updating the supervised daemon PID.

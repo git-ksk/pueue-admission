@@ -31,7 +31,7 @@ def runtime(pairs=(),tail=None):
 
 def fresh_manifest():
     value=fixtures.manifest([])
-    value.update(schema=2,kind="fresh",source_version="0.1.8")
+    value.update(schema=2,kind="fresh",source_version="0.1.9")
     return value
 
 def fact(record,kind="STARTED_EXIT"):
