@@ -404,6 +404,84 @@ class HistoryFixture(Fixture):
         return {"scope":"durable_unit","accepted_seconds":accepted,
                 "registration_and_dispatch_seconds":service,"executions":1,**timing,**latencies}
 
+    def exercise_wake(self):
+        """Explicit opt-in, single disposable GUI agent on a synthetic login."""
+        import plistlib
+        self.stage="wake-declaration"
+        raw,err=self.local("resource_park.py",["wake-plist"])
+        agent=plistlib.loads(raw)
+        python,flag,script,action=agent["ProgramArguments"]
+        generation=(self.manager/".local/bin").resolve(strict=True)
+        need(not err and flag=="-B" and Path(script)==generation/"resource_park.py"
+             and action=="wake-tick" and agent["EnvironmentVariables"]["HOME"]==str(self.manager)
+             and agent["WatchPaths"]==[str(self.state/"resource-intake-v2.bin")]
+             and agent["ThrottleInterval"]==3 and agent["StartInterval"]==30)
+        label="com.pueue-admission.test."+os.urandom(16).hex()
+        domain="gui/"+str(os.getuid())
+        target=domain+"/"+label
+        trace=self.root/"wake.log"
+        exclusive_file(trace,b"")
+        # Simulate only the login selector, as in local(). Keep actual
+        # controller, gate, native transport, eligibility and worker checks.
+        entry=ENTRY.replace("sys.argv[0]=",WAKE_TRACE+"sys.argv[0]=")
+        agent.update(Label=label,StandardOutPath=str(trace),StandardErrorPath=str(trace),
+            ProgramArguments=[python,"-I",flag,"-c",entry,str(generation),str(self.normal),Path(script).name,action])
+        plist=self.root/"wake.plist"
+        exclusive_file(plist,plistlib.dumps(agent))
+        def ctl(*args):
+            return subprocess.run(["/bin/launchctl",*args],stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15).returncode
+        def wait_for(predicate,seconds=65):
+            deadline=time.monotonic()+seconds
+            while time.monotonic()<deadline:
+                lines=trace.read_text().splitlines()
+                if predicate(lines):return lines
+                time.sleep(.25)
+            raise RuntimeError("missing wake evidence")
+        self.stage="wake-bootstrap"
+        need(ctl("print",domain)==0 and ctl("print",target)!=0)
+        key="wake-probe"
+        work=self.root/("work-"+key)
+        work.mkdir(mode=0o700)
+        need(ctl("bootstrap",domain,str(plist))==0)
+        try:
+            self.stage="wake-idle"
+            wait_for(lambda lines:"DISPATCH WAIT idle" in lines and any(x.startswith("EXIT ") for x in lines))
+            need(not self.rows())
+            self.stage="wake-accept"
+            start=time.monotonic()
+            out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",key,
+                "--label","wake-fixture","--",PY,"-I","-B","-c",START_PROBE],cwd=work)
+            ack=time.monotonic()
+            need(not err and json.loads(out)=={"schema":1,"state":"PENDING"})
+            self.stage="wake-observe"
+            lines=wait_for(lambda lines:any(re.fullmatch(r"DISPATCH [0-9]+",x) for x in lines)
+                           and lines[-1].startswith("EXIT "))
+            rows=self.rows()
+            need(len(rows)==1)
+            ident=next(iter(rows))
+            need(lines.count("DISPATCH "+ident)==1)
+            self.terminal(ident,key)
+            receipt=self.receipt(ident)
+            need(receipt["payload_exit_code"]==0 and receipt["cleanup_fence"]=="NO_FENCE_OBSERVED")
+            times=[float(line.split()[1]) for line in lines if line.startswith("ENTER ")]
+            latency=probe_latency((work/"start-ns").read_bytes(),start,next(t for t in times if t>=start),time.monotonic())
+            self.stage="wake-fallback"
+            count=len(lines)
+            lines=wait_for(lambda lines:len(lines)>count and "DISPATCH WAIT idle" in lines[count:]
+                           and lines[-1].startswith("EXIT ") and time.monotonic()-ack>=33,75)
+            need(len(self.rows())==1 and (work/"executions").read_bytes()==b"run\n"
+                 and lines.count("DISPATCH "+ident)==1)
+            events=[x for x in lines if x.startswith("ENTER ")]
+            need(3<=len(events)<=8 and not any(x.startswith("DISPATCH HOLD") for x in lines))
+        finally:
+            need(ctl("bootout",target)==0)
+            wait_for(lambda _:ctl("print",target)!=0,10)
+            need(ctl("print",domain)==0 and ctl("print",target)!=0)
+        self.stop()
+        print(json.dumps(dict(latency,ack_seconds=round(ack-start,6),invocations=len(events),
+              idle_waits=lines.count("DISPATCH WAIT idle"),executions=1,removed=True)),flush=True)
+
     def exercise_intake(self):
         self.stage="durable-accept"
         key="fresh-async-key"
@@ -671,6 +749,13 @@ import resource_migration_route as route
 route.login_home=lambda:h
 sys.argv[0]=str(g/sys.argv.pop(1));runpy.run_path(sys.argv[0],run_name='__main__')
 """
+WAKE_TRACE="""import atexit,time,resource
+def completed():
+    r=resource.getrusage(resource.RUSAGE_SELF)
+    print("EXIT",time.monotonic(),r.ru_utime+r.ru_stime,r.ru_inblock,r.ru_oublock,flush=True)
+print("ENTER",time.monotonic(),flush=True)
+atexit.register(completed)
+"""
 PROFILE_ENTRY=ENTRY.split("sys.argv[0]=")[0]+"""
 import contextlib,functools,json,time
 from resource_delivery import NativeDelivery,PROTECTED_INTAKE_BUDGET_SECONDS
@@ -864,6 +949,7 @@ def history_args(argv=None):
     choice=p.add_mutually_exclusive_group(required=True)
     choice.add_argument("--create",type=int,choices=(3,128,200))
     choice.add_argument("--exercise-retirement",action="store_true")
+    choice.add_argument("--exercise-wake",action="store_true",help="temporarily load a disposable GUI LaunchAgent")
     choice.add_argument("--exercise-intake",action="store_true")
     choice.add_argument("--baseline-keyed",action="store_true",
                         help="one synchronous keyed unit on an empty disposable queue")
@@ -901,6 +987,9 @@ def measure(a,save):
     fd=os.open(root,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if a.exercise_wake:
+            f.prepare(a);f.exercise_wake()
+            return
         if a.exercise_intake:
             f.prepare(a);f.exercise_intake()
             return
