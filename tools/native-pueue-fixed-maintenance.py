@@ -86,6 +86,7 @@ def configure_dummy(self):
     meta=policy_root/"policy.json"
     meta.write_text(json.dumps({"schema":1,"deployment":pin["deployment"],"queue_config":pin["queue_config"],
                                 "manager_config":pin["manager_config"],"policy_sha256":hashlib.sha256(DUMMY).hexdigest()}));meta.chmod(0o600)
+    return policy_root,policy
 
 
 class MaintenanceFixture(Fixture):
@@ -110,7 +111,7 @@ class MaintenanceFixture(Fixture):
         before=self.rows()
         self.direct("tick",expected=75);need(self.rows()==before)
         self.stage="configure-dummy"
-        configure_dummy(self)
+        policy_root,policy=configure_dummy(self)
         self.stage="denials"
         self.direct("clean","0"*32,expected=75)
         self.direct("tick","--","/usr/bin/true",expected=75)
