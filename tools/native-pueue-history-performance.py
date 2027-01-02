@@ -666,11 +666,17 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         # Fill all slots, confirm a duplicate at capacity, then restore it.
         pending_keys=["restored-head","waiting-one","waiting-two","waiting-three"]
         accepted={}
+        holds=[]
         def queue_claim(name,expected=0):
             directory=self.root/("work-"+name)
             directory.mkdir(mode=0o700,exist_ok=True)
+            self.last_route_wall={}
             out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",name,
-                "--label","priority","--",PY,"-I","-B","-c",START_PROBE],cwd=directory,expected=expected)
+                "--label","priority","--",PY,"-I","-B","-c",START_PROBE],cwd=directory,expected=expected,
+                profile=not expected)
+            if not expected:
+                ops=self.last_route_wall["intake_profile"]["operations"]
+                holds.append({k:ops[k][1] for k in ("activation_wait","activation_hold","submission_wait","submission_hold")})
             if expected:
                 need(not out and b"INTAKE HOLD stage=pending-capacity" in err.splitlines())
             else:
@@ -711,7 +717,8 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         for index,name in enumerate(remaining):advance(name,3-index)
         need(min(waits)>0 and all((self.root/("work-"+name)/"executions").read_bytes()==b"run\n"
              for name in accepted))
-        print(json.dumps(dict(restored_order=True,bypasses=1,claims=len(accepted),maximum_ack_to_start=max(waits))),flush=True)
+        print(json.dumps(dict(restored_order=True,bypasses=1,claims=len(accepted),
+              maximum_ack_to_start=max(waits),instrumented_gate_seconds=holds)),flush=True)
         before=self.rows(),slot.read_bytes(),self.receipt(ident)
         self.local("resource_park.py",["freeze"])
         submit(["unit","--ack","durable-v1","--request-id","frozen-new",*extra[3:]],75)

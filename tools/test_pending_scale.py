@@ -104,6 +104,9 @@ class PendingScale(unittest.TestCase):
         t=self.transport
         slot=self.state/intake.NAME
         before=self.capture()
+        # Generation scans, HOT verification, metadata pins and shard reads.
+        limits={"new":(8,5,20,4),"duplicate":(6,3,14,1),"changed":(6,3,14,1),
+                "hit":(2,1,5,3),"miss":(2,1,5,1)}
         def measured(route,operation):
             with ExitStack() as scope:
                 counters=[]
@@ -115,6 +118,10 @@ class PendingScale(unittest.TestCase):
                 result=operation()
                 reads=tuple(counter.call_count for counter in counters)
                 print("SYNTHETIC_READS",count,route,reads,flush=True)
+                if route in limits:
+                    for actual,limit in zip(reads,limits[route]):
+                        self.assertGreater(actual,0,route)
+                        self.assertLessEqual(actual,limit,route)
                 return result
         receipt=measured("new",lambda:self.submit("new-unit"))
         self.assertEqual((receipt[0],json.loads(receipt[1]),receipt[2]),(0,{"schema":1,"state":"PENDING"},""))
@@ -127,6 +134,11 @@ class PendingScale(unittest.TestCase):
         self.assertEqual(slot.read_bytes(),committed)
         self.assertEqual(measured("hit",lambda:self.lookup("prior-fixture-key")),("MATCH","10001"))
         self.assertEqual(measured("miss",lambda:self.lookup("missing-key"))[0],"NOT_FOUND")
+        import resource_runtime as rt
+        with rt.Gate() as gate:
+            measured("cancel",lambda:intake.cancel(t,gate,"new-unit"))
+        with rt.observation_gate() as gate:
+            self.assertEqual(t.observe_request(gate,time.monotonic()+4,"new-unit",durable=True)[0],"CANCELLED")
         self.assertEqual(self.capture(),before)
 
     def test_reads_small(self):self.read_profile(3)
