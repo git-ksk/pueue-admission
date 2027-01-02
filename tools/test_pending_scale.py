@@ -3,6 +3,7 @@
 Use the existing synthetic endpoint and authority fixture. Never attach to a
 native manager or claim that in-process timing includes installed CLI startup.
 """
+from contextlib import ExitStack
 import json
 import time
 import unittest
@@ -96,6 +97,40 @@ class PendingScale(unittest.TestCase):
         metrics["CANCELLED"]=round(time.monotonic()-started,6)
         self.assertEqual(self.capture(),before)
         print("SYNTHETIC_INTAKE",count,round(elapsed,6),"hot=1 native=1",metrics)
+
+    def read_profile(self,count):
+        from resource_payload import ManagedLane,PayloadUnavailable
+        self.populate(count)
+        t=self.transport
+        slot=self.state/intake.NAME
+        before=self.capture()
+        def measured(route,operation):
+            with ExitStack() as scope:
+                counters=[]
+                for target,name in ((ManagedLane,"_generation_history"),(self.b3,"verify_hot"),
+                                    (t,"_snapshot_metadata_pin"),(self.b3.index,"_shard")):
+                    original=getattr(target,name)
+                    counters.append(scope.enter_context(patch.object(target,name,autospec=True,side_effect=original)))
+                scope.enter_context(patch.object(self.b3.index,"audit",side_effect=AssertionError("full audit")))
+                result=operation()
+                reads=tuple(counter.call_count for counter in counters)
+                print("SYNTHETIC_READS",count,route,reads,flush=True)
+                return result
+        receipt=measured("new",lambda:self.submit("new-unit"))
+        self.assertEqual((receipt[0],json.loads(receipt[1]),receipt[2]),(0,{"schema":1,"state":"PENDING"},""))
+        committed=slot.read_bytes()
+        self.assertEqual(measured("duplicate",lambda:self.submit("new-unit")),receipt)
+        def conflict():
+            with self.assertRaises(PayloadUnavailable):
+                self.submit("new-unit",command=["/bin/false"])
+        measured("changed",conflict)
+        self.assertEqual(slot.read_bytes(),committed)
+        self.assertEqual(measured("hit",lambda:self.lookup("prior-fixture-key")),("MATCH","10001"))
+        self.assertEqual(measured("miss",lambda:self.lookup("missing-key"))[0],"NOT_FOUND")
+        self.assertEqual(self.capture(),before)
+
+    def test_reads_small(self):self.read_profile(3)
+    def test_reads_large(self):self.read_profile(10000)
 
     def test_same_bytes_replacement_during_lookup(self):
         from resource_payload import PayloadUnavailable
