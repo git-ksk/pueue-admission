@@ -284,6 +284,16 @@ def status(t):
                      and raw==_signed(h,b"history-retirement-health-v1",value["data"]))
             result["last"]={k:v for k,v in value["data"].items() if k!="epoch"}
             hi._same_file(fd,HEALTH,pin)
+    import resource_intake
+    if resource_intake.enabled(t):
+        claims,_=resource_intake.inventory(t)
+        result["pending_claims"]=len(claims)
+        # An ATTEMPTED claim may already be counted in HOT. Do not
+        # double-count it or imply the next registration has authority.
+        result["reserved_pressure"]=None
+        if result["enabled"] and all(c.phase=="ACCEPTED" for c in claims):
+            result["reserved_pressure"]=any(result[k]+len(claims)>=policy["limits"][k+"_hard"]
+                                            for k in ("hot","native"))
     # A busy gate or unavailable authority can prevent even the advisory
     # timeout write. Never present an old sample as proof of a live actor.
     last=result["last"]

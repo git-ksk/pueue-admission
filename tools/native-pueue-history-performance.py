@@ -638,6 +638,65 @@ sys.argv[0]=""" .replace("PHASE",repr(phase)))
         print(json.dumps({"accepted_seconds":round(latency,6),"restart":True,
                           "registrations":1,"executions":1,"independent_executions":1}),flush=True)
 
+    def exercise_pressure(self):
+        """Two policy-boundary exits on one disposable 110-row population."""
+        def history(*args):
+            return self.local("resource-history-maintenance",list(args))[0].strip()
+        def status():return json.loads(history("status"))
+        def submit(key,expected=0):
+            work=self.root/("work-"+key)
+            work.mkdir(mode=0o700)
+            out,err=self.local("resource-submit",["unit","--ack","durable-v1","--request-id",key,
+                "--label","pressure","--",PY,"-I","-B","-c",START_PROBE],cwd=work,expected=expected)
+            if expected:need(not out)
+            else:need(not err and json.loads(out)=={"schema":1,"state":"PENDING"})
+            return work
+        def finish(key):
+            before=set(self.rows())
+            out,err=self.local("resource_park.py",["service-tick"])
+            added=set(self.rows())-before
+            need(len(added)==1 and not err)
+            ident=added.pop()
+            need(out.strip()==("DISPATCH "+ident).encode())
+            self.terminal(ident,key)
+        self.stage="pressure-seed"
+        history("enable","--confirm-retirement")
+        self.populate(110)
+        for action in ("cancel","restore"):
+            self.stage="pressure-"+action
+            need(status()["hot"]==110)
+            missing=action+"-missing"
+            work=submit(missing)
+            work.rmdir()
+            submit(action+"-other")
+            finish(action+"-other")
+            before=self.rows()
+            report=status()
+            need(report["hot"]==111 and report["reserved_pressure"] and report["pending_claims"]==1)
+            submit(action+"-denied",75)
+            need(history("tick")==b"HISTORY PENDING_RESERVATION" and self.rows()==before)
+            need(json.loads(self.local("resource-status",["--json","--durable-request",missing])[0])["lookup"]=="PENDING")
+            if action=="restore":
+                work.mkdir(mode=0o700)
+                finish(missing)
+            else:
+                self.local("resource_park.py",["cancel-acceptance",missing])
+                need(json.loads(self.local("resource-status",["--json","--durable-request",missing])[0])["lookup"]=="CANCELLED")
+            self.stage="pressure-drain-"+action
+            times=[]
+            for _ in range(1 if action=="cancel" else 2):
+                started=time.monotonic()
+                need(history("tick")==b"HISTORY ARCHIVED")
+                need(history("tick")==b"HISTORY REMOVED")
+                times.append(round(time.monotonic()-started,6))
+            report=status()
+            need(report["hot"]==110 and not report["pending_claims"] and not report["reserved_pressure"])
+            print(json.dumps(dict(exit=action,hot=110,pair_seconds=times)),flush=True)
+        submit("refill")
+        finish("refill")
+        need(status()["hot"]==111)
+        self.stop()
+
     def exercise_retirement(self):
         """Reach the smallest supported HOT cap, then refill after each cycle."""
         # Seed workers use the installed command. The payload-HOME fixture
@@ -962,6 +1021,7 @@ def history_args(argv=None):
     for name in ("pueue","pueued","artifact","sha256","revision"):p.add_argument("--"+name,required=True)
     choice=p.add_mutually_exclusive_group(required=True)
     choice.add_argument("--create",type=int,choices=(3,128,200))
+    choice.add_argument("--exercise-pressure",action="store_true")
     choice.add_argument("--exercise-retirement",action="store_true")
     choice.add_argument("--exercise-wake",choices=("combined","notification","timer"),help="temporarily load a disposable GUI LaunchAgent")
     choice.add_argument("--exercise-intake",action="store_true")
@@ -1015,6 +1075,9 @@ def measure(a,save):
             f.stop()
             print(json.dumps({"scope":"synchronous_keyed_manual_tick","scale_gate":False,
                               "revision":a.revision,"artifact_sha256":a.sha256,"result":result}),flush=True)
+            return
+        if a.exercise_pressure:
+            f.prepare(a);f.exercise_pressure()
             return
         if a.exercise_retirement:
             f.prepare(a);f.exercise_retirement()
